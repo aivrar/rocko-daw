@@ -1,0 +1,13 @@
+{
+  "schema_version": 1,
+  "suite_id": "rocko-daw-suite",
+  "host_app_id": "rocko-daw",
+  "packs": [
+    {"pack_id": "analysis", "app_id": "rocko-daw-analysis", "group": "analysis", "name": "Analysis (basic-pitch, all-in-one, librosa)", "license": "UNVERIFIED", "license_review": "pending", "repository": null, "commit": null, "protocol_version": 1, "python_minor": 11, "default_enabled": false, "capabilities": ["audio_to_midi", "structure_analysis", "feature_extraction"], "summary": "Audio-to-MIDI, structure and feature analysis."},
+    {"pack_id": "essentia", "app_id": "rocko-daw-essentia", "group": "analysis", "name": "Essentia", "license": "UNVERIFIED", "license_review": "pending", "repository": null, "commit": null, "protocol_version": 1, "python_minor": 11, "default_enabled": false, "capabilities": ["feature_extraction"], "summary": "Essentia descriptors. Licence needs review before any release."},
+    {"pack_id": "fx", "app_id": "rocko-daw-fx", "group": "audio", "name": "FX (pedalboard)", "license": "GPL-3.0", "license_review": "pending", "repository": null, "commit": null, "protocol_version": 1, "python_minor": 11, "default_enabled": false, "capabilities": ["fx_catalog", "fx_plan"], "summary": "Pedalboard effect chains, GPLv3, separate app."},
+    {"pack_id": "synths", "app_id": "rocko-daw-synths", "group": "audio", "name": "Synths (Surge XT, Vital, LSP, Calf, Cardinal, SuperCollider)", "license": "GPL-3.0", "license_review": "pending", "repository": null, "commit": null, "protocol_version": 1, "python_minor": 11, "default_enabled": false, "capabilities": ["synth_render", "plugin_host"], "summary": "GPLv3 synths and plugins, separate app."},
+    {"pack_id": "heart", "app_id": "rocko-daw-heart", "group": "generation", "name": "HeartMuLa", "license": "UNVERIFIED", "license_review": "pending", "repository": null, "commit": null, "protocol_version": 1, "python_minor": 12, "default_enabled": false, "capabilities": ["heart_status", "music_generation"], "summary": "HeartMuLa generation in its own Python 3.12 app."},
+    {"pack_id": "deformer", "app_id": "rocko-daw-deformer", "group": "audio", "name": "Deformer (12-stem)", "license": "UNVERIFIED", "license_review": "pending", "repository": null, "commit": null, "protocol_version": 1, "python_minor": 11, "default_enabled": false, "capabilities": ["stem_split_12"], "summary": "12-stem separation companion."}
+  ]
+}

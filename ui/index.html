@@ -1,0 +1,114 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Rocko DAW</title>
+  <link rel="stylesheet" href="shell.css">
+  <style>
+    .daw-main { display: grid; grid-template-columns: 270px 1fr; gap: var(--gap); padding: var(--pad); flex: 1 1 auto; min-height: 0; overflow: hidden; }
+    body[data-mode="compact"] .daw-main, body[data-mode="short"] .daw-main { grid-template-columns: 1fr; overflow: auto; }
+    .tracks-col { display: flex; flex-direction: column; gap: 8px; overflow: auto; }
+    .track-card { border: 1px solid var(--border); border-radius: var(--radius); padding: 8px; background: var(--panel); display: flex; flex-direction: column; gap: 6px; cursor: pointer; }
+    .track-card.selected { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent); }
+    .track-head { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
+    .track-dot { width: 10px; height: 10px; border-radius: 50%; flex: 0 0 auto; }
+    .track-controls { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+    .mini-btn { min-height: 26px; min-width: 28px; padding: 2px 7px; font-size: 12px; border: 1px solid var(--border); border-radius: 6px; background: var(--bg); color: var(--text); cursor: pointer; }
+    .mini-btn.active { background: var(--accent); color: var(--accent-fg); border-color: var(--accent); font-weight: 600; }
+    .roll-wrap { display: flex; flex-direction: column; gap: 8px; min-width: 0; min-height: 0; overflow: hidden; }
+    .roll-grid-scroll { flex: 1 1 auto; overflow: auto; border: 1px solid var(--border); border-radius: var(--radius); background: var(--panel); }
+    .roll-table { border-collapse: collapse; width: max-content; min-width: 100%; user-select: none; }
+    .roll-table th, .roll-table td { border: 1px solid var(--border); padding: 0; text-align: center; }
+    .roll-key { position: sticky; left: 0; z-index: 2; width: 52px; font-size: 11px; background: var(--panel); color: var(--muted); padding: 2px 6px; }
+    .roll-key.sharp { background: #14171d; }
+    .roll-step-hdr { width: 26px; height: 22px; font-size: 10px; color: var(--muted); background: var(--panel); }
+    .roll-step-hdr.beat { color: var(--text); font-weight: 600; }
+    .roll-step-hdr.now { background: var(--accent); color: var(--accent-fg); }
+    .roll-cell { width: 26px; height: 22px; cursor: pointer; background: var(--bg); }
+    .roll-cell.bar-alt { background: #161a21; }
+    .roll-cell.on { background: var(--accent); }
+    .roll-cell.playhead { box-shadow: inset 0 0 0 1px #facc15; }
+    .pill { font-size: 11px; padding: 2px 8px; border-radius: 999px; border: 1px solid var(--border); color: var(--muted); }
+    .pack-item { border: 1px solid var(--border); border-radius: var(--radius); padding: 10px; display: flex; flex-direction: column; gap: 6px; }
+    .row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+    .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12px; }
+  </style>
+</head>
+<body>
+  <div class="app">
+    <div id="shell-status" class="notice" hidden></div>
+    <header class="bar">
+      <strong>Rocko DAW</strong>
+      <select id="project-select" class="field" aria-label="Project"></select>
+      <button id="btn-new-proj" class="btn" type="button">+ Project</button>
+      <label class="row">BPM <input id="bpm-input" class="field" type="number" min="40" max="240" value="120" style="width:74px"></label>
+      <button id="btn-play" class="btn btn-primary" type="button">Play</button>
+      <button id="btn-stop" class="btn" type="button">Stop</button>
+      <button id="btn-metro" class="btn" type="button">Click: Off</button>
+      <button id="btn-demo" class="btn" type="button">Starter Groove</button>
+      <button id="btn-export" class="btn" type="button">Export MIDI</button>
+      <button id="btn-render" class="btn" type="button">FluidSynth WAV</button>
+      <button id="btn-ai" class="btn" type="button">AI Track Brief</button>
+      <button id="btn-packs" class="btn" type="button">Optional Packs</button>
+      <span id="rev-pill" class="pill">rev -</span>
+    </header>
+
+    <div id="banner" class="notice" hidden></div>
+
+    <main class="daw-main">
+      <section class="tracks-col">
+        <div class="row" style="justify-content:space-between">
+          <strong>Tracks &amp; Mixer</strong>
+          <button id="btn-add-track" class="mini-btn" type="button">+ Track</button>
+        </div>
+        <div id="tracks-list" class="tracks-col"></div>
+      </section>
+
+      <section class="roll-wrap">
+        <div class="row" style="justify-content:space-between">
+          <div class="row">
+            <strong id="active-track-label">Piano Roll</strong>
+            <span class="pill">Click cells to add/remove notes (16th grid · 2 bars)</span>
+          </div>
+          <button id="btn-clear-track" class="mini-btn" type="button">Clear Track Notes</button>
+        </div>
+        <div class="roll-grid-scroll">
+          <table id="piano-roll" class="roll-table"></table>
+        </div>
+      </section>
+    </main>
+
+    <aside id="drawer-packs" class="drawer" hidden>
+      <div class="row" style="justify-content:space-between">
+        <strong>Optional DAW Sub-Packs</strong>
+        <button id="close-packs" class="mini-btn" type="button">Close</button>
+      </div>
+      <div class="notice">Optional companion apps keep core Rocko DAW MIT-clean and lightweight. Toggle or view side-by-side update plans below.</div>
+      <div id="packs-list" style="display:flex;flex-direction:column;gap:8px"></div>
+    </aside>
+
+    <aside id="drawer-ai" class="drawer" hidden>
+      <div class="row" style="justify-content:space-between">
+        <strong>AI Track &amp; Sound Generator Brief</strong>
+        <button id="close-ai" class="mini-btn" type="button">Close</button>
+      </div>
+      <div class="notice">Use Rocko's native creative engines (Stable Audio Lab, ACE-Step 1.5, Chatterbox TTS, or python-audio-separator) to generate audio stems or ask Rocko to compose MIDI tracks straight into this project.</div>
+      <label class="field">Target Engine
+        <select id="ai-engine" class="field">
+          <option value="stable-audio">Native Stable Audio Lab (SFX / Loops / Textures)</option>
+          <option value="ace-step">Native ACE-Step 1.5 (Full Music / Stems / LoRA)</option>
+          <option value="stem-split">Native python-audio-separator (Demucs / RoFormer Stems)</option>
+          <option value="midi-compose">Rocko Agent MIDI Composer (Direct project_edit)</option>
+        </select>
+      </label>
+      <label class="field">Prompt / Musical Direction
+        <textarea id="ai-prompt" class="field" rows="4" placeholder="e.g., Warm analog synthwave bassline in C minor at 120 BPM with punchy snare"></textarea>
+      </label>
+      <button id="btn-copy-brief" class="btn btn-primary" type="button">Build Ready-to-Send Rocko Brief</button>
+      <pre id="ai-brief-out" class="panel mono" style="white-space:pre-wrap;margin:0" hidden></pre>
+    </aside>
+  </div>
+  <script type="module" src="app.js"></script>
+</body>
+</html>

@@ -1,0 +1,453 @@
+{
+  "schema_version": 1,
+  "app_id": "rocko-daw",
+  "name": "Rocko DAW",
+  "version": "0.1.0",
+  "description": "AI-native multi-track DAW for Agent Rocko: Web Audio synth & piano roll, multi-track arrangement, pure-Python MIDI import/export, optional FluidSynth rendering, native AR audio/Omni bridge, and modular optional sub-packs.",
+  "tier": 2,
+  "uses_rocko_components": [],
+  "isolate_from_shared": false,
+  "python": {
+    "version": "3.14.7",
+    "entrypoint": "src/main.py",
+    "requirements": ["PyYAML==6.0.3"]
+  },
+  "resources": {
+    "gpu": false,
+    "min_vram_mb": 0,
+    "max_timeout_seconds": 300
+  },
+  "ui": {
+    "entrypoint": "ui/index.html"
+  },
+  "permissions": [
+    "data.read",
+    "data.write"
+  ],
+  "tools": [
+    {
+      "name": "project_list",
+      "description": "List saved DAW projects.",
+      "handler": "python",
+      "permissions": ["data.read"],
+      "input_schema": {
+        "type": "object",
+        "properties": {},
+        "additionalProperties": false
+      },
+      "output_schema": {
+        "type": "object",
+        "properties": {
+          "ok": {"type": "boolean"},
+          "projects": {
+            "type": "array",
+            "maxItems": 200,
+            "items": {
+              "type": "object",
+              "properties": {
+                "id": {"type": "string"},
+                "name": {"type": "string"},
+                "revision": {"type": "integer"}
+              },
+              "additionalProperties": false
+            }
+          },
+          "error": {
+            "type": "object",
+            "properties": {
+              "code": {"type": "string"},
+              "message": {"type": "string"},
+              "current_revision": {"type": "integer"}
+            },
+            "additionalProperties": false
+          }
+        },
+        "required": ["ok"],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "project_create",
+      "description": "Create a new multi-track DAW project.",
+      "handler": "python",
+      "permissions": ["data.read", "data.write"],
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "name": {"type": "string", "maxLength": 120},
+          "bpm": {"type": "integer", "minimum": 20, "maximum": 320}
+        },
+        "required": ["name"],
+        "additionalProperties": false
+      },
+      "output_schema": {
+        "type": "object",
+        "properties": {
+          "ok": {"type": "boolean"},
+          "project_id": {"type": "string"},
+          "revision": {"type": "integer"},
+          "bpm": {"type": "integer"},
+          "error": {
+            "type": "object",
+            "properties": {
+              "code": {"type": "string"},
+              "message": {"type": "string"},
+              "current_revision": {"type": "integer"}
+            },
+            "additionalProperties": false
+          }
+        },
+        "required": ["ok"],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "project_read",
+      "description": "Read a project section (meta, tracks, clips, notes, audio_refs) with bounded pagination.",
+      "handler": "python",
+      "permissions": ["data.read"],
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "project_id": {"type": "string", "maxLength": 64},
+          "section": {"type": "string", "enum": ["meta", "tracks", "clips", "notes", "audio_refs"]},
+          "offset": {"type": "integer", "minimum": 0},
+          "limit": {"type": "integer", "minimum": 1, "maximum": 500}
+        },
+        "required": ["project_id", "section"],
+        "additionalProperties": false
+      },
+      "output_schema": {
+        "type": "object",
+        "properties": {
+          "ok": {"type": "boolean"},
+          "project_id": {"type": "string"},
+          "section": {"type": "string"},
+          "revision": {"type": "integer"},
+          "bpm": {"type": "integer"},
+          "name": {"type": "string"},
+          "records": {
+            "type": "array",
+            "maxItems": 500,
+            "items": {"type": "string"}
+          },
+          "total": {"type": "integer"},
+          "error": {
+            "type": "object",
+            "properties": {
+              "code": {"type": "string"},
+              "message": {"type": "string"},
+              "current_revision": {"type": "integer"}
+            },
+            "additionalProperties": false
+          }
+        },
+        "required": ["ok"],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "project_edit",
+      "description": "Apply atomic, idempotent, revision-checked edits to tracks, clips, notes, audio_refs, or meta.",
+      "handler": "python",
+      "permissions": ["data.read", "data.write"],
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "project_id": {"type": "string", "maxLength": 64},
+          "expected_revision": {"type": "integer", "minimum": 1},
+          "request_id": {"type": "string", "maxLength": 128},
+          "edits": {
+            "type": "array",
+            "maxItems": 250,
+            "items": {
+              "type": "object",
+              "properties": {
+                "op": {"type": "string", "enum": ["put", "delete"]},
+                "section": {"type": "string", "enum": ["meta", "tracks", "clips", "notes", "audio_refs"]},
+                "id": {"type": "string", "maxLength": 64},
+                "record": {"type": "string", "maxLength": 4096}
+              },
+              "required": ["op", "section", "id"],
+              "additionalProperties": false
+            }
+          }
+        },
+        "required": ["project_id", "expected_revision", "request_id", "edits"],
+        "additionalProperties": false
+      },
+      "output_schema": {
+        "type": "object",
+        "properties": {
+          "ok": {"type": "boolean"},
+          "project_id": {"type": "string"},
+          "revision": {"type": "integer"},
+          "applied": {"type": "integer"},
+          "error": {
+            "type": "object",
+            "properties": {
+              "code": {"type": "string"},
+              "message": {"type": "string"},
+              "current_revision": {"type": "integer"}
+            },
+            "additionalProperties": false
+          }
+        },
+        "required": ["ok"],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "midi_import",
+      "description": "Import a Standard MIDI File in base64 chunks into a MIDI track clip.",
+      "handler": "python",
+      "permissions": ["data.read", "data.write"],
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "project_id": {"type": "string", "maxLength": 64},
+          "expected_revision": {"type": "integer", "minimum": 1},
+          "request_id": {"type": "string", "maxLength": 128},
+          "track_id": {"type": "string", "maxLength": 64},
+          "offset": {"type": "integer", "minimum": 0},
+          "base64": {"type": "string", "maxLength": 24000},
+          "done": {"type": "boolean"}
+        },
+        "required": ["project_id", "expected_revision", "request_id", "track_id", "offset", "base64", "done"],
+        "additionalProperties": false
+      },
+      "output_schema": {
+        "type": "object",
+        "properties": {
+          "ok": {"type": "boolean"},
+          "next_offset": {"type": "integer"},
+          "revision": {"type": "integer"},
+          "clip_id": {"type": "string"},
+          "notes_imported": {"type": "integer"},
+          "error": {
+            "type": "object",
+            "properties": {
+              "code": {"type": "string"},
+              "message": {"type": "string"},
+              "current_revision": {"type": "integer"}
+            },
+            "additionalProperties": false
+          }
+        },
+        "required": ["ok"],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "midi_export",
+      "description": "Export a project's MIDI tracks as a Standard MIDI File in base64 chunks.",
+      "handler": "python",
+      "permissions": ["data.read"],
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "project_id": {"type": "string", "maxLength": 64},
+          "offset": {"type": "integer", "minimum": 0}
+        },
+        "required": ["project_id"],
+        "additionalProperties": false
+      },
+      "output_schema": {
+        "type": "object",
+        "properties": {
+          "ok": {"type": "boolean"},
+          "base64": {"type": "string"},
+          "next_offset": {"type": "integer"},
+          "done": {"type": "boolean"},
+          "revision": {"type": "integer"},
+          "error": {
+            "type": "object",
+            "properties": {
+              "code": {"type": "string"},
+              "message": {"type": "string"},
+              "current_revision": {"type": "integer"}
+            },
+            "additionalProperties": false
+          }
+        },
+        "required": ["ok"],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "midi_render",
+      "description": "Render project MIDI to WAV using local FluidSynth + SoundFont when installed (fails closed if absent).",
+      "handler": "python",
+      "permissions": ["data.read", "data.write"],
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "project_id": {"type": "string", "maxLength": 64}
+        },
+        "required": ["project_id"],
+        "additionalProperties": false
+      },
+      "output_schema": {
+        "type": "object",
+        "properties": {
+          "ok": {"type": "boolean"},
+          "relative_path": {"type": "string"},
+          "sha256": {"type": "string"},
+          "bytes": {"type": "integer"},
+          "error": {
+            "type": "object",
+            "properties": {
+              "code": {"type": "string"},
+              "message": {"type": "string"},
+              "current_revision": {"type": "integer"}
+            },
+            "additionalProperties": false
+          }
+        },
+        "required": ["ok"],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "pack_list",
+      "description": "List optional companion DAW sub-packs (analysis, FX/pedalboard, synths, HeartMuLa, Deformer) and their statuses.",
+      "handler": "python",
+      "permissions": ["data.read"],
+      "input_schema": {
+        "type": "object",
+        "properties": {},
+        "additionalProperties": false
+      },
+      "output_schema": {
+        "type": "object",
+        "properties": {
+          "ok": {"type": "boolean"},
+          "packs": {
+            "type": "array",
+            "maxItems": 32,
+            "items": {
+              "type": "object",
+              "properties": {
+                "pack_id": {"type": "string"},
+                "app_id": {"type": "string"},
+                "name": {"type": "string"},
+                "license": {"type": "string"},
+                "license_review": {"type": "string"},
+                "enabled": {"type": "boolean"},
+                "status": {"type": "string"},
+                "installed_version": {"type": "string"},
+                "available_version": {"type": "string"},
+                "checked_at": {"type": "string"},
+                "summary": {"type": "string"}
+              },
+              "additionalProperties": false
+            }
+          },
+          "error": {
+            "type": "object",
+            "properties": {
+              "code": {"type": "string"},
+              "message": {"type": "string"}
+            },
+            "additionalProperties": false
+          }
+        },
+        "required": ["ok"],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "pack_set",
+      "description": "Update an optional companion sub-pack's enabled toggle or recorded installation/update status.",
+      "handler": "python",
+      "permissions": ["data.read", "data.write"],
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "pack_id": {"type": "string", "maxLength": 48},
+          "enabled": {"type": "boolean"},
+          "status": {"type": "string", "enum": ["unknown", "missing", "installed", "disabled", "update_available", "failed"]},
+          "installed_version": {"type": "string", "maxLength": 40},
+          "available_version": {"type": "string", "maxLength": 40},
+          "checked_at": {"type": "string", "maxLength": 64}
+        },
+        "required": ["pack_id"],
+        "additionalProperties": false
+      },
+      "output_schema": {
+        "type": "object",
+        "properties": {
+          "ok": {"type": "boolean"},
+          "pack": {
+            "type": "object",
+            "properties": {
+              "pack_id": {"type": "string"},
+              "app_id": {"type": "string"},
+              "name": {"type": "string"},
+              "license": {"type": "string"},
+              "license_review": {"type": "string"},
+              "enabled": {"type": "boolean"},
+              "status": {"type": "string"},
+              "installed_version": {"type": "string"},
+              "available_version": {"type": "string"},
+              "checked_at": {"type": "string"},
+              "summary": {"type": "string"}
+            },
+            "additionalProperties": false
+          },
+          "error": {
+            "type": "object",
+            "properties": {
+              "code": {"type": "string"},
+              "message": {"type": "string"}
+            },
+            "additionalProperties": false
+          }
+        },
+        "required": ["ok"],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "pack_update_plan",
+      "description": "Return safe side-by-side upgrade & rollback instructions for an optional companion sub-pack.",
+      "handler": "python",
+      "permissions": ["data.read"],
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "pack_id": {"type": "string", "maxLength": 48}
+        },
+        "required": ["pack_id"],
+        "additionalProperties": false
+      },
+      "output_schema": {
+        "type": "object",
+        "properties": {
+          "ok": {"type": "boolean"},
+          "pack_id": {"type": "string"},
+          "steps": {
+            "type": "array",
+            "maxItems": 16,
+            "items": {"type": "string"}
+          },
+          "data_note": {"type": "string"},
+          "permission_note": {"type": "string"},
+          "error": {
+            "type": "object",
+            "properties": {
+              "code": {"type": "string"},
+              "message": {"type": "string"}
+            },
+            "additionalProperties": false
+          }
+        },
+        "required": ["ok"],
+        "additionalProperties": false
+      }
+    }
+  ],
+  "source": {
+    "kind": "local"
+  }
+}
