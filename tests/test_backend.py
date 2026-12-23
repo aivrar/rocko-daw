@@ -13,7 +13,7 @@ import main  # noqa: E402
 ALLOWED = {"schema_version", "app_id", "name", "version", "description", "tier", "uses_rocko_components",
            "isolate_from_shared", "python", "resources", "ui", "tools", "permissions", "source"}
 TOOLS = {"project_list", "project_create", "project_read", "project_edit", "midi_import", "midi_export",
-         "midi_render", "pack_list", "pack_set", "pack_update_plan"}
+         "midi_render", "pack_list", "pack_set", "pack_update_plan", "ace_flash_plan"}
 
 
 @pytest.fixture

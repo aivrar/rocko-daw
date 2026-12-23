@@ -11,6 +11,7 @@ import uuid
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import db  # noqa: E402
+import ace_flash  # noqa: E402
 import midi_io  # noqa: E402
 import midi_render as mr  # noqa: E402
 
@@ -341,6 +342,16 @@ def midi_render(con: sqlite3.Connection, a: dict, folder: Path) -> dict:
         raise DawError(exc.code, str(exc)) from None
 
 
+def ace_flash_plan(con: sqlite3.Connection, a: dict, folder: Path) -> dict:
+    pid = a.get("project_id")
+    row, rev = _proj(con, pid)
+    proj = {"id": row["id"], "name": row["name"], "bpm": int(row["bpm"]), "revision": rev}
+    try:
+        return ace_flash.build_plan(proj, a, folder)
+    except ace_flash.AceFlashError as exc:
+        raise DawError(exc.code, str(exc)) from None
+
+
 def _packs(tool: str, a: dict, ctx: dict, con: sqlite3.Connection) -> dict:
     try:
         import packs
@@ -372,6 +383,8 @@ def invoke(tool: str, arguments: dict, context: dict) -> dict:
                 res = _packs(tool, a, context, con)
             elif tool == "midi_render":
                 res = midi_render(con, a, folder)
+            elif tool == "ace_flash_plan":
+                res = ace_flash_plan(con, a, folder)
             elif tool in (
                 "project_list",
                 "project_create",

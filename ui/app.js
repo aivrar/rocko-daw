@@ -456,10 +456,43 @@ function wireEvents() {
   $('close-packs').addEventListener('click', () => { $('drawer-packs').hidden = true; });
   $('btn-ai').addEventListener('click', () => { $('drawer-ai').hidden = false; });
   $('close-ai').addEventListener('click', () => { $('drawer-ai').hidden = true; });
+  $('btn-flash-plan').addEventListener('click', async () => {
+    if (!currentProject) return;
+    const eng = $('ai-engine').value;
+    const backend = eng === 'ace-flash-studio' ? 'pytorch' : 'gguf';
+    const description = $('ai-prompt').value.trim() || 'Warm analog synthwave groove with crisp drums and expressive lead';
+    const lyrics = ($('ai-lyrics')?.value || '').trim();
+    try {
+      const r = await api('ace_flash_plan', {
+        project_id: currentProject.id,
+        description,
+        lyrics,
+        backend,
+        quant: 'flash-q4',
+      });
+      const out = $('ai-brief-out');
+      out.textContent =
+        `# ACE Music V1 Flash (${r.pack_id})\n` +
+        `Runtime detected: ${r.runtime_detected ? r.runtime_binary : 'Not installed yet'}\n` +
+        `Command: ${r.cli_command}\n` +
+        `Note: ${r.install_note}\n\n` +
+        r.plan_json;
+      out.hidden = false;
+      showBanner(`Generated ACE Music V1 Flash plan (${r.pack_id}) @ ${currentProject.bpm} BPM.`);
+    } catch (err) {
+      showBanner(err.message, true);
+    }
+  });
   $('btn-copy-brief').addEventListener('click', () => {
     const eng = $('ai-engine').value;
     const dir = $('ai-prompt').value.trim() || 'Upbeat electronic synth groove';
-    const text = `[Rocko DAW -> ${eng}]\nProject: ${currentProject?.name} (${currentProject?.id}) @ ${currentProject?.bpm} BPM\nTracks: ${tracks.map((t) => t.name).join(', ')}\nRequest: ${dir}`;
+    const lyrics = ($('ai-lyrics')?.value || '').trim();
+    const text =
+      `[Rocko DAW -> ${eng}]\n` +
+      `Project: ${currentProject?.name} (${currentProject?.id}) @ ${currentProject?.bpm} BPM\n` +
+      `Tracks: ${tracks.map((t) => t.name).join(', ')}\n` +
+      `Request: ${dir}` +
+      (lyrics ? `\nLyrics:\n${lyrics}` : '');
     const out = $('ai-brief-out');
     out.textContent = text;
     out.hidden = false;

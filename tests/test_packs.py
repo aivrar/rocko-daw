@@ -17,11 +17,16 @@ def call(con, tool, **a):
 
 def test_catalog_fields():
     cat = json.loads((ROOT / "rocko-packs.json").read_text("utf-8"))
-    assert {p["pack_id"] for p in cat["packs"]} == {"analysis", "essentia", "fx", "synths", "heart", "deformer"}
+    assert {p["pack_id"] for p in cat["packs"]} == {
+        "analysis", "essentia", "fx", "synths", "heart", "ace-flash-gguf", "ace-flash-studio", "deformer",
+    }
     for p in cat["packs"]:
         assert set(p) == FIELDS and p["commit"] is None and p["repository"] is None
         assert p["license_review"] == "pending"
-    assert [p for p in cat["packs"] if p["pack_id"] == "heart"][0]["python_minor"] == 12
+    by_id = {p["pack_id"]: p for p in cat["packs"]}
+    assert by_id["heart"]["python_minor"] == 12
+    assert by_id["ace-flash-gguf"]["license"] == "Apache-2.0"
+    assert by_id["ace-flash-studio"]["license"] == "Apache-2.0"
 
 
 def test_gpl_off_by_default():
@@ -55,7 +60,7 @@ def test_bad_inputs():
 
 
 def test_update_plan_never_removes():
-    for pid in ("fx", "heart", "synths"):
+    for pid in ("fx", "heart", "ace-flash-gguf", "ace-flash-studio", "synths"):
         r = call(sqlite3.connect(":memory:"), "pack_update_plan", pack_id=pid)
         assert r["ok"] and r["steps"] and r["data_note"] and r["permission_note"]
         assert "remove" not in json.dumps(r).lower()

@@ -2,8 +2,8 @@
   "schema_version": 1,
   "app_id": "rocko-daw",
   "name": "Rocko DAW",
-  "version": "0.1.0",
-  "description": "AI-native multi-track DAW for Agent Rocko: Web Audio synth & piano roll, multi-track arrangement, pure-Python MIDI import/export, optional FluidSynth rendering, native AR audio/Omni bridge, and modular optional sub-packs.",
+  "version": "0.2.0",
+  "description": "AI-native multi-track DAW for Agent Rocko: Web Audio synth & piano roll, multi-track arrangement, pure-Python MIDI import/export, optional FluidSynth rendering, ACE Music V1 Flash song planner, native AR audio/Omni bridge, and modular optional sub-packs.",
   "tier": 2,
   "uses_rocko_components": [],
   "isolate_from_shared": false,
@@ -310,7 +310,7 @@
     },
     {
       "name": "pack_list",
-      "description": "List optional companion DAW sub-packs (analysis, FX/pedalboard, synths, HeartMuLa, Deformer) and their statuses.",
+      "description": "List optional companion DAW sub-packs (analysis, FX/pedalboard, synths, HeartMuLa, ACE Music V1 Flash GGUF/Studio, Deformer) and their statuses.",
       "handler": "python",
       "permissions": ["data.read"],
       "input_schema": {
@@ -433,6 +433,54 @@
           },
           "data_note": {"type": "string"},
           "permission_note": {"type": "string"},
+          "error": {
+            "type": "object",
+            "properties": {
+              "code": {"type": "string"},
+              "message": {"type": "string"}
+            },
+            "additionalProperties": false
+          }
+        },
+        "required": ["ok"],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "ace_flash_plan",
+      "description": "Build a ready-to-run ACE Music V1 Flash song plan (GGUF lightweight or PyTorch/vLLM studio) bound to a DAW project's BPM and check local acemusic runtime presence.",
+      "handler": "python",
+      "permissions": ["data.read"],
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "project_id": {"type": "string", "maxLength": 64},
+          "description": {"type": "string", "maxLength": 1000},
+          "lyrics": {"type": "string", "maxLength": 8000},
+          "language": {"type": "string", "maxLength": 24},
+          "key": {"type": "string", "maxLength": 32},
+          "meter": {"type": "string", "maxLength": 16},
+          "bpm": {"type": "integer", "minimum": 20, "maximum": 320},
+          "duration_seconds": {"type": "integer", "minimum": 10, "maximum": 360},
+          "backend": {"type": "string", "enum": ["gguf", "pytorch"]},
+          "quant": {"type": "string", "enum": ["flash-q4", "flash-q8", "flash-f16"]},
+          "abc_score": {"type": "string", "maxLength": 8000}
+        },
+        "required": ["project_id", "description"],
+        "additionalProperties": false
+      },
+      "output_schema": {
+        "type": "object",
+        "properties": {
+          "ok": {"type": "boolean"},
+          "pack_id": {"type": "string"},
+          "backend": {"type": "string"},
+          "runtime_detected": {"type": "boolean"},
+          "runtime_binary": {"type": "string"},
+          "plan_json": {"type": "string"},
+          "cli_command": {"type": "string"},
+          "install_note": {"type": "string"},
+          "storage_dir": {"type": "string"},
           "error": {
             "type": "object",
             "properties": {

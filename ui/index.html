@@ -93,9 +93,11 @@
         <strong>AI Track &amp; Sound Generator Brief</strong>
         <button id="close-ai" class="mini-btn" type="button">Close</button>
       </div>
-      <div class="notice">Use Rocko's native creative engines (Stable Audio Lab, ACE-Step 1.5, Chatterbox TTS, or python-audio-separator) to generate audio stems or ask Rocko to compose MIDI tracks straight into this project.</div>
+      <div class="notice">Use Rocko's native creative engines (Stable Audio Lab, ACE-Step 1.5, Chatterbox TTS, python-audio-separator) or the optional <strong>ACE Music V1 Flash</strong> pack (Apache-2.0, GGUF or PyTorch/vLLM) to build ready-to-run song plans or ask Rocko to compose MIDI straight into this project.</div>
       <label class="field">Target Engine
         <select id="ai-engine" class="field">
+          <option value="ace-flash-gguf">ACE Music V1 Flash (GGUF · Lightweight · 8+ GB VRAM)</option>
+          <option value="ace-flash-studio">ACE Music V1 Flash (Studio · PyTorch/vLLM · ABC &amp; LoRA)</option>
           <option value="stable-audio">Native Stable Audio Lab (SFX / Loops / Textures)</option>
           <option value="ace-step">Native ACE-Step 1.5 (Full Music / Stems / LoRA)</option>
           <option value="stem-split">Native python-audio-separator (Demucs / RoFormer Stems)</option>
@@ -103,9 +105,15 @@
         </select>
       </label>
       <label class="field">Prompt / Musical Direction
-        <textarea id="ai-prompt" class="field" rows="4" placeholder="e.g., Warm analog synthwave bassline in C minor at 120 BPM with punchy snare"></textarea>
+        <textarea id="ai-prompt" class="field" rows="3" placeholder="e.g., Warm analog synthwave bassline in C minor at 120 BPM with punchy snare"></textarea>
       </label>
-      <button id="btn-copy-brief" class="btn btn-primary" type="button">Build Ready-to-Send Rocko Brief</button>
+      <label class="field">Lyrics (optional · for ACE Music V1 Flash / ACE-Step)
+        <textarea id="ai-lyrics" class="field" rows="3" placeholder="[Verse 1]&#10;Neon lights across the rain..."></textarea>
+      </label>
+      <div class="row">
+        <button id="btn-flash-plan" class="btn btn-primary" type="button">Generate ACE Flash Plan JSON</button>
+        <button id="btn-copy-brief" class="btn" type="button">Copy Rocko Chat Brief</button>
+      </div>
       <pre id="ai-brief-out" class="panel mono" style="white-space:pre-wrap;margin:0" hidden></pre>
     </aside>
   </div>
