@@ -2,7 +2,7 @@
   "schema_version": 1,
   "app_id": "rocko-daw",
   "name": "Rocko DAW",
-  "version": "0.2.2",
+  "version": "0.2.3",
   "description": "AI-native multi-track DAW for Agent Rocko: Web Audio synth & piano roll, multi-track arrangement, pure-Python MIDI import/export, optional FluidSynth rendering, ACE Music V1 Flash song planner, native AR audio/Omni bridge, and modular optional sub-packs.",
   "tier": 2,
   "uses_rocko_components": [],
