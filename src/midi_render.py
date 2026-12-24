@@ -1,11 +1,19 @@
-"""Optional offline FluidSynth MIDI-to-WAV renderer (fails closed when absent)."""
+"""Offline MIDI-to-WAV renderer: optional FluidSynth + SoundFont, plus built-in pure-Python stereo synth."""
 from __future__ import annotations
 
+from array import array
 import hashlib
+import math
 import os
 from pathlib import Path
 import shutil
 import subprocess
+import wave
+
+SAMPLE_RATE = 44100
+PPQ = 480
+MAX_BUILTIN_SECONDS = 180.0
+VALID_ENGINES = frozenset({"fluidsynth", "builtin", "auto"})
 
 
 class RenderError(RuntimeError):
@@ -32,18 +40,304 @@ def _find_soundfont(app_dir: Path) -> Path | None:
     return None
 
 
-def render(app_dir: Path, project_id: str, revision: int, midi_bytes: bytes) -> dict:
+def _track_role(track: dict) -> str:
+    voice = str(track.get("voice") or "").strip().lower()
+    name = str(track.get("name") or "").strip().lower()
+    text = f"{voice} {name}"
+    if track.get("channel") == 9 or any(
+        tok in text for tok in ("drum", "kick", "snare", "clap", "hat", "hihat", "perc", "cymbal", "tom", "kit")
+    ):
+        return "drums"
+    if any(tok in text for tok in ("bass", "sub", "808")):
+        return "bass"
+    if any(tok in text for tok in ("pad", "chord", "string", "atmo", "synth pad", "warm")):
+        return "pad"
+    if any(tok in text for tok in ("arp", "pluck", "bell", "keys", "piano", "mallet")):
+        return "pluck"
+    return "lead"
+
+
+def _add_drum_hit(
+    left: array,
+    right: array,
+    start_idx: int,
+    pitch: int,
+    amp: float,
+    pan_l: float,
+    pan_r: float,
+) -> None:
+    total = len(left)
+    # Deterministic LCG noise for crisp snares/hats without mutating global RNG.
+    seed = (start_idx * 1103515245 + pitch * 12345) & 0x7FFFFFFF
+
+    if pitch in (35, 36):  # Kick drum: pitch-swept sub punch
+        n = min(int(0.28 * SAMPLE_RATE), total - start_idx)
+        phase = 0.0
+        for i in range(n):
+            t = i / SAMPLE_RATE
+            freq = 44.0 + 96.0 * math.exp(-t * 32.0)
+            phase += 2.0 * math.pi * freq / SAMPLE_RATE
+            env = math.exp(-t * 12.0) * (1.0 if i > 40 else i / 40.0)
+            click = 0.25 * math.exp(-t * 220.0)
+            s = amp * 1.15 * (math.sin(phase) * env + click)
+            idx = start_idx + i
+            left[idx] += s * pan_l
+            right[idx] += s * pan_r
+    elif pitch in (38, 39, 40):  # Snare / Clap: body + crisp noise snap
+        n = min(int(0.22 * SAMPLE_RATE), total - start_idx)
+        for i in range(n):
+            t = i / SAMPLE_RATE
+            seed = (seed * 1103515245 + 12345) & 0x7FFFFFFF
+            noise = (seed / 0x3FFFFFFF) - 1.0
+            body = math.sin(2.0 * math.pi * 185.0 * t) * math.exp(-t * 28.0)
+            snap = noise * math.exp(-t * 19.0)
+            s = amp * 0.78 * (0.45 * body + 0.65 * snap)
+            idx = start_idx + i
+            left[idx] += s * pan_l
+            right[idx] += s * pan_r
+    else:  # Closed/Open Hi-Hat / Cymbal / Perc
+        decay = 14.0 if pitch in (46, 49, 51) else 52.0
+        dur = 0.26 if pitch in (46, 49, 51) else 0.075
+        n = min(int(dur * SAMPLE_RATE), total - start_idx)
+        prev = 0.0
+        for i in range(n):
+            t = i / SAMPLE_RATE
+            seed = (seed * 1103515245 + 12345) & 0x7FFFFFFF
+            raw = (seed / 0x3FFFFFFF) - 1.0
+            # Simple 1st-order high-pass filter for crisp metallic shimmer.
+            hp = raw - 0.85 * prev
+            prev = raw
+            s = amp * 0.42 * hp * math.exp(-t * decay)
+            idx = start_idx + i
+            left[idx] += s * pan_l
+            right[idx] += s * pan_r
+
+
+def _add_melodic_note(
+    left: array,
+    right: array,
+    start_idx: int,
+    dur_samples: int,
+    pitch: int,
+    amp: float,
+    role: str,
+    pan_l: float,
+    pan_r: float,
+) -> None:
+    total = len(left)
+    freq = 440.0 * (2.0 ** ((pitch - 69) / 12.0))
+    w1 = 2.0 * math.pi * freq / SAMPLE_RATE
+
+    if role == "pad":
+        attack = int(0.14 * SAMPLE_RATE)
+        release = int(0.35 * SAMPLE_RATE)
+        w_det = w1 * 1.0045
+        gain = amp * 0.34
+    elif role == "bass":
+        attack = int(0.008 * SAMPLE_RATE)
+        release = int(0.09 * SAMPLE_RATE)
+        w_det = w1 * 0.5
+        gain = amp * 0.52
+    elif role == "pluck":
+        attack = int(0.004 * SAMPLE_RATE)
+        release = int(0.14 * SAMPLE_RATE)
+        w_det = w1 * 2.0
+        gain = amp * 0.36
+    else:  # lead
+        attack = int(0.012 * SAMPLE_RATE)
+        release = int(0.16 * SAMPLE_RATE)
+        w_det = w1 * 1.003
+        gain = amp * 0.38
+
+    n = min(dur_samples + release, total - start_idx)
+    if n <= 0:
+        return
+
+    for i in range(n):
+        if i < attack:
+            env = i / attack
+        elif i < dur_samples:
+            if role == "pluck":
+                env = 0.25 + 0.75 * math.exp(-(i - attack) / (0.14 * SAMPLE_RATE))
+            elif role == "bass":
+                env = 0.65 + 0.35 * math.exp(-(i - attack) / (0.18 * SAMPLE_RATE))
+            else:
+                env = 1.0
+        else:
+            env = max(0.0, 1.0 - (i - dur_samples) / max(1, release))
+            if role == "pluck":
+                env *= 0.25 + 0.75 * math.exp(-max(0, dur_samples - attack) / (0.14 * SAMPLE_RATE))
+
+        p1 = w1 * i
+        if role == "bass":
+            val = 0.65 * math.sin(p1) + 0.25 * math.sin(2.0 * p1) + 0.10 * math.sin(3.0 * p1)
+            sl = sr = val
+        elif role == "pad":
+            p2 = w_det * i
+            sl = 0.65 * math.sin(p1) + 0.35 * math.sin(p2)
+            sr = 0.35 * math.sin(p1) + 0.65 * math.sin(p2 + 0.4)
+        elif role == "pluck":
+            val = 0.72 * math.sin(p1) + 0.22 * math.sin(w_det * i) + 0.08 * math.sin(3.0 * p1)
+            sl = sr = val
+        else:
+            p2 = w_det * i
+            val = 0.58 * math.sin(p1) + 0.24 * math.sin(2.0 * p1) + 0.18 * math.sin(p2)
+            sl = sr = val
+
+        g = gain * env
+        idx = start_idx + i
+        left[idx] += g * sl * pan_l
+        right[idx] += g * sr * pan_r
+
+
+def render_builtin(app_dir: Path, project: dict) -> dict:
+    """Zero-dependency pure-Python polyphonic stereo 44.1 kHz WAV renderer."""
+    pid = str(project["id"])
+    rev = int(project.get("revision") or 1)
+    bpm = max(20, min(320, int(project.get("bpm") or 120)))
+    sec_per_tick = 60.0 / (bpm * PPQ)
+
+    tracks = {
+        t["id"]: t
+        for t in project.get("tracks", [])
+        if isinstance(t, dict) and t.get("id") and t.get("kind", "midi") == "midi"
+    }
+    clips = {
+        c["id"]: c
+        for c in project.get("clips", [])
+        if isinstance(c, dict) and c.get("id")
+    }
+    ordered_tids = sorted(tracks, key=lambda tid: (int(tracks[tid].get("order", 0)), tid))
+    pan_map: dict[str, tuple[float, float]] = {}
+    for idx, tid in enumerate(ordered_tids):
+        role = _track_role(tracks[tid])
+        if role in ("drums", "bass"):
+            pan = 0.0
+        else:
+            pan = (-0.28 if idx % 2 == 0 else 0.28)
+        angle = (pan + 1.0) * math.pi * 0.25
+        pan_map[tid] = (math.cos(angle), math.sin(angle))
+
+    events: list[tuple[int, int, int, float, str, float, float]] = []
+    max_end_sec = 1.0
+    for note in project.get("notes", []):
+        clip = clips.get(note.get("clip_id"))
+        if not clip:
+            continue
+        tid = clip.get("track_id")
+        tr = tracks.get(tid)
+        if not tr or tr.get("muted"):
+            continue
+        start_tick = max(0, int(clip.get("start_tick", 0)) + int(note.get("start_tick", 0)))
+        len_ticks = max(1, int(note.get("length_ticks", 480)))
+        start_s = start_tick * sec_per_tick
+        dur_s = len_ticks * sec_per_tick
+        if start_s >= MAX_BUILTIN_SECONDS:
+            continue
+        end_s = min(MAX_BUILTIN_SECONDS, start_s + dur_s)
+        max_end_sec = max(max_end_sec, end_s + 0.6)
+        pitch = max(0, min(127, int(note.get("pitch", 60))))
+        vel = max(1, min(127, int(note.get("velocity", 90))))
+        vol = float(tr.get("volume", 0.85))
+        amp = (vel / 127.0) * max(0.0, min(1.5, vol))
+        pan_l, pan_r = pan_map.get(tid, (0.707, 0.707))
+        events.append((
+            int(start_s * SAMPLE_RATE),
+            max(1, int(dur_s * SAMPLE_RATE)),
+            pitch,
+            amp,
+            _track_role(tr),
+            pan_l,
+            pan_r,
+        ))
+
+    duration_s = min(MAX_BUILTIN_SECONDS, max(1.0, max_end_sec))
+    total_samples = int(duration_s * SAMPLE_RATE)
+    left = array("f", [0.0]) * total_samples
+    right = array("f", [0.0]) * total_samples
+
+    for start_idx, dur_samples, pitch, amp, role, pan_l, pan_r in events:
+        if start_idx >= total_samples:
+            continue
+        if role == "drums":
+            _add_drum_hit(left, right, start_idx, pitch, amp, pan_l, pan_r)
+        else:
+            _add_melodic_note(left, right, start_idx, dur_samples, pitch, amp, role, pan_l, pan_r)
+
+    # Master soft-clip + gentle normalization to ~-1.5 dBFS peak
+    peak = 1e-6
+    for i in range(total_samples):
+        lv = math.tanh(left[i])
+        rv = math.tanh(right[i])
+        left[i] = lv
+        right[i] = rv
+        a = abs(lv)
+        if a > peak:
+            peak = a
+        b = abs(rv)
+        if b > peak:
+            peak = b
+    scale = (0.84 / peak) if peak > 0.05 else 1.0
+
+    pcm = array("h")
+    for i in range(total_samples):
+        pcm.append(max(-32767, min(32767, int(left[i] * scale * 32767.0))))
+        pcm.append(max(-32767, min(32767, int(right[i] * scale * 32767.0))))
+
+    renders_dir = app_dir / "data" / "renders"
+    renders_dir.mkdir(parents=True, exist_ok=True)
+    wav_path = renders_dir / f"{pid}-r{rev}.wav"
+    with wave.open(str(wav_path), "wb") as wf:
+        wf.setnchannels(2)
+        wf.setsampwidth(2)
+        wf.setframerate(SAMPLE_RATE)
+        wf.writeframes(pcm.tobytes())
+
+    raw = wav_path.read_bytes()
+    return {
+        "relative_path": wav_path.relative_to(app_dir).as_posix(),
+        "sha256": hashlib.sha256(raw).hexdigest(),
+        "bytes": len(raw),
+        "engine": "builtin",
+        "duration_s": round(duration_s, 3),
+    }
+
+
+def render(
+    app_dir: Path,
+    project_id: str,
+    revision: int,
+    midi_bytes: bytes,
+    *,
+    engine: str = "fluidsynth",
+    project: dict | None = None,
+) -> dict:
+    mode = str(engine or "fluidsynth").strip().lower()
+    if mode not in VALID_ENGINES:
+        raise RenderError("render.bad_engine", f"engine must be one of {sorted(VALID_ENGINES)}")
+
+    if mode == "builtin":
+        if project is None:
+            raise RenderError("render.project_required", "project dict is required for builtin render")
+        return render_builtin(app_dir, project)
+
     fs = shutil.which("fluidsynth")
+    sf = _find_soundfont(app_dir) if fs else None
+
+    if mode == "auto" and (not fs or sf is None):
+        if project is None:
+            raise RenderError("render.project_required", "project dict is required for builtin fallback")
+        return render_builtin(app_dir, project)
+
     if not fs:
         raise RenderError(
             "fluidsynth.absent",
-            "FluidSynth CLI is not installed. Install optional fluidsynth + a .sf2 SoundFont to render WAV offline.",
+            "FluidSynth CLI is not installed. Pass engine='auto' or engine='builtin' for built-in stereo synth, or install optional fluidsynth + a .sf2 SoundFont.",
         )
-    sf = _find_soundfont(app_dir)
     if sf is None:
         raise RenderError(
             "fluidsynth.soundfont_missing",
-            "No .sf2/.sf3 SoundFont found under data/soundfonts/ or /usr/share/sounds/sf2/.",
+            "No .sf2/.sf3 SoundFont found under data/soundfonts/ or /usr/share/sounds/sf2/. Pass engine='auto' or engine='builtin' for built-in stereo synth.",
         )
     renders_dir = app_dir / "data" / "renders"
     renders_dir.mkdir(parents=True, exist_ok=True)
@@ -65,9 +359,10 @@ def render(app_dir: Path, project_id: str, revision: int, midi_bytes: bytes) -> 
             )
     finally:
         mid_path.unlink(missing_ok=True)
-    digest = hashlib.sha256(wav_path.read_bytes()).hexdigest()
+    raw = wav_path.read_bytes()
     return {
         "relative_path": wav_path.relative_to(app_dir).as_posix(),
-        "sha256": digest,
-        "bytes": wav_path.stat().st_size,
+        "sha256": hashlib.sha256(raw).hexdigest(),
+        "bytes": len(raw),
+        "engine": "fluidsynth",
     }

@@ -136,3 +136,33 @@ def test_render_without_fluidsynth(ctx, monkeypatch):
     pid, _ = mk(ctx)
     monkeypatch.setattr(main.mr.shutil, "which", lambda name: None)
     assert call(ctx, "midi_render", project_id=pid)["error"]["code"] == "fluidsynth.absent"
+
+
+def test_render_builtin_and_auto_fallback_stereo_wav(ctx, monkeypatch):
+    import wave
+
+    pid, rev = mk(ctx)
+    # Add a drum track (GM Ch 10) + bass track to exercise every voice path.
+    ed = [
+        put("tracks", {"id": "t_drums", "name": "Drums", "kind": "midi", "voice": "drums", "color": "#f43", "order": 1}),
+        put("clips", {"id": "c_drums", "track_id": "t_drums", "start_tick": 0, "length_ticks": 1920, "name": "Beat"}),
+        put("notes", {"id": "nd1", "clip_id": "c_drums", "pitch": 36, "start_tick": 0, "length_ticks": 120, "velocity": 110}),
+        put("notes", {"id": "nd2", "clip_id": "c_drums", "pitch": 38, "start_tick": 480, "length_ticks": 120, "velocity": 100}),
+        put("notes", {"id": "nd3", "clip_id": "c_drums", "pitch": 42, "start_tick": 240, "length_ticks": 80, "velocity": 85}),
+    ]
+    r_ed = call(ctx, "project_edit", project_id=pid, expected_revision=rev, request_id="r-drums", edits=ed)
+    assert r_ed["ok"], r_ed
+
+    monkeypatch.setattr(main.mr.shutil, "which", lambda name: None)
+    res = call(ctx, "midi_render", project_id=pid, engine="auto")
+    assert res["ok"] is True, res
+    assert res["engine"] == "builtin"
+    assert res["bytes"] > 44100
+    assert res["duration_s"] >= 1.0
+    wav_path = Path(ctx["db_path"]).parent.parent / res["relative_path"]
+    with wave.open(str(wav_path), "rb") as wf:
+        assert wf.getnchannels() == 2
+        assert wf.getsampwidth() == 2
+        assert wf.getframerate() == 44100
+        frames = wf.readframes(min(wf.getnframes(), 8820))
+        assert any(b != 0 for b in frames)

@@ -2,7 +2,7 @@
   "schema_version": 1,
   "app_id": "rocko-daw",
   "name": "Rocko DAW",
-  "version": "0.2.1",
+  "version": "0.2.2",
   "description": "AI-native multi-track DAW for Agent Rocko: Web Audio synth & piano roll, multi-track arrangement, pure-Python MIDI import/export, optional FluidSynth rendering, ACE Music V1 Flash song planner, native AR audio/Omni bridge, and modular optional sub-packs.",
   "tier": 2,
   "uses_rocko_components": [],
@@ -276,13 +276,14 @@
     },
     {
       "name": "midi_render",
-      "description": "Render project MIDI to WAV using local FluidSynth + SoundFont when installed (fails closed if absent).",
+      "description": "Render project MIDI to stereo 44.1 kHz WAV via FluidSynth+SoundFont (default), built-in zero-dependency polyphonic synth ('builtin'), or automatic fallback ('auto').",
       "handler": "python",
       "permissions": ["data.read", "data.write"],
       "input_schema": {
         "type": "object",
         "properties": {
-          "project_id": {"type": "string", "maxLength": 64}
+          "project_id": {"type": "string", "maxLength": 64},
+          "engine": {"type": "string", "enum": ["fluidsynth", "builtin", "auto"]}
         },
         "required": ["project_id"],
         "additionalProperties": false
@@ -294,6 +295,8 @@
           "relative_path": {"type": "string"},
           "sha256": {"type": "string"},
           "bytes": {"type": "integer"},
+          "engine": {"type": "string"},
+          "duration_s": {"type": "number"},
           "error": {
             "type": "object",
             "properties": {

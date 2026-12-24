@@ -446,8 +446,9 @@ function wireEvents() {
   });
   $('btn-render').addEventListener('click', async () => {
     try {
-      const r = await api('midi_render', { project_id: currentProject.id });
-      showBanner(`Rendered WAV via FluidSynth: ${r.relative_path} (${r.bytes} bytes).`);
+      const r = await api('midi_render', { project_id: currentProject.id, engine: 'auto' });
+      const label = r.engine === 'builtin' ? 'built-in stereo synth' : 'FluidSynth';
+      showBanner(`Rendered WAV via ${label}: ${r.relative_path} (${r.bytes} bytes).`);
     } catch (err) {
       showBanner(err.message, true);
     }

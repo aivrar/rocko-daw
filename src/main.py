@@ -336,8 +336,10 @@ def midi_export(con: sqlite3.Connection, a: dict) -> dict:
 def midi_render(con: sqlite3.Connection, a: dict, folder: Path) -> dict:
     pid = a.get("project_id")
     _, rev = _proj(con, pid)
+    proj = _load(con, pid)
+    engine = str(a.get("engine") or "fluidsynth")
     try:
-        return mr.render(folder, pid, rev, midi_io.build(_load(con, pid)))
+        return mr.render(folder, pid, rev, midi_io.build(proj), engine=engine, project=proj)
     except mr.RenderError as exc:
         raise DawError(exc.code, str(exc)) from None
 
