@@ -11,6 +11,7 @@ Read-only planner: never downloads models or starts background servers.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -100,18 +101,22 @@ def build_plan(project: dict, args: dict, app_folder: Path) -> dict:
     }
 
     safe_name = "".join(c if c.isalnum() or c in "-_" else "_" for c in project["name"])[:48] or "track"
-    out_file = f"data/renders/{safe_name}_{quant if backend == 'gguf' else 'flash'}.flac"
+    variant = quant if backend == "gguf" else "flash"
+    tag = hashlib.sha256(
+        f"{description}|{lyrics}|{bpm}|{key}|{duration}|{variant}".encode("utf-8")
+    ).hexdigest()[:8]
+    out_file = f"data/renders/{safe_name}_{variant}_{duration}s_{bpm}bpm_{tag}.flac"
     cmd_parts = [
         "acemusic",
         "run",
         json.dumps(description),
         "--model",
-        quant if backend == "gguf" else "flash",
+        variant,
         "-o",
         out_file,
     ]
     if lyrics:
-        cmd_parts.extend(["--lyrics-file", f"data/renders/{safe_name}_lyrics.txt"])
+        cmd_parts.extend(["--lyrics-file", f"data/renders/{safe_name}_{tag}_lyrics.txt"])
 
     rt = detect_runtime(app_folder)
     storage_hint = str(app_folder / "data" / "runtime" / "ace-music-v1-flash")

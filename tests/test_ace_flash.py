@@ -77,3 +77,33 @@ def test_ace_flash_plan_rejects_bad_inputs(tmp_path: Path):
 
     r_missing = main.invoke("ace_flash_plan", {"project_id": "proj-missing", "description": "Hi"}, ctx)
     assert r_missing["ok"] is False and r_missing["error"]["code"] == "daw.not_found"
+
+
+def test_ace_flash_unique_filenames_and_gm_drum_channel(tmp_path: Path):
+    import midi_io
+
+    ctx = _ctx(tmp_path)
+    pid = main.invoke("project_create", {"name": "Launch Window", "bpm": 118}, ctx)["project_id"]
+    p1 = main.invoke("ace_flash_plan", {"project_id": pid, "description": "Driving 60s promo", "duration_seconds": 60}, ctx)
+    p2 = main.invoke("ace_flash_plan", {"project_id": pid, "description": "Calm 160s narration bed", "duration_seconds": 160}, ctx)
+    assert p1["ok"] and p2["ok"]
+    assert p1["cli_command"] != p2["cli_command"]
+    assert "60s_118bpm" in p1["cli_command"] and "160s_118bpm" in p2["cli_command"]
+
+    smf = midi_io.build({
+        "bpm": 118,
+        "tracks": [
+            {"id": "t-kick", "name": "Kick Drum", "kind": "midi", "voice": "drums", "order": 0},
+            {"id": "t-bass", "name": "Analog Bass", "kind": "midi", "voice": "bass", "order": 1},
+        ],
+        "clips": [
+            {"id": "c-kick", "track_id": "t-kick", "start_tick": 0, "length_ticks": 480},
+            {"id": "c-bass", "track_id": "t-bass", "start_tick": 0, "length_ticks": 480},
+        ],
+        "notes": [
+            {"id": "n1", "clip_id": "c-kick", "pitch": 36, "start_tick": 0, "length_ticks": 120, "velocity": 110},
+            {"id": "n2", "clip_id": "c-bass", "pitch": 40, "start_tick": 0, "length_ticks": 240, "velocity": 95},
+        ],
+    })
+    assert bytes([0x99, 36, 110]) in smf  # GM Channel 10 (0x99) for drums
+    assert bytes([0x90, 40, 95]) in smf   # Channel 1 (0x90) for melodic bass

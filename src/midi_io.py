@@ -64,8 +64,23 @@ def build(project: dict[str, Any]) -> bytes:
     tempo_ev = b"\xff\x51\x03" + tempo_us.to_bytes(3, "big")
     smf_tracks.append(_make_track([(0, tempo_ev)]))
 
+    melodic_chans = [c for c in range(16) if c != 9]
+    melodic_idx = 0
     for idx, tr in enumerate(tracks_in):
-        chan = idx % 16
+        explicit_ch = tr.get("channel")
+        voice = str(tr.get("voice") or "").strip().lower()
+        name_lc = str(tr.get("name") or "").strip().lower()
+        is_drum = (
+            voice in {"drums", "drum", "percussion", "kit"}
+            or any(tok in name_lc for tok in ("drum", "kick", "snare", "clap", "hat", "hihat", "perc", "cymbal", "tom"))
+        )
+        if isinstance(explicit_ch, int) and not isinstance(explicit_ch, bool) and 0 <= explicit_ch <= 15:
+            chan = explicit_ch
+        elif is_drum:
+            chan = 9  # Standard General MIDI Channel 10 (0-indexed 9) for percussion.
+        else:
+            chan = melodic_chans[melodic_idx % len(melodic_chans)]
+            melodic_idx += 1
         evs: list[tuple[int, bytes]] = []
         name_bytes = str(tr.get("name") or f"Track {idx + 1}").encode("utf-8")[:64]
         evs.append((0, b"\xff\x03" + _vlq_encode(len(name_bytes)) + name_bytes))
