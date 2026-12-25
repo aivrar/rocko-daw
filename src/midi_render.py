@@ -70,7 +70,12 @@ def _add_drum_hit(
     # Deterministic LCG noise for crisp snares/hats without mutating global RNG.
     seed = (start_idx * 1103515245 + pitch * 12345) & 0x7FFFFFFF
 
-    if pitch in (35, 36):  # Kick drum: pitch-swept sub punch
+    # Support both General MIDI drum notes (35/36 kick, 38-40 snare) and
+    # Rocko DAW piano-roll drum octave (C3=48/49 kick, D3=50/E3=52 snare).
+    mod = pitch % 12
+    is_kick = pitch in (35, 36) or (pitch >= 48 and mod in (0, 1))
+    is_snare = pitch in (38, 39, 40) or (pitch >= 48 and mod in (2, 4))
+    if is_kick:  # Kick drum: pitch-swept sub punch
         n = min(int(0.28 * SAMPLE_RATE), total - start_idx)
         phase = 0.0
         for i in range(n):
@@ -83,7 +88,7 @@ def _add_drum_hit(
             idx = start_idx + i
             left[idx] += s * pan_l
             right[idx] += s * pan_r
-    elif pitch in (38, 39, 40):  # Snare / Clap: body + crisp noise snap
+    elif is_snare:  # Snare / Clap: body + crisp noise snap
         n = min(int(0.22 * SAMPLE_RATE), total - start_idx)
         for i in range(n):
             t = i / SAMPLE_RATE
@@ -220,13 +225,16 @@ def render_builtin(app_dir: Path, project: dict) -> dict:
 
     events: list[tuple[int, int, int, float, str, float, float]] = []
     max_end_sec = 1.0
+    any_solo = any(bool(t.get("solo")) for t in tracks.values())
     for note in project.get("notes", []):
         clip = clips.get(note.get("clip_id"))
         if not clip:
             continue
         tid = clip.get("track_id")
         tr = tracks.get(tid)
-        if not tr or tr.get("muted"):
+        if not tr or tr.get("mute") or tr.get("muted"):
+            continue
+        if any_solo and not tr.get("solo"):
             continue
         start_tick = max(0, int(clip.get("start_tick", 0)) + int(note.get("start_tick", 0)))
         len_ticks = max(1, int(note.get("length_ticks", 480)))
@@ -238,7 +246,10 @@ def render_builtin(app_dir: Path, project: dict) -> dict:
         max_end_sec = max(max_end_sec, end_s + 0.6)
         pitch = max(0, min(127, int(note.get("pitch", 60))))
         vel = max(1, min(127, int(note.get("velocity", 90))))
-        vol = float(tr.get("volume", 0.85))
+        raw_vol = tr.get("gain")
+        if raw_vol is None:
+            raw_vol = tr.get("volume", 0.85)
+        vol = float(raw_vol)
         amp = (vel / 127.0) * max(0.0, min(1.5, vol))
         pan_l, pan_r = pan_map.get(tid, (0.707, 0.707))
         events.append((

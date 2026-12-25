@@ -18,6 +18,37 @@ let clips = [];
 let notes = [];
 let selectedTrackId = null;
 let currentStep = -1;
+let editChain = Promise.resolve();
+
+function enqueueEdit(fn) {
+  editChain = editChain.then(fn, fn);
+  return editChain;
+}
+
+async function applyProjectEdits(prefix, buildEdits) {
+  if (!currentProject) return;
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    const edits = buildEdits();
+    if (!edits || !edits.length) return;
+    try {
+      await api('project_edit', {
+        project_id: currentProject.id,
+        expected_revision: currentProject.revision,
+        request_id: reqId(prefix),
+        edits,
+      });
+      await loadProject(currentProject.id);
+      return;
+    } catch (err) {
+      if (attempt === 0 && (err.code === 'daw.revision_conflict' || /revision/i.test(err.message || ''))) {
+        await loadProject(currentProject.id);
+        continue;
+      }
+      showBanner(err.message, true);
+      return;
+    }
+  }
+}
 
 const $ = (id) => document.getElementById(id);
 
@@ -188,17 +219,12 @@ function renderTracks() {
 }
 
 async function updateTrack(trackId, updated) {
-  try {
-    await api('project_edit', {
-      project_id: currentProject.id,
-      expected_revision: currentProject.revision,
-      request_id: reqId('tr'),
-      edits: [{ op: 'put', section: 'tracks', id: trackId, record: JSON.stringify(updated) }],
-    });
-    await loadProject(currentProject.id);
-  } catch (err) {
-    showBanner(err.message, true);
-  }
+  return enqueueEdit(() =>
+    applyProjectEdits('tr', () => {
+      const latest = tracks.find((t) => t.id === trackId) || {};
+      return [{ op: 'put', section: 'tracks', id: trackId, record: JSON.stringify({ ...latest, ...updated }) }];
+    })
+  );
 }
 
 function renderRoll() {
@@ -252,33 +278,34 @@ function renderRoll() {
 
 async function toggleCell(pitch, step, existing) {
   if (!currentProject || !selectedTrackId) return;
-  const activeTrack = tracks.find((t) => t.id === selectedTrackId);
-  const edits = [];
-  if (existing) {
-    edits.push({ op: 'delete', section: 'notes', id: existing.id });
-  } else {
-    const { clip, extraEdit } = ensureClipForTrack(selectedTrackId);
-    if (extraEdit) edits.push(extraEdit);
-    const nid = `n-${selectedTrackId}-${pitch}-${step}`;
-    edits.push({
-      op: 'put',
-      section: 'notes',
-      id: nid,
-      record: JSON.stringify({ id: nid, clip_id: clip.id, pitch, start_tick: step * STEP_TICKS, length_ticks: STEP_TICKS * 2, velocity: 96 }),
-    });
+  const trackId = selectedTrackId;
+  const activeTrack = tracks.find((t) => t.id === trackId);
+  if (!existing) {
     engine.playNote(activeTrack?.voice || 'synth', pitch, 0.22, 96, activeTrack?.gain ?? 0.8);
   }
-  try {
-    await api('project_edit', {
-      project_id: currentProject.id,
-      expected_revision: currentProject.revision,
-      request_id: reqId('cell'),
-      edits,
-    });
-    await loadProject(currentProject.id);
-  } catch (err) {
-    showBanner(err.message, true);
-  }
+  return enqueueEdit(() =>
+    applyProjectEdits('cell', () => {
+      const trackClips = new Set(clips.filter((c) => c.track_id === trackId).map((c) => c.id));
+      const curExisting = notes.find(
+        (n) => trackClips.has(n.clip_id) && n.pitch === pitch && Math.round((n.start_tick || 0) / STEP_TICKS) === step
+      );
+      const edits = [];
+      if (curExisting) {
+        edits.push({ op: 'delete', section: 'notes', id: curExisting.id });
+      } else {
+        const { clip, extraEdit } = ensureClipForTrack(trackId);
+        if (extraEdit) edits.push(extraEdit);
+        const nid = `n-${trackId}-${pitch}-${step}`;
+        edits.push({
+          op: 'put',
+          section: 'notes',
+          id: nid,
+          record: JSON.stringify({ id: nid, clip_id: clip.id, pitch, start_tick: step * STEP_TICKS, length_ticks: STEP_TICKS * 2, velocity: 96 }),
+        });
+      }
+      return edits;
+    })
+  );
 }
 
 function scheduleForStep(step) {

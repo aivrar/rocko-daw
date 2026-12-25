@@ -15,6 +15,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import shlex
 import shutil
 
 UPSTREAM_REPO = "https://github.com/ACE-Music/ACE-Music-V1-Flash"
@@ -109,7 +110,7 @@ def build_plan(project: dict, args: dict, app_folder: Path) -> dict:
     cmd_parts = [
         "acemusic",
         "run",
-        json.dumps(description),
+        description,
         "--model",
         variant,
         "-o",
@@ -138,7 +139,7 @@ def build_plan(project: dict, args: dict, app_folder: Path) -> dict:
         "runtime_detected": bool(rt["detected"]),
         "runtime_binary": rt["binary"],
         "plan_json": json.dumps(plan, indent=2, sort_keys=True),
-        "cli_command": " ".join(cmd_parts),
+        "cli_command": " ".join(shlex.quote(part) for part in cmd_parts),
         "install_note": install_note,
         "storage_dir": os.fspath(storage_hint),
     }
