@@ -4,7 +4,10 @@ import sqlite3
 import sys
 from pathlib import Path
 
-import pytest
+import unittest
+from contextlib import closing
+from tempfile import TemporaryDirectory
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
@@ -13,11 +16,10 @@ import main  # noqa: E402
 ALLOWED = {"schema_version", "app_id", "name", "version", "description", "tier", "uses_rocko_components",
            "isolate_from_shared", "python", "resources", "ui", "tools", "permissions", "source"}
 TOOLS = {"project_list", "project_create", "project_read", "project_edit", "midi_import", "midi_export",
-         "midi_render", "pack_list", "pack_set", "pack_update_plan", "ace_flash_plan"}
+         "midi_render", "pack_list", "pack_set", "pack_update_plan", "ace_flash_plan", "sfx_generate", "fx_chain_set"}
 
 
-@pytest.fixture
-def ctx(tmp_path):
+def make_context(tmp_path):
     (tmp_path / "data").mkdir()
     p = tmp_path / "data" / "app.db"
     c = sqlite3.connect(p)
@@ -56,113 +58,125 @@ def records(ctx, pid, sec):
     return [json.loads(x) for x in r["records"]]
 
 
-def test_manifest_keys():
-    m = json.loads((ROOT / "rocko-app.json").read_text())
-    assert set(m) <= ALLOWED
-    assert {t["name"] for t in m["tools"]} == TOOLS
+class BackendTests(unittest.TestCase):
+    def setUp(self):
+        tmp_path = Path(self.enterContext(TemporaryDirectory()))
+        self.ctx = make_context(tmp_path)
 
-    def objs(s):
-        if s.get("type") == "object":
-            assert s.get("additionalProperties") is False
-        for v in s.get("properties", {}).values():
-            objs(v)
-        if "items" in s:
-            objs(s["items"])
-    for t in m["tools"]:
-        assert set(t) == {"name", "description", "handler", "input_schema", "output_schema", "permissions"}
-        objs(t["input_schema"])
-        objs(t["output_schema"])
+    def test_manifest_keys(self):
+        m = json.loads((ROOT / "rocko-app.json").read_text())
+        assert set(m) <= ALLOWED
+        assert {t["name"] for t in m["tools"]} == TOOLS
 
-
-def test_reload_and_watermark(ctx):
-    pid, rev = mk(ctx)
-    assert rev == 2
-    assert [t["name"] for t in records(ctx, pid, "tracks")] == ["Lead"]
-    assert call(ctx, "project_list")["projects"] == [{"id": pid, "name": "t", "revision": 2}]
-    c = sqlite3.connect(ctx["db_path"])
-    assert c.execute("SELECT state_revision FROM app_state").fetchone()[0] == 2
-    assert json.loads(c.execute("SELECT state_json FROM app_state").fetchone()[0])["daw"]["rev"] == 2
+        def objs(s):
+            if s.get("type") == "object":
+                assert s.get("additionalProperties") is False
+            for v in s.get("properties", {}).values():
+                objs(v)
+            if "items" in s:
+                objs(s["items"])
+        for t in m["tools"]:
+            assert set(t) == {"name", "description", "handler", "input_schema", "output_schema", "permissions"}
+            objs(t["input_schema"])
+            objs(t["output_schema"])
 
 
-def test_conflict(ctx):
-    pid, rev = mk(ctx)
-    r = call(ctx, "project_edit", project_id=pid, expected_revision=1, request_id="r2",
-             edits=[{"op": "delete", "section": "notes", "id": "n1"}])
-    assert r["error"]["code"] == "daw.revision_conflict" and r["error"]["current_revision"] == rev
-    assert len(records(ctx, pid, "notes")) == 2
+    def test_reload_and_watermark(self):
+        ctx = self.ctx
+        pid, rev = mk(ctx)
+        assert rev == 2
+        assert [t["name"] for t in records(ctx, pid, "tracks")] == ["Lead"]
+        assert call(ctx, "project_list")["projects"] == [{"id": pid, "name": "t", "revision": 2}]
+        c = self.enterContext(closing(sqlite3.connect(ctx["db_path"])))
+        assert c.execute("SELECT state_revision FROM app_state").fetchone()[0] == 2
+        assert json.loads(c.execute("SELECT state_json FROM app_state").fetchone()[0])["daw"]["rev"] == 2
 
 
-def test_replay(ctx):
-    pid, rev = mk(ctx)
-    ed = [put("tracks", {"id": "t2", "name": "B", "kind": "audio", "color": "#000", "order": 1})]
-    r1 = call(ctx, "project_edit", project_id=pid, expected_revision=rev, request_id="r9", edits=ed)
-    r2 = call(ctx, "project_edit", project_id=pid, expected_revision=rev, request_id="r9", edits=ed)
-    assert r1 == r2 and r1["revision"] == rev + 1
-    assert len(records(ctx, pid, "tracks")) == 2
+    def test_conflict(self):
+        ctx = self.ctx
+        pid, rev = mk(ctx)
+        r = call(ctx, "project_edit", project_id=pid, expected_revision=1, request_id="r2",
+                 edits=[{"op": "delete", "section": "notes", "id": "n1"}])
+        assert r["error"]["code"] == "daw.revision_conflict" and r["error"]["current_revision"] == rev
+        assert len(records(ctx, pid, "notes")) == 2
 
 
-def test_dangling(ctx):
-    pid, rev = mk(ctx)
-    r = call(ctx, "project_edit", project_id=pid, expected_revision=rev, request_id="r3",
-             edits=[put("clips", {"id": "c2", "track_id": "nope", "start_tick": 0, "length_ticks": 10, "name": "x"})])
-    assert r["error"]["code"] == "daw.dangling_reference"
-    assert len(records(ctx, pid, "clips")) == 1
+    def test_replay(self):
+        ctx = self.ctx
+        pid, rev = mk(ctx)
+        ed = [put("tracks", {"id": "t2", "name": "B", "kind": "audio", "color": "#000", "order": 1})]
+        r1 = call(ctx, "project_edit", project_id=pid, expected_revision=rev, request_id="r9", edits=ed)
+        r2 = call(ctx, "project_edit", project_id=pid, expected_revision=rev, request_id="r9", edits=ed)
+        assert r1 == r2 and r1["revision"] == rev + 1
+        assert len(records(ctx, pid, "tracks")) == 2
 
 
-def test_midi_round_trip(ctx):
-    pid, rev = mk(ctx)
-    data, off = b"", 0
-    while True:
-        r = call(ctx, "midi_export", project_id=pid, offset=off)
-        assert r["ok"], r
-        data += base64.b64decode(r["base64"])
-        off = r["next_offset"]
-        if r["done"]:
-            break
-    off = 0
-    while off < len(data):
-        part = data[off:off + 64]
-        r = call(ctx, "midi_import", project_id=pid, expected_revision=rev, request_id="i%d" % off, track_id="t1",
-                 offset=off, base64=base64.b64encode(part).decode(), done=off + len(part) >= len(data))
-        assert r["ok"], r
-        off, rev = r["next_offset"], r["revision"]
-    cid = r["clip_id"]
-    got = sorted((n["pitch"], n["start_tick"], n["length_ticks"], n["velocity"])
-                 for n in records(ctx, pid, "notes") if n["clip_id"] == cid)
-    assert got == [(60, 0, 480, 90), (64, 480, 480, 90)]
+    def test_dangling(self):
+        ctx = self.ctx
+        pid, rev = mk(ctx)
+        r = call(ctx, "project_edit", project_id=pid, expected_revision=rev, request_id="r3",
+                 edits=[put("clips", {"id": "c2", "track_id": "nope", "start_tick": 0, "length_ticks": 10, "name": "x"})])
+        assert r["error"]["code"] == "daw.dangling_reference"
+        assert len(records(ctx, pid, "clips")) == 1
 
 
-def test_render_without_fluidsynth(ctx, monkeypatch):
-    pid, _ = mk(ctx)
-    monkeypatch.setattr(main.mr.shutil, "which", lambda name: None)
-    assert call(ctx, "midi_render", project_id=pid)["error"]["code"] == "fluidsynth.absent"
+    def test_midi_round_trip(self):
+        ctx = self.ctx
+        pid, rev = mk(ctx)
+        data, off = b"", 0
+        while True:
+            r = call(ctx, "midi_export", project_id=pid, offset=off)
+            assert r["ok"], r
+            data += base64.b64decode(r["base64"])
+            off = r["next_offset"]
+            if r["done"]:
+                break
+        off = 0
+        while off < len(data):
+            part = data[off:off + 64]
+            r = call(ctx, "midi_import", project_id=pid, expected_revision=rev, request_id="i%d" % off, track_id="t1",
+                     offset=off, base64=base64.b64encode(part).decode(), done=off + len(part) >= len(data))
+            assert r["ok"], r
+            off, rev = r["next_offset"], r["revision"]
+        cid = r["clip_id"]
+        got = sorted((n["pitch"], n["start_tick"], n["length_ticks"], n["velocity"])
+                     for n in records(ctx, pid, "notes") if n["clip_id"] == cid)
+        assert got == [(60, 0, 480, 90), (64, 480, 480, 90)]
 
 
-def test_render_builtin_and_auto_fallback_stereo_wav(ctx, monkeypatch):
-    import wave
+    def test_render_without_fluidsynth(self):
+        ctx = self.ctx
+        pid, _ = mk(ctx)
+        self.enterContext(patch.object(main.mr.shutil, "which", lambda name: None))
+        assert call(ctx, "midi_render", project_id=pid)["error"]["code"] == "fluidsynth.absent"
 
-    pid, rev = mk(ctx)
-    # Add a drum track (GM Ch 10) + bass track to exercise every voice path.
-    ed = [
-        put("tracks", {"id": "t_drums", "name": "Drums", "kind": "midi", "voice": "drums", "color": "#f43", "order": 1}),
-        put("clips", {"id": "c_drums", "track_id": "t_drums", "start_tick": 0, "length_ticks": 1920, "name": "Beat"}),
-        put("notes", {"id": "nd1", "clip_id": "c_drums", "pitch": 36, "start_tick": 0, "length_ticks": 120, "velocity": 110}),
-        put("notes", {"id": "nd2", "clip_id": "c_drums", "pitch": 38, "start_tick": 480, "length_ticks": 120, "velocity": 100}),
-        put("notes", {"id": "nd3", "clip_id": "c_drums", "pitch": 42, "start_tick": 240, "length_ticks": 80, "velocity": 85}),
-    ]
-    r_ed = call(ctx, "project_edit", project_id=pid, expected_revision=rev, request_id="r-drums", edits=ed)
-    assert r_ed["ok"], r_ed
 
-    monkeypatch.setattr(main.mr.shutil, "which", lambda name: None)
-    res = call(ctx, "midi_render", project_id=pid, engine="auto")
-    assert res["ok"] is True, res
-    assert res["engine"] == "builtin"
-    assert res["bytes"] > 44100
-    assert res["duration_s"] >= 1.0
-    wav_path = Path(ctx["db_path"]).parent.parent / res["relative_path"]
-    with wave.open(str(wav_path), "rb") as wf:
-        assert wf.getnchannels() == 2
-        assert wf.getsampwidth() == 2
-        assert wf.getframerate() == 44100
-        frames = wf.readframes(min(wf.getnframes(), 8820))
-        assert any(b != 0 for b in frames)
+    def test_render_builtin_and_auto_fallback_stereo_wav(self):
+        ctx = self.ctx
+        import wave
+
+        pid, rev = mk(ctx)
+        # Add a drum track (GM Ch 10) + bass track to exercise every voice path.
+        ed = [
+            put("tracks", {"id": "t_drums", "name": "Drums", "kind": "midi", "voice": "drums", "color": "#f43", "order": 1}),
+            put("clips", {"id": "c_drums", "track_id": "t_drums", "start_tick": 0, "length_ticks": 1920, "name": "Beat"}),
+            put("notes", {"id": "nd1", "clip_id": "c_drums", "pitch": 36, "start_tick": 0, "length_ticks": 120, "velocity": 110}),
+            put("notes", {"id": "nd2", "clip_id": "c_drums", "pitch": 38, "start_tick": 480, "length_ticks": 120, "velocity": 100}),
+            put("notes", {"id": "nd3", "clip_id": "c_drums", "pitch": 42, "start_tick": 240, "length_ticks": 80, "velocity": 85}),
+        ]
+        r_ed = call(ctx, "project_edit", project_id=pid, expected_revision=rev, request_id="r-drums", edits=ed)
+        assert r_ed["ok"], r_ed
+
+        self.enterContext(patch.object(main.mr.shutil, "which", lambda name: None))
+        res = call(ctx, "midi_render", project_id=pid, engine="auto")
+        assert res["ok"] is True, res
+        assert res["engine"] == "builtin"
+        assert res["bytes"] > 44100
+        assert res["duration_s"] >= 1.0
+        wav_path = Path(ctx["db_path"]).parent.parent / res["relative_path"]
+        with wave.open(str(wav_path), "rb") as wf:
+            assert wf.getnchannels() == 2
+            assert wf.getsampwidth() == 2
+            assert wf.getframerate() == 44100
+            frames = wf.readframes(min(wf.getnframes(), 8820))
+            assert any(b != 0 for b in frames)

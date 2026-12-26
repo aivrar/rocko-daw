@@ -5,7 +5,7 @@ Optional features are separate companion apps. Each has its own repository, lice
 All packs are off by default and `license_review` is pending. GPLv3 engines (pedalboard, Surge XT, Vital, LSP, Calf, Cardinal, SuperCollider) exist only in companion apps. HeartMuLa has its own Python 3.12 app.
 
 ## ACE Music V1 Flash (`Apache-2.0`)
-Two optional packs wrap [ACE-Music/ACE-Music-V1-Flash](https://github.com/ACE-Music/ACE-Music-V1-Flash):
+Two optional packs wrap ACE Music V1 Flash:
 - **`ace-flash-gguf`** (`rocko-daw-ace-flash-gguf`): Lightweight C++ / `audio.cpp` GGUF backend (`flash-q4`, `flash-q8`, `flash-f16`). Zero PyTorch/Transformers/vLLM duplication; streams whole songs faster than real time from 8+ GB VRAM.
 - **`ace-flash-studio`** (`rocko-daw-ace-flash-studio`): Full PyTorch/vLLM Studio runtime (`torch>=2.14`, `transformers>=5.20`, `vllm>=0.34`, `flash-linear-attention`) isolated under `data/runtime/ace-music-v1-flash/` on `E:` for ABC score/chord editing, retakes, and LoRA (isolated because Agent Rocko's current shared graph is on Torch 2.13 / Transformers 5.15.1 / vLLM 0.31.0).
 - Use the `ace_flash_plan` tool (or the **AI Track Brief → Generate ACE Flash Plan JSON** button in Rocko DAW) to generate an exact Flash Plan JSON bound to your project's BPM.

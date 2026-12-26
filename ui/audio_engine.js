@@ -1,4 +1,6 @@
 // Zero-dependency polyphonic Web Audio synthesizer & transport for Rocko DAW.
+import { buildRack } from './fx_rack.js';
+
 export class DawAudioEngine {
   constructor() {
     this.ctx = null;
@@ -10,6 +12,8 @@ export class DawAudioEngine {
     this.totalSteps = 32; // 2 bars of 16th notes (120 ticks/step at 480 PPQ)
     this.timer = null;
     this.onStep = null;
+    this.racks = new Map();
+    this.chains = new Map();
   }
 
   ensureCtx() {
@@ -25,13 +29,34 @@ export class DawAudioEngine {
     return 440 * Math.pow(2, (midi - 69) / 12);
   }
 
-  playNote(voice, midi, durationSec = 0.25, velocity = 90, gainLevel = 0.7) {
+  setTrackRacks(tracks) {
+    this.chains = new Map(tracks.filter((track) => Array.isArray(track.fx_chain) && track.fx_chain.length)
+      .map((track) => [track.id, { chain: track.fx_chain, key: JSON.stringify(track.fx_chain) }]));
+    for (const [id, rack] of this.racks) {
+      if (this.chains.get(id)?.key === rack.key) continue;
+      rack.dispose();
+      this.racks.delete(id);
+    }
+  }
+
+  trackOutput(ctx, trackId) {
+    const config = this.chains.get(trackId);
+    if (!config) return ctx.destination;
+    if (!this.racks.has(trackId)) {
+      this.racks.set(trackId, { ...buildRack(ctx, config.chain), key: config.key });
+    }
+    return this.racks.get(trackId).input;
+  }
+
+  playNote(voice, midi, durationSec = 0.25, velocity = 90, gainLevel = 0.7, trackId) {
     const ctx = this.ensureCtx();
     const now = ctx.currentTime;
+    if (gainLevel <= 0 || velocity <= 0) return;
+    const output = this.trackOutput(ctx, trackId);
     const vol = Math.max(0.02, Math.min(1, (velocity / 127) * gainLevel * 0.35));
 
     if (voice === 'drums') {
-      this._playDrum(ctx, now, midi, vol);
+      this._playDrum(ctx, now, midi, vol, output);
       return;
     }
 
@@ -60,12 +85,13 @@ export class DawAudioEngine {
 
     osc.connect(filt);
     filt.connect(amp);
-    amp.connect(ctx.destination);
+    amp.connect(output);
+    osc.onended = () => { osc.disconnect(); filt.disconnect(); amp.disconnect(); };
     osc.start(now);
     osc.stop(now + Math.max(0.08, durationSec + 0.03));
   }
 
-  _playDrum(ctx, now, midi, vol) {
+  _playDrum(ctx, now, midi, vol, output) {
     const mod = midi % 12;
     if (mod === 0 || mod === 1) {
       // Kick
@@ -77,7 +103,8 @@ export class DawAudioEngine {
       g.gain.setValueAtTime(vol * 1.4, now);
       g.gain.exponentialRampToValueAtTime(0.0001, now + 0.18);
       osc.connect(g);
-      g.connect(ctx.destination);
+      g.connect(output);
+      osc.onended = () => { osc.disconnect(); g.disconnect(); };
       osc.start(now);
       osc.stop(now + 0.2);
     } else if (mod === 2 || mod === 4) {
@@ -92,7 +119,8 @@ export class DawAudioEngine {
       g.gain.setValueAtTime(vol, now);
       g.gain.exponentialRampToValueAtTime(0.0001, now + 0.12);
       src.connect(g);
-      g.connect(ctx.destination);
+      g.connect(output);
+      src.onended = () => { src.disconnect(); g.disconnect(); };
       src.start(now);
     } else {
       // Hi-hat / perc
@@ -110,7 +138,8 @@ export class DawAudioEngine {
       g.gain.exponentialRampToValueAtTime(0.0001, now + 0.05);
       src.connect(hp);
       hp.connect(g);
-      g.connect(ctx.destination);
+      src.onended = () => { src.disconnect(); hp.disconnect(); g.disconnect(); };
+      g.connect(output);
       src.start(now);
     }
   }
@@ -143,7 +172,7 @@ export class DawAudioEngine {
       }
       const events = getSchedule(this.step);
       for (const ev of events) {
-        this.playNote(ev.voice, ev.pitch, Math.max(stepSec, (ev.lengthTicks / 120) * stepSec), ev.velocity, ev.gain);
+        this.playNote(ev.voice, ev.pitch, Math.max(stepSec, (ev.lengthTicks / 120) * stepSec), ev.velocity, ev.gain, ev.trackId);
       }
       this.onStep?.(this.step);
       this.step += 1;

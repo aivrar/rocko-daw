@@ -14,9 +14,12 @@ import db  # noqa: E402
 import ace_flash  # noqa: E402
 import midi_io  # noqa: E402
 import midi_render as mr  # noqa: E402
+import fx  # noqa: E402
+import sfx  # noqa: E402
 
 SECTIONS = ("meta", "tracks", "clips", "notes", "audio_refs")
-WRITES = frozenset({"project_create", "project_edit", "midi_import", "midi_render", "pack_set"})
+WRITES = frozenset({"project_create", "project_edit", "midi_import", "midi_render", "pack_set",
+                    "sfx_generate", "fx_chain_set"})
 
 
 class DawError(RuntimeError):
@@ -49,13 +52,30 @@ def _load(con: sqlite3.Connection, pid: str) -> dict:
     return out
 
 
-def project_list(con: sqlite3.Connection, _a: dict) -> dict:
+def _fill_page(result, key, records):
+    remaining = 35000 - len(json.dumps({"ok": True, **result}))
+    for item in records:
+        remaining -= len(json.dumps(item)) + 2
+        if remaining < 0:
+            if not result[key]:
+                raise DawError("daw.response_too_large", "A saved record exceeds the response limit")
+            break
+        result[key].append(item)
+
+
+def project_list(con: sqlite3.Connection, a: dict) -> dict:
+    offset = a.get("offset", 0)
+    if type(offset) is not int or not 0 <= offset <= 200:
+        raise DawError("daw.bad_field", "offset must be an integer 0..200")
     rows = con.execute(
-        "SELECT id, name, revision FROM daw_projects ORDER BY updated_at_ns DESC LIMIT 200"
+        "SELECT id, name, revision FROM daw_projects ORDER BY updated_at_ns DESC, id LIMIT ? OFFSET ?",
+        (max(0, 200 - offset), offset),
     ).fetchall()
-    return {
-        "projects": [{"id": r["id"], "name": r["name"], "revision": int(r["revision"])} for r in rows]
-    }
+    result = {"projects": []}
+    _fill_page(result, "projects", (dict(r) for r in rows))
+    if len(result["projects"]) < len(rows):
+        result["next_offset"] = offset + len(result["projects"])
+    return result
 
 
 def project_create(con: sqlite3.Connection, a: dict) -> dict:
@@ -102,15 +122,17 @@ def project_read(con: sqlite3.Connection, a: dict) -> dict:
         "SELECT record_json FROM daw_records WHERE project_id=? AND section=? ORDER BY id LIMIT ? OFFSET ?",
         (pid, sec, lim, off),
     ).fetchall()
-    return {
+    result = {
         "project_id": pid,
         "section": sec,
         "revision": rev,
         "bpm": int(row["bpm"]),
         "name": row["name"],
-        "records": [r[0] for r in rows],
+        "records": [],
         "total": int(total),
     }
+    _fill_page(result, "records", (r[0] for r in rows))
+    return result
 
 
 def _validate_integrity(con: sqlite3.Connection, pid: str) -> None:
@@ -191,6 +213,18 @@ def project_edit(con: sqlite3.Connection, a: dict) -> dict:
                 if not isinstance(rec, dict):
                     raise DawError("daw.bad_field", "record must be JSON object")
                 rec["id"] = rid
+                if sec == "tracks":
+                    if "fx_chain" in rec:
+                        rec["fx_chain"] = _fx_chain(rec["fx_chain"])
+                    else:
+                        previous = con.execute(
+                            "SELECT record_json FROM daw_records WHERE project_id=? AND section='tracks' AND id=?",
+                            (pid, rid),
+                        ).fetchone()
+                        if previous:
+                            old_rack = json.loads(previous[0]).get("fx_chain")
+                            if old_rack is not None:
+                                rec["fx_chain"] = old_rack
                 con.execute(
                     "INSERT OR REPLACE INTO daw_records (project_id, section, id, record_json) VALUES (?,?,?,?)",
                     (pid, sec, rid, json.dumps(rec, separators=(",", ":"))),
@@ -216,6 +250,54 @@ def project_edit(con: sqlite3.Connection, a: dict) -> dict:
             (pid, req_id, json.dumps(res, separators=(",", ":")), now),
         )
         return res
+
+
+def _fx_chain(chain):
+    try:
+        return fx.normalize(chain)
+    except ValueError as exc:
+        raise DawError("daw.bad_field", str(exc)) from None
+
+
+def fx_chain_set(con: sqlite3.Connection, a: dict) -> dict:
+    pid, tid = a.get("project_id"), a.get("track_id")
+    expected = a.get("expected_revision")
+    if not isinstance(tid, str) or not 1 <= len(tid) <= 120:
+        raise DawError("daw.bad_field", "track_id must be 1..120 characters")
+    if type(expected) is not int or expected < 1:
+        raise DawError("daw.bad_field", "expected_revision must be >= 1")
+    chain = _fx_chain(a.get("chain"))
+    with db.tx(con):
+        _, rev = _proj(con, pid)
+        if expected != rev:
+            raise DawError("daw.revision_conflict", f"Revision conflict: expected {expected}, current is {rev}",
+                           current_revision=rev)
+        row = con.execute(
+            "SELECT record_json FROM daw_records WHERE project_id=? AND section='tracks' AND id=?", (pid, tid)
+        ).fetchone()
+        if row is None:
+            raise DawError("daw.dangling_reference", "Track not found")
+        track = json.loads(row[0])
+        track["fx_chain"] = chain
+        con.execute(
+            "UPDATE daw_records SET record_json=? WHERE project_id=? AND section='tracks' AND id=?",
+            (json.dumps(track, separators=(",", ":")), pid, tid),
+        )
+        now = time.time_ns()
+        con.execute("UPDATE daw_projects SET revision=?, updated_at_ns=? WHERE id=?", (rev + 1, now, pid))
+        db.bump(con, "fx_chain_set", now)
+    return {"project_id": pid, "track_id": tid, "revision": rev + 1, "chain": chain}
+
+
+def sfx_generate(con: sqlite3.Connection, a: dict, folder: Path) -> dict:
+    pid = a.get("project_id")
+    _proj(con, pid)
+    try:
+        return sfx.generate(folder, pid, a)
+    except ValueError as exc:
+        raise DawError("daw.bad_field", str(exc)) from None
+    except OSError as exc:
+        raise DawError("daw.output_failed", str(exc)[:250]) from None
 
 
 def midi_import(con: sqlite3.Connection, a: dict) -> dict:
@@ -336,6 +418,10 @@ def midi_export(con: sqlite3.Connection, a: dict) -> dict:
 def midi_render(con: sqlite3.Connection, a: dict, folder: Path) -> dict:
     pid = a.get("project_id")
     _, rev = _proj(con, pid)
+    renders = folder / "data" / "renders"
+    paths = (renders, *(renders / f"{pid}-r{rev}.{suffix}" for suffix in ("mid", "wav")))
+    if any(path.resolve().drive.upper() == "C:" for path in paths):
+        raise DawError("daw.output_failed", "Render outputs require a non-system drive")
     proj = _load(con, pid)
     engine = str(a.get("engine") or "fluidsynth")
     try:
@@ -378,13 +464,16 @@ def invoke(tool: str, arguments: dict, context: dict) -> dict:
         ro = bool(context.get("read_only"))
         if tool in WRITES and ro:
             raise DawError("daw.read_only", "this call is read-only")
-        folder = Path(context["db_path"]).parent.parent
-        con = db.connect(context["db_path"], ro)
+        db_path = Path(context["db_path"]).resolve()
+        if tool in WRITES and db_path.drive.upper() == "C:":
+            raise DawError("daw.output_failed", "Writes require an app workspace off the system drive")
+        folder = db_path.parent.parent
+        con = db.connect(context["db_path"], tool not in WRITES)
         try:
             if tool in ("pack_list", "pack_set", "pack_update_plan"):
                 res = _packs(tool, a, context, con)
-            elif tool == "midi_render":
-                res = midi_render(con, a, folder)
+            elif tool in ("midi_render", "sfx_generate"):
+                res = globals()[tool](con, a, folder)
             elif tool == "ace_flash_plan":
                 res = ace_flash_plan(con, a, folder)
             elif tool in (
@@ -394,15 +483,19 @@ def invoke(tool: str, arguments: dict, context: dict) -> dict:
                 "project_edit",
                 "midi_import",
                 "midi_export",
+                "fx_chain_set",
             ):
                 res = globals()[tool](con, a)
             else:
                 raise DawError("daw.unknown_tool", "unknown tool")
         finally:
             con.close()
-        return {"ok": True, **res}
+        result = {"ok": True, **res}
+        if len(json.dumps(result)) >= 36000:
+            raise DawError("daw.response_too_large", "Response exceeds the size limit")
+        return result
     except DawError as e:
-        return {"ok": False, "error": {"code": e.code, "message": str(e), **e.extra}}
+        return {"ok": False, "error": {"code": e.code, "message": str(e)[:300], **e.extra}}
     except sqlite3.OperationalError as e:
         return {"ok": False, "error": {"code": "daw.not_ready", "message": str(e)[:200]}}
     except Exception as e:

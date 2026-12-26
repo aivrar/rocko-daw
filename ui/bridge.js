@@ -100,7 +100,7 @@ export function connect(
         session_nonce: sessionNonce,
         request_id: requestId,
         tool: entry.tool,
-        arguments: entry.args,
+        arguments: entry.invokeArguments,
       };
       let size;
       try {
@@ -225,7 +225,7 @@ export function connect(
     applyMode();
   }
 
-  function invoke(tool, args = {}) {
+  function invoke(tool, invokeArguments = {}) {
     if (disposed) {
       return Promise.reject(makeError('bridge.disposed', 'Bridge has been disposed', false));
     }
@@ -239,7 +239,7 @@ export function connect(
         session_nonce: sessionNonce || '',
         request_id: 'r0_000000',
         tool,
-        arguments: args,
+        arguments: invokeArguments,
       });
     } catch (err) {
       return Promise.reject(makeError('bridge.serialize_error', err.message, false));
@@ -248,7 +248,7 @@ export function connect(
       return Promise.reject(makeError('bridge.too_large', `Message exceeds ${MAX_BYTES} bytes`, false));
     }
     return new Promise((resolve, reject) => {
-      queue.push({ tool, args, resolve, reject, retries: 0 });
+      queue.push({ tool, invokeArguments, resolve, reject, retries: 0 });
       pump();
     });
   }

@@ -1,10 +1,11 @@
 """Durable SQLite storage for rocko-daw projects, tracks, clips, notes, and watermark."""
 from __future__ import annotations
 
-from contextlib import contextmanager
 import json
 import sqlite3
 import time
+from contextlib import contextmanager
+from pathlib import Path
 
 SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS daw_projects (
@@ -39,19 +40,28 @@ CREATE TABLE IF NOT EXISTS daw_midi_uploads (
 
 
 def connect(db_path: str, read_only: bool = False) -> sqlite3.Connection:
-    con = sqlite3.connect(str(db_path), timeout=5.0, isolation_level=None)
-    con.row_factory = sqlite3.Row
-    if not read_only:
-        con.execute("PRAGMA journal_mode=WAL")
-        con.execute("PRAGMA synchronous=NORMAL")
-        con.executescript(SCHEMA_SQL)
-    else:
-        # Ensure tables exist if DB was freshly initialized by host
-        row = con.execute(
-            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='daw_projects'"
-        ).fetchone()
-        if row is None:
+    path = Path(db_path).resolve()
+    target = str(path)
+    if read_only:
+        target = path.as_uri() + "?mode=ro" if path.exists() else ":memory:"
+    con = sqlite3.connect(target, uri=read_only, timeout=5.0, isolation_level=None)
+    try:
+        con.row_factory = sqlite3.Row
+        if read_only:
+            table = con.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='daw_projects'"
+            ).fetchone()
+            if table is None:
+                # Support first reads before the project schema has been initialized.
+                con.execute("PRAGMA temp_store=MEMORY")
+                con.executescript(SCHEMA_SQL.replace("CREATE TABLE", "CREATE TEMP TABLE"))
+        else:
+            con.execute("PRAGMA journal_mode=WAL")
+            con.execute("PRAGMA synchronous=NORMAL")
             con.executescript(SCHEMA_SQL)
+    except BaseException:
+        con.close()
+        raise
     return con
 
 

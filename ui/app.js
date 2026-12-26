@@ -1,5 +1,6 @@
 import { connect } from './bridge.js';
 import { DawAudioEngine } from './audio_engine.js';
+import { wireLabs } from './labs.js';
 
 const APP_ID = 'rocko-daw';
 const STEP_TICKS = 120; // 16th note at 480 PPQ
@@ -82,17 +83,21 @@ async function api(tool, args = {}) {
 }
 
 async function refreshProjects(selectId = null) {
-  const res = await api('project_list', {});
-  projects = res.projects || [];
+  projects = [];
+  let offset = 0;
+  do {
+    const page = await api('project_list', { offset });
+    projects.push(...(page.projects || []));
+    offset = page.next_offset;
+  } while (offset !== undefined);
   if (projects.length === 0) {
     const created = await api('project_create', { name: 'Untitled Session', bpm: 120 });
-    projects = [{ id: created.project_id, name: 'Untitled Session', revision: created.revision }];
-    await loadProject(created.project_id);
+    await refreshProjects(created.project_id);
     await seedDefaultTrackIfEmpty();
     return;
   }
   const sel = $('project-select');
-  sel.innerHTML = '';
+  sel.replaceChildren();
   for (const p of projects) {
     const opt = document.createElement('option');
     opt.value = p.id;
@@ -104,17 +109,36 @@ async function refreshProjects(selectId = null) {
   await loadProject(target);
 }
 
+async function readSection(projectId, section, limit) {
+  const records = [];
+  let page;
+  do {
+    page = await api('project_read', { project_id: projectId, section, limit, offset: records.length });
+    records.push(...page.records);
+  } while (page.records.length && records.length < page.total);
+  return records.map((record) => JSON.parse(record));
+}
+
+let lastLoad = 0;
 async function loadProject(pid) {
+  const load = ++lastLoad;
   const [metaR, trR, clR, noR] = await Promise.all([
     api('project_read', { project_id: pid, section: 'meta' }),
-    api('project_read', { project_id: pid, section: 'tracks', limit: 200 }),
-    api('project_read', { project_id: pid, section: 'clips', limit: 200 }),
-    api('project_read', { project_id: pid, section: 'notes', limit: 500 }),
+    readSection(pid, 'tracks', 200),
+    readSection(pid, 'clips', 200),
+    readSection(pid, 'notes', 500),
   ]);
+  if (load !== lastLoad) return;
+  if (currentProject?.id !== pid) {
+    selectedTrackId = null;
+    engine.stop();
+    engine.setTrackRacks([]);
+  }
   currentProject = { id: pid, name: metaR.name, bpm: metaR.bpm, revision: metaR.revision };
-  tracks = (trR.records || []).map((x) => JSON.parse(x)).sort((a, b) => (a.order ?? 0) - (b.order ?? 0));
-  clips = (clR.records || []).map((x) => JSON.parse(x));
-  notes = (noR.records || []).map((x) => JSON.parse(x));
+  tracks = trR.sort((a, b) => (a.order ?? 0) - (b.order ?? 0));
+  clips = clR;
+  notes = noR;
+  engine.setTrackRacks(tracks);
   engine.bpm = currentProject.bpm;
   $('bpm-input').value = String(currentProject.bpm);
   $('rev-pill').textContent = `rev ${currentProject.revision}`;
@@ -144,8 +168,9 @@ function ensureClipForTrack(trackId) {
 }
 
 function renderTracks() {
+  updateRack();
   const list = $('tracks-list');
-  list.innerHTML = '';
+  list.replaceChildren();
   for (const tr of tracks) {
     const card = document.createElement('div');
     card.className = 'track-card' + (tr.id === selectedTrackId ? ' selected' : '');
@@ -177,7 +202,7 @@ function renderTracks() {
     }
     voiceSel.addEventListener('click', (e) => e.stopPropagation());
     voiceSel.addEventListener('change', async () => {
-      await updateTrack(tr.id, { ...tr, voice: voiceSel.value });
+      await updateTrack(tr.id, { voice: voiceSel.value });
     });
     head.append(left, voiceSel);
 
@@ -189,7 +214,7 @@ function renderTracks() {
     btnM.title = 'Mute';
     btnM.addEventListener('click', async (e) => {
       e.stopPropagation();
-      await updateTrack(tr.id, { ...tr, mute: !tr.mute });
+      await updateTrack(tr.id, { mute: !tr.mute });
     });
 
     const btnS = document.createElement('button');
@@ -198,7 +223,7 @@ function renderTracks() {
     btnS.title = 'Solo';
     btnS.addEventListener('click', async (e) => {
       e.stopPropagation();
-      await updateTrack(tr.id, { ...tr, solo: !tr.solo });
+      await updateTrack(tr.id, { solo: !tr.solo });
     });
 
     const vol = document.createElement('input');
@@ -209,7 +234,7 @@ function renderTracks() {
     vol.style.width = '90px';
     vol.addEventListener('click', (e) => e.stopPropagation());
     vol.addEventListener('change', async () => {
-      await updateTrack(tr.id, { ...tr, gain: Number(vol.value) / 100 });
+      await updateTrack(tr.id, { gain: Number(vol.value) / 100 });
     });
 
     ctrls.append(btnM, btnS, vol);
@@ -229,7 +254,7 @@ async function updateTrack(trackId, updated) {
 
 function renderRoll() {
   const table = $('piano-roll');
-  table.innerHTML = '';
+  table.replaceChildren();
   const activeTrack = tracks.find((t) => t.id === selectedTrackId);
   $('active-track-label').textContent = activeTrack ? `Piano Roll — ${activeTrack.name} (${activeTrack.voice || 'synth'})` : 'Piano Roll';
 
@@ -281,7 +306,7 @@ async function toggleCell(pitch, step, existing) {
   const trackId = selectedTrackId;
   const activeTrack = tracks.find((t) => t.id === trackId);
   if (!existing) {
-    engine.playNote(activeTrack?.voice || 'synth', pitch, 0.22, 96, activeTrack?.gain ?? 0.8);
+    engine.playNote(activeTrack?.voice || 'synth', pitch, 0.22, 96, activeTrack?.gain ?? 0.8, trackId);
   }
   return enqueueEdit(() =>
     applyProjectEdits('cell', () => {
@@ -320,7 +345,7 @@ function scheduleForStep(step) {
     const tr = trackMap.get(clip.track_id);
     if (!tr || tr.mute) continue;
     if (anySolo && !tr.solo) continue;
-    out.push({ voice: tr.voice || 'synth', pitch: n.pitch, lengthTicks: n.length_ticks || STEP_TICKS, velocity: n.velocity || 90, gain: tr.gain ?? 0.8 });
+    out.push({ trackId: tr.id, voice: tr.voice || 'synth', pitch: n.pitch, lengthTicks: n.length_ticks || STEP_TICKS, velocity: n.velocity || 90, gain: tr.gain ?? 0.8 });
   }
   return out;
 }
@@ -360,7 +385,7 @@ async function openPacksDrawer() {
   $('drawer-packs').hidden = false;
   const res = await api('pack_list', {});
   const box = $('packs-list');
-  box.innerHTML = '';
+  box.replaceChildren();
   for (const p of res.packs || []) {
     const card = document.createElement('div');
     card.className = 'pack-item';
@@ -403,7 +428,15 @@ async function openPacksDrawer() {
 }
 
 function wireEvents() {
-  $('project-select').addEventListener('change', (e) => loadProject(e.target.value));
+  $('project-select').addEventListener('change', (event) =>
+    loadProject(event.target.value).catch((err) => showBanner(err.message, true)));
+  for (const drawer of ['sfx', 'fx', 'packs', 'ai']) {
+    $('btn-' + drawer).addEventListener('click', () => {
+      for (const other of ['sfx', 'fx', 'packs', 'ai']) {
+        if (drawer !== other) $('drawer-' + other).hidden = true;
+      }
+    });
+  }
   $('btn-new-proj').addEventListener('click', async () => {
     const name = `Session ${projects.length + 1}`;
     const c = await api('project_create', { name, bpm: 120 });
@@ -447,8 +480,10 @@ function wireEvents() {
         { op: 'put', section: 'clips', id: cid, record: JSON.stringify({ id: cid, track_id: tid, start_tick: 0, length_ticks: 3840, name: 'Pattern' }) },
       ],
     });
-    selectedTrackId = tid;
     await loadProject(currentProject.id);
+    selectedTrackId = tid;
+    renderTracks();
+    renderRoll();
   });
   $('btn-clear-track').addEventListener('click', async () => {
     const tClips = new Set(clips.filter((c) => c.track_id === selectedTrackId).map((c) => c.id));
@@ -533,6 +568,12 @@ function wireEvents() {
   });
 }
 
+const updateRack = wireLabs({
+  getProject: () => currentProject,
+  getTrack: () => tracks.find((track) => track.id === selectedTrackId),
+  api,
+  reload: loadProject,
+});
 wireEvents();
 host = connect(APP_ID, {
   onInit: async () => {
@@ -543,6 +584,7 @@ host = connect(APP_ID, {
     }
   },
   onState: async () => {
-    if (currentProject) await loadProject(currentProject.id);
+    const projectId = $('project-select').value || currentProject?.id;
+    if (projectId) await loadProject(projectId).catch((err) => showBanner(err.message, true));
   },
 });

@@ -33,6 +33,12 @@
     .pack-item { border: 1px solid var(--border); border-radius: var(--radius); padding: 10px; display: flex; flex-direction: column; gap: 6px; }
     .row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
     .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12px; }
+    .lab-fields { display: grid; grid-template-columns: repeat(auto-fit, minmax(125px, 1fr)); gap: 10px; }
+    .lab-fields label { display: grid; gap: 4px; align-content: start; }
+    .rack-entry { border: 1px solid var(--border); border-radius: var(--radius); padding: 10px; min-width: 0; }
+    #sfx-form, #fx-form, #fx-chain { display: grid; gap: 10px; }
+    #sfx-form > button { justify-self: start; }
+    .receipt { overflow-wrap: anywhere; white-space: pre-wrap; }
   </style>
 </head>
 <body>
@@ -51,6 +57,8 @@
       <button id="btn-render" class="btn" type="button">FluidSynth WAV</button>
       <button id="btn-ai" class="btn" type="button">AI Track Brief</button>
       <button id="btn-packs" class="btn" type="button">Optional Packs</button>
+      <button id="btn-sfx" class="btn" type="button">Game SFX</button>
+      <button id="btn-fx" class="btn" type="button">Synth / FX</button>
       <span id="rev-pill" class="pill">rev -</span>
     </header>
 
@@ -78,6 +86,59 @@
         </div>
       </section>
     </main>
+
+    <aside id="drawer-sfx" class="drawer" aria-labelledby="sfx-title" hidden>
+      <div class="row" style="justify-content:space-between">
+        <strong id="sfx-title">Game SFX · jsfxr</strong>
+        <button id="close-sfx" class="mini-btn" type="button">Close</button>
+      </div>
+      <form id="sfx-form">
+        <div class="lab-fields">
+          <label>Preset
+            <select id="sfx-preset" class="field">
+              <option>pickup</option><option>laser</option><option>explosion</option><option>powerup</option>
+              <option>hit</option><option>jump</option><option>blip</option><option>click</option><option>custom</option>
+            </select>
+          </label>
+          <label>Seed <input id="sfx-seed" class="field" type="number" min="0" max="4294967295" value="0" required></label>
+        </div>
+        <details>
+          <summary>Oscillator and envelope overrides</summary>
+          <div class="lab-fields">
+            <label>Waveform
+              <select id="sfx-waveform" class="field">
+                <option value="">Preset</option><option>square</option><option>sawtooth</option>
+                <option>triangle</option><option>sine</option><option>noise</option>
+              </select>
+            </label>
+            <label>Pitch (Hz) <input id="sfx-frequency" class="field" type="number" min="20" max="12000" step="any" placeholder="Preset"></label>
+            <label>Pitch slide (octaves/s) <input id="sfx-slide" class="field" type="number" min="-24" max="24" step="any" placeholder="Preset"></label>
+            <label>Attack (s) <input id="sfx-attack" class="field" type="number" min=".001" max="2" step="any" placeholder="Preset"></label>
+            <label>Sustain (s) <input id="sfx-sustain" class="field" type="number" min=".001" max="2" step="any" placeholder="Preset"></label>
+            <label>Decay (s) <input id="sfx-decay" class="field" type="number" min=".001" max="2" step="any" placeholder="Preset"></label>
+          </div>
+        </details>
+        <button id="generate-sfx" class="btn btn-primary" type="submit">Generate WAV</button>
+      </form>
+      <output id="sfx-result" class="receipt mono" aria-live="polite"></output>
+    </aside>
+
+    <aside id="drawer-fx" class="drawer" aria-labelledby="fx-title" hidden>
+      <div class="row" style="justify-content:space-between">
+        <strong id="fx-title">Synth / FX · Track Rack</strong>
+        <button id="close-fx" class="mini-btn" type="button">Close</button>
+      </div>
+      <div id="fx-track"></div>
+      <form id="fx-form">
+        <div id="fx-chain"></div>
+        <div class="row">
+          <select id="fx-type" class="field" aria-label="Effect type"></select>
+          <button id="add-fx" class="btn" type="button">Add Effect</button>
+          <button id="save-fx" class="btn btn-primary" type="submit">Save Rack</button>
+        </div>
+      </form>
+      <p id="fx-status" class="receipt" role="status"></p>
+    </aside>
 
     <aside id="drawer-packs" class="drawer" hidden>
       <div class="row" style="justify-content:space-between">

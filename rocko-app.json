@@ -2,15 +2,15 @@
   "schema_version": 1,
   "app_id": "rocko-daw",
   "name": "Rocko DAW",
-  "version": "0.2.3",
-  "description": "AI-native multi-track DAW for Agent Rocko: Web Audio synth & piano roll, multi-track arrangement, pure-Python MIDI import/export, optional FluidSynth rendering, ACE Music V1 Flash song planner, native AR audio/Omni bridge, and modular optional sub-packs.",
+  "version": "0.3.0",
+  "description": "Multi-track DAW with Web Audio synths, a piano roll, track FX, deterministic arcade WAV generation, MIDI import/export, optional FluidSynth rendering and ACE Music V1 Flash plans.",
   "tier": 2,
   "uses_rocko_components": [],
-  "isolate_from_shared": false,
+  "isolate_from_shared": true,
   "python": {
     "version": "3.14.7",
     "entrypoint": "src/main.py",
-    "requirements": ["PyYAML==6.0.3"]
+    "requirements": []
   },
   "resources": {
     "gpu": false,
@@ -32,13 +32,14 @@
       "permissions": ["data.read"],
       "input_schema": {
         "type": "object",
-        "properties": {},
+        "properties": {"offset": {"type": "integer", "minimum": 0, "maximum": 200}},
         "additionalProperties": false
       },
       "output_schema": {
         "type": "object",
         "properties": {
           "ok": {"type": "boolean"},
+          "next_offset": {"type": "integer"},
           "projects": {
             "type": "array",
             "maxItems": 200,
@@ -495,6 +496,401 @@
         },
         "required": ["ok"],
         "additionalProperties": false
+      }
+    },
+    {
+      "name": "sfx_generate",
+      "description": "Synthesize a deterministic arcade effect and save a 44.1 kHz PCM WAV.",
+      "handler": "python",
+      "permissions": [
+        "data.read",
+        "data.write"
+      ],
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "project_id": {
+            "type": "string",
+            "maxLength": 64
+          },
+          "preset": {
+            "type": "string",
+            "enum": [
+              "pickup",
+              "laser",
+              "explosion",
+              "powerup",
+              "hit",
+              "jump",
+              "blip",
+              "click",
+              "custom"
+            ]
+          },
+          "seed": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 4294967295
+          },
+          "waveform": {
+            "type": "string",
+            "enum": [
+              "square",
+              "sawtooth",
+              "triangle",
+              "sine",
+              "noise"
+            ]
+          },
+          "frequency_hz": {
+            "type": "number",
+            "minimum": 20,
+            "maximum": 12000
+          },
+          "pitch_slide": {
+            "type": "number",
+            "minimum": -24,
+            "maximum": 24
+          },
+          "envelope": {
+            "type": "object",
+            "properties": {
+              "attack": {
+                "type": "number",
+                "minimum": 0.001,
+                "maximum": 2
+              },
+              "sustain": {
+                "type": "number",
+                "minimum": 0.001,
+                "maximum": 2
+              },
+              "decay": {
+                "type": "number",
+                "minimum": 0.001,
+                "maximum": 2
+              }
+            },
+            "additionalProperties": false
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "project_id"
+        ]
+      },
+      "output_schema": {
+        "type": "object",
+        "properties": {
+          "ok": {
+            "type": "boolean"
+          },
+          "project_id": {
+            "type": "string"
+          },
+          "preset": {
+            "type": "string"
+          },
+          "seed": {
+            "type": "integer"
+          },
+          "relative_path": {
+            "type": "string"
+          },
+          "sha256": {
+            "type": "string"
+          },
+          "bytes": {
+            "type": "integer"
+          },
+          "sample_rate": {
+            "type": "integer"
+          },
+          "channels": {
+            "type": "integer"
+          },
+          "sample_width": {
+            "type": "integer"
+          },
+          "error": {
+            "type": "object",
+            "properties": {
+              "code": {
+                "type": "string"
+              },
+              "message": {
+                "type": "string"
+              },
+              "current_revision": {
+                "type": "integer"
+              }
+            },
+            "additionalProperties": false
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "ok"
+        ]
+      }
+    },
+    {
+      "name": "fx_chain_set",
+      "description": "Replace the ordered Web Audio effects on one track using the project revision.",
+      "handler": "python",
+      "permissions": [
+        "data.read",
+        "data.write"
+      ],
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "project_id": {
+            "type": "string",
+            "maxLength": 64
+          },
+          "track_id": {
+            "type": "string",
+            "maxLength": 120
+          },
+          "expected_revision": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "chain": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "type": {
+                  "type": "string",
+                  "enum": [
+                    "reverb",
+                    "delay",
+                    "chorus",
+                    "bitcrusher",
+                    "lowpass",
+                    "compressor"
+                  ]
+                },
+                "params": {
+                  "type": "object",
+                  "properties": {
+                    "decay": {
+                      "type": "number",
+                      "minimum": 0.1,
+                      "maximum": 4
+                    },
+                    "wet": {
+                      "type": "number",
+                      "minimum": 0,
+                      "maximum": 1
+                    },
+                    "delay_time": {
+                      "type": "number",
+                      "minimum": 0.01,
+                      "maximum": 1
+                    },
+                    "feedback": {
+                      "type": "number",
+                      "minimum": 0,
+                      "maximum": 0.85
+                    },
+                    "rate": {
+                      "type": "number",
+                      "minimum": 0.1,
+                      "maximum": 8
+                    },
+                    "depth": {
+                      "type": "number",
+                      "minimum": 0,
+                      "maximum": 0.01
+                    },
+                    "bits": {
+                      "type": "integer",
+                      "minimum": 2,
+                      "maximum": 16
+                    },
+                    "frequency": {
+                      "type": "number",
+                      "minimum": 20,
+                      "maximum": 20000
+                    },
+                    "q": {
+                      "type": "number",
+                      "minimum": 0,
+                      "maximum": 24
+                    },
+                    "threshold": {
+                      "type": "number",
+                      "minimum": -100,
+                      "maximum": 0
+                    },
+                    "ratio": {
+                      "type": "number",
+                      "minimum": 1,
+                      "maximum": 20
+                    },
+                    "attack": {
+                      "type": "number",
+                      "minimum": 0,
+                      "maximum": 1
+                    },
+                    "release": {
+                      "type": "number",
+                      "minimum": 0,
+                      "maximum": 1
+                    }
+                  },
+                  "additionalProperties": false
+                }
+              },
+              "additionalProperties": false,
+              "required": [
+                "type"
+              ]
+            },
+            "maxItems": 6
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "project_id",
+          "track_id",
+          "expected_revision",
+          "chain"
+        ]
+      },
+      "output_schema": {
+        "type": "object",
+        "properties": {
+          "ok": {
+            "type": "boolean"
+          },
+          "project_id": {
+            "type": "string"
+          },
+          "track_id": {
+            "type": "string"
+          },
+          "revision": {
+            "type": "integer"
+          },
+          "chain": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "type": {
+                  "type": "string",
+                  "enum": [
+                    "reverb",
+                    "delay",
+                    "chorus",
+                    "bitcrusher",
+                    "lowpass",
+                    "compressor"
+                  ]
+                },
+                "params": {
+                  "type": "object",
+                  "properties": {
+                    "decay": {
+                      "type": "number",
+                      "minimum": 0.1,
+                      "maximum": 4
+                    },
+                    "wet": {
+                      "type": "number",
+                      "minimum": 0,
+                      "maximum": 1
+                    },
+                    "delay_time": {
+                      "type": "number",
+                      "minimum": 0.01,
+                      "maximum": 1
+                    },
+                    "feedback": {
+                      "type": "number",
+                      "minimum": 0,
+                      "maximum": 0.85
+                    },
+                    "rate": {
+                      "type": "number",
+                      "minimum": 0.1,
+                      "maximum": 8
+                    },
+                    "depth": {
+                      "type": "number",
+                      "minimum": 0,
+                      "maximum": 0.01
+                    },
+                    "bits": {
+                      "type": "integer",
+                      "minimum": 2,
+                      "maximum": 16
+                    },
+                    "frequency": {
+                      "type": "number",
+                      "minimum": 20,
+                      "maximum": 20000
+                    },
+                    "q": {
+                      "type": "number",
+                      "minimum": 0,
+                      "maximum": 24
+                    },
+                    "threshold": {
+                      "type": "number",
+                      "minimum": -100,
+                      "maximum": 0
+                    },
+                    "ratio": {
+                      "type": "number",
+                      "minimum": 1,
+                      "maximum": 20
+                    },
+                    "attack": {
+                      "type": "number",
+                      "minimum": 0,
+                      "maximum": 1
+                    },
+                    "release": {
+                      "type": "number",
+                      "minimum": 0,
+                      "maximum": 1
+                    }
+                  },
+                  "additionalProperties": false
+                }
+              },
+              "additionalProperties": false,
+              "required": [
+                "type"
+              ]
+            },
+            "maxItems": 6
+          },
+          "error": {
+            "type": "object",
+            "properties": {
+              "code": {
+                "type": "string"
+              },
+              "message": {
+                "type": "string"
+              },
+              "current_revision": {
+                "type": "integer"
+              }
+            },
+            "additionalProperties": false
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "ok"
+        ]
       }
     }
   ],

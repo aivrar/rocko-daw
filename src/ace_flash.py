@@ -18,8 +18,8 @@ from pathlib import Path
 import shlex
 import shutil
 
-UPSTREAM_REPO = "https://github.com/ACE-Music/ACE-Music-V1-Flash"
 HF_MODEL_REPO = "ACE-Music/ACE-Music-V1-Flash"
+UPSTREAM_REPO = HF_MODEL_REPO
 BACKENDS = ("gguf", "pytorch")
 QUANTS = ("flash-q4", "flash-q8", "flash-f16")
 DEFAULT_API_URL = "http://127.0.0.1:23765"
