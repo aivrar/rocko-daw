@@ -26,9 +26,16 @@ def _state(con):
 
 def _view(p, r):
     r = r or (p["pack_id"], int(p["default_enabled"]), "unknown", None, None, None)
-    return {"pack_id": p["pack_id"], "app_id": p["app_id"], "name": p["name"], "license": p["license"],
+    view = {"pack_id": p["pack_id"], "app_id": p["app_id"], "name": p["name"], "license": p["license"],
             "license_review": p["license_review"], "enabled": bool(r[1]), "status": r[2],
-            "installed_version": r[3], "available_version": r[4], "checked_at": r[5], "summary": p["summary"]}
+            "summary": p["summary"]}
+    if r[3] is not None:
+        view["installed_version"] = r[3]
+    if r[4] is not None:
+        view["available_version"] = r[4]
+    if r[5] is not None:
+        view["checked_at"] = r[5]
+    return view
 
 
 def _plan(p):
@@ -69,7 +76,7 @@ def _set(p, a, con):
     if new["status"] not in STATUSES:
         return _err("pack.bad_status", "status must be one of: " + ", ".join(STATUSES))
     for k in ("installed_version", "available_version", "checked_at"):
-        if new[k] is not None and not isinstance(new[k], str):
+        if new.get(k) is not None and not isinstance(new[k], str):
             return _err("pack.bad_value", k + " must be a string or null.")
     if new["enabled"] and new["status"] not in ACTIVE:
         if a.get("enabled") is True:
@@ -77,6 +84,7 @@ def _set(p, a, con):
         new["enabled"] = False
     con.execute(SQL)
     con.execute("INSERT OR REPLACE INTO daw_packs VALUES (?,?,?,?,?,?)",
-                (p["pack_id"], int(new["enabled"]), new["status"], new["installed_version"],
-                 new["available_version"], new["checked_at"]))
-    return {"ok": True, "pack": new}
+                (p["pack_id"], int(new["enabled"]), new["status"], new.get("installed_version"),
+                 new.get("available_version"), new.get("checked_at")))
+    pack_out = {k: v for k, v in new.items() if v is not None}
+    return {"ok": True, "pack": pack_out}
