@@ -2,7 +2,7 @@
   "schema_version": 1,
   "app_id": "rocko-daw",
   "name": "Rocko DAW",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "description": "Multi-track DAW with Web Audio synths, a piano roll, track FX, deterministic arcade WAV generation, MIDI import/export, optional FluidSynth rendering and ACE Music V1 Flash plans.",
   "tier": 2,
   "uses_rocko_components": [],
