@@ -1,20 +1,52 @@
 import { EFFECTS } from './fx_rack.js';
 
+const SOUNDFONT_OPTIONS = [
+  ['generaluser_gs', 'GeneralUser GS (32 MB · Permissive)'],
+  ['timgm6mb', 'TimGM6mb (6 MB · Fast)'],
+  ['musescore_general', 'MuseScore General (215 MB · MIT)'],
+];
+
+function badgeInfo(b) {
+  if (b.ready) {
+    if (b.source === 'core_pack') return { cls: 'ready', text: 'READY · CORE PACK' };
+    if (b.source === 'local_service') return { cls: 'ready', text: 'READY · LIVE' };
+    if (b.source === 'system_path') return { cls: 'ready', text: 'READY · SYSTEM' };
+    return { cls: 'ready', text: 'READY · LOCAL' };
+  }
+  if (b.installed) {
+    if (b.backend === 'fluidsynth') return { cls: 'partial', text: 'SF2 READY · NO CLI' };
+    if (b.backend === 'ace_step') return { cls: 'partial', text: 'BRIDGE · OFFLINE' };
+    return { cls: 'partial', text: 'INSTALLED · CHECK' };
+  }
+  return { cls: 'absent', text: 'NOT INSTALLED' };
+}
+
 export function wireLabs({ getProject, getTrack, api, reload }) {
   const $ = (id) => document.getElementById(id);
   let target;
   let chain = [];
+  let selectedSoundfontPreset = 'generaluser_gs';
 
-  for (const id of ['sfx', 'fx']) {
-    $('close-' + id).addEventListener('click', () => {
-      $('drawer-' + id).hidden = true;
-      $('btn-' + id).focus();
-    });
+  function setLastWav(relPath) {
+    const input = $('ot-input-wav');
+    if (input && relPath) input.value = relPath;
   }
+
+  for (const id of ['sfx', 'fx', 'engines']) {
+    const closeBtn = $('close-' + id);
+    if (closeBtn) {
+      closeBtn.addEventListener('click', () => {
+        $('drawer-' + id).hidden = true;
+        $('btn-' + id)?.focus();
+      });
+    }
+  }
+
   $('btn-sfx').addEventListener('click', () => {
     $('drawer-sfx').hidden = false;
     $('sfx-preset').focus();
   });
+
   $('sfx-form').addEventListener('submit', async (event) => {
     event.preventDefault();
     const out = $('sfx-result');
@@ -39,6 +71,7 @@ export function wireLabs({ getProject, getTrack, api, reload }) {
     out.textContent = 'Generating WAV…';
     try {
       const receipt = await api('sfx_generate', payload);
+      setLastWav(receipt.relative_path);
       out.textContent = [project.name, receipt.relative_path, `SHA-256 ${receipt.sha256}`,
         `${receipt.sample_rate.toLocaleString()} Hz · PCM mono · ${receipt.bytes.toLocaleString()} bytes`].join('\n');
     } catch (error) {
@@ -157,5 +190,233 @@ export function wireLabs({ getProject, getTrack, api, reload }) {
       $('save-fx').disabled = !target;
     }
   });
-  return updateRack;
+
+  // --- Audio Engines & Mastering (1-Click Install) ---
+  function updateEnginesLed(items) {
+    const led = $('engines-led');
+    if (!led) return;
+    const readyCount = items.filter((b) => b.ready).length;
+    const installedCount = items.filter((b) => b.installed).length;
+    led.classList.remove('ready', 'partial');
+    if (readyCount > 0) led.classList.add('ready');
+    else if (installedCount > 0) led.classList.add('partial');
+  }
+
+  function renderEngineCards(items) {
+    const list = $('engines-list');
+    if (!list) return;
+    list.replaceChildren();
+    const statusOut = $('engines-status');
+
+    for (const b of items) {
+      const card = document.createElement('div');
+      card.className = 'engine-card';
+
+      const hdr = document.createElement('div');
+      hdr.className = 'engine-card-hdr';
+      const title = document.createElement('strong');
+      title.textContent = b.name;
+
+      const badges = document.createElement('div');
+      badges.className = 'engine-badges';
+      const bi = badgeInfo(b);
+      const stateBadge = document.createElement('span');
+      stateBadge.className = `engine-badge ${bi.cls}`;
+      stateBadge.textContent = bi.text;
+      const licBadge = document.createElement('span');
+      licBadge.className = 'pill';
+      licBadge.textContent = b.license;
+      badges.append(stateBadge, licBadge);
+      hdr.append(title, badges);
+
+      const meta = document.createElement('div');
+      meta.className = 'engine-meta';
+      meta.textContent = b.details;
+
+      const actions = document.createElement('div');
+      actions.className = 'row';
+
+      if (b.backend === 'fluidsynth') {
+        const presetSel = document.createElement('select');
+        presetSel.className = 'field';
+        presetSel.style.minHeight = '24px';
+        presetSel.style.padding = '2px 6px';
+        presetSel.style.fontSize = '11px';
+        presetSel.setAttribute('aria-label', 'SoundFont preset');
+        for (const [val, lbl] of SOUNDFONT_OPTIONS) {
+          const opt = document.createElement('option');
+          opt.value = val;
+          opt.textContent = lbl;
+          if (val === selectedSoundfontPreset) opt.selected = true;
+          presetSel.append(opt);
+        }
+        presetSel.addEventListener('change', () => {
+          selectedSoundfontPreset = presetSel.value;
+        });
+        actions.append(presetSel);
+      }
+
+      const btnInstall = document.createElement('button');
+      btnInstall.type = 'button';
+      btnInstall.className = 'mini-btn active';
+      btnInstall.textContent = b.managed ? 'Reinstall / Verify' : 'Install';
+      btnInstall.addEventListener('click', async () => {
+        const accepted = Boolean($('engines-accept-license')?.checked);
+        if (!accepted) {
+          statusOut.textContent = `Check the license confirmation box before installing ${b.name}.`;
+          $('engines-accept-license')?.focus();
+          return;
+        }
+        btnInstall.disabled = true;
+        statusOut.textContent = `Installing ${b.name} into data/runtime/…`;
+        try {
+          const args = { backend: b.backend, accept_license: true };
+          if (b.backend === 'fluidsynth') args.soundfont_preset = selectedSoundfontPreset;
+          if (b.managed) args.force = true;
+          const res = await api('backend_install', args);
+          statusOut.textContent = `${b.name}: ${res.details || 'Installed.'}`;
+          await refreshEngines();
+        } catch (err) {
+          statusOut.textContent = `${b.name} install failed: ${err.message}`;
+        } finally {
+          btnInstall.disabled = false;
+        }
+      });
+
+      const btnRemove = document.createElement('button');
+      btnRemove.type = 'button';
+      btnRemove.className = 'mini-btn';
+      btnRemove.textContent = 'Remove';
+      btnRemove.disabled = !b.managed;
+      btnRemove.title = b.managed
+        ? `Remove app-managed ${b.backend} under data/runtime/`
+        : 'Only app-managed data/runtime/ installs can be removed here';
+      btnRemove.addEventListener('click', async () => {
+        btnRemove.disabled = true;
+        statusOut.textContent = `Removing managed ${b.name}…`;
+        try {
+          const res = await api('backend_remove', { backend: b.backend });
+          statusOut.textContent = res.details || `Removed ${b.name}.`;
+          await refreshEngines();
+        } catch (err) {
+          statusOut.textContent = `${b.name} remove failed: ${err.message}`;
+        } finally {
+          btnRemove.disabled = false;
+        }
+      });
+
+      actions.append(btnInstall, btnRemove);
+      card.append(hdr, meta, actions);
+      list.append(card);
+    }
+  }
+
+  async function refreshEngines() {
+    try {
+      const res = await api('backend_status', {});
+      const items = Array.isArray(res.backends) ? res.backends : [];
+      updateEnginesLed(items);
+      renderEngineCards(items);
+      const proj = getProject();
+      if (proj && $('ace-render-bpm')) {
+        $('ace-render-bpm').value = String(proj.bpm || 128);
+      }
+      return items;
+    } catch (err) {
+      if ($('engines-status')) $('engines-status').textContent = `Status check failed: ${err.message}`;
+      return [];
+    }
+  }
+
+  $('btn-engines')?.addEventListener('click', () => {
+    $('drawer-engines').hidden = false;
+    refreshEngines();
+  });
+
+  $('btn-engines-refresh')?.addEventListener('click', () => refreshEngines());
+
+  $('overtone-form')?.addEventListener('submit', async (event) => {
+    event.preventDefault();
+    const out = $('ot-result');
+    const project = getProject();
+    if (!project) {
+      out.textContent = 'Select a project first.';
+      return;
+    }
+    const inputPath = $('ot-input-wav').value.trim();
+    if (!inputPath) {
+      out.textContent = 'Provide a project WAV path (e.g. from Render WAV or Game SFX).';
+      return;
+    }
+    const payload = {
+      project_id: project.id,
+      input_wav_path: inputPath,
+      model: $('ot-model').value,
+      steps: $('ot-steps').valueAsNumber || 2,
+      fp16: Boolean($('ot-fp16').checked),
+    };
+    const outName = $('ot-output-name').value.trim();
+    if (outName) payload.output_name = outName;
+
+    $('btn-ot-enhance').disabled = true;
+    out.textContent = 'Enhancing WAV to 48 kHz with Overtone…';
+    try {
+      const res = await api('overtone_enhance', payload);
+      out.textContent = [
+        `Enhanced WAV saved: ${res.relative_path}`,
+        `Format: ${res.sample_rate.toLocaleString()} Hz · ${res.channels}ch · ${res.duration_s}s · ${res.bytes.toLocaleString()} bytes`,
+        `Audio Ref: ${res.audio_ref_id} (rev ${res.revision}) · SHA-256 ${res.sha256}`,
+      ].join('\n');
+      await reload(project.id);
+    } catch (err) {
+      out.textContent = err.message;
+    } finally {
+      $('btn-ot-enhance').disabled = false;
+    }
+  });
+
+  $('ace-render-form')?.addEventListener('submit', async (event) => {
+    event.preventDefault();
+    const out = $('ace-render-result');
+    const project = getProject();
+    if (!project) {
+      out.textContent = 'Select a project first.';
+      return;
+    }
+    const prompt = $('ace-render-prompt').value.trim();
+    if (!prompt) {
+      out.textContent = 'Enter a musical prompt first.';
+      return;
+    }
+    const payload = {
+      project_id: project.id,
+      prompt,
+      duration_seconds: $('ace-render-duration').valueAsNumber || 30,
+      bpm: $('ace-render-bpm').valueAsNumber || project.bpm || 128,
+    };
+    const lyrics = $('ace-render-lyrics').value.trim();
+    if (lyrics) payload.lyrics = lyrics;
+    const seedInput = $('ace-render-seed').value.trim();
+    if (seedInput !== '') payload.seed = Number(seedInput);
+
+    $('btn-ace-render').disabled = true;
+    out.textContent = 'Submitting live render to local ACE-Step 1.5 service…';
+    try {
+      const res = await api('ace_flash_render', payload);
+      setLastWav(res.relative_path);
+      out.textContent = [
+        `Imported ACE-Step clip: ${res.relative_path}`,
+        `Track: ${res.track_id} · Clip: ${res.clip_id} · Ref: ${res.audio_ref_id} (rev ${res.revision})`,
+        `Format: ${res.sample_rate.toLocaleString()} Hz · ${res.channels}ch · ${res.duration_s}s · ${res.bpm} BPM`,
+        `Source: ${res.source} (${res.endpoint}) · SHA-256 ${res.sha256}`,
+      ].join('\n');
+      await reload(project.id);
+    } catch (err) {
+      out.textContent = err.code ? `[${err.code}] ${err.message}` : err.message;
+    } finally {
+      $('btn-ace-render').disabled = false;
+    }
+  });
+
+  return { updateRack, refreshEngines, setLastWav };
 }

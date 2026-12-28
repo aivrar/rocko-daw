@@ -2,8 +2,8 @@
   "schema_version": 1,
   "app_id": "rocko-daw",
   "name": "Rocko DAW",
-  "version": "0.3.2",
-  "description": "Multi-track DAW with Web Audio synths, a piano roll, track FX, deterministic arcade WAV generation, MIDI import/export, optional FluidSynth rendering and ACE Music V1 Flash plans.",
+  "version": "0.4.0",
+  "description": "Multi-track DAW with Web Audio synths, piano roll, track FX, arcade WAV SFX, MIDI I/O, 1-click FluidSynth+SoundFont, Overtone 48 kHz mastering, and ACE-Step 1.5 live rendering.",
   "tier": 2,
   "uses_rocko_components": [],
   "isolate_from_shared": true,
@@ -15,14 +15,15 @@
   "resources": {
     "gpu": false,
     "min_vram_mb": 0,
-    "max_timeout_seconds": 300
+    "max_timeout_seconds": 600
   },
   "ui": {
     "entrypoint": "ui/index.html"
   },
   "permissions": [
     "data.read",
-    "data.write"
+    "data.write",
+    "network"
   ],
   "tools": [
     {
@@ -1348,6 +1349,530 @@
         "required": [
           "ok"
         ]
+      }
+    },
+    {
+      "name": "backend_status",
+      "description": "Inspect live readiness and local paths for FluidSynth+SoundFont, Overtone 48 kHz (Core pack or local), and ACE-Step 1.5 native bridge.",
+      "handler": "python",
+      "permissions": [
+        "data.read"
+      ],
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "backend": {
+            "type": "string",
+            "enum": [
+              "fluidsynth",
+              "overtone",
+              "ace_step"
+            ]
+          }
+        },
+        "additionalProperties": false
+      },
+      "output_schema": {
+        "type": "object",
+        "properties": {
+          "ok": {
+            "type": "boolean"
+          },
+          "data_dir": {
+            "type": "string"
+          },
+          "runtime_dir": {
+            "type": "string"
+          },
+          "state_root": {
+            "type": "string"
+          },
+          "backends": {
+            "type": "array",
+            "maxItems": 8,
+            "items": {
+              "type": "object",
+              "properties": {
+                "backend": {
+                  "type": "string"
+                },
+                "name": {
+                  "type": "string"
+                },
+                "license": {
+                  "type": "string"
+                },
+                "upstream_url": {
+                  "type": "string"
+                },
+                "installed": {
+                  "type": "boolean"
+                },
+                "ready": {
+                  "type": "boolean"
+                },
+                "source": {
+                  "type": "string"
+                },
+                "managed": {
+                  "type": "boolean"
+                },
+                "install_dir": {
+                  "type": "string"
+                },
+                "binary_path": {
+                  "type": "string"
+                },
+                "soundfont_path": {
+                  "type": "string"
+                },
+                "service_url": {
+                  "type": "string"
+                },
+                "version": {
+                  "type": "string"
+                },
+                "details": {
+                  "type": "string"
+                }
+              },
+              "additionalProperties": false
+            }
+          },
+          "error": {
+            "type": "object",
+            "properties": {
+              "code": {
+                "type": "string"
+              },
+              "message": {
+                "type": "string"
+              }
+            },
+            "additionalProperties": false
+          }
+        },
+        "required": [
+          "ok"
+        ],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "backend_install",
+      "description": "1-click install FluidSynth GM SoundFont, Overtone 48 kHz venv, or ACE-Step bridge off C: under data/runtime/ with accept_license=true.",
+      "handler": "python",
+      "permissions": [
+        "data.read",
+        "data.write",
+        "network"
+      ],
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "backend": {
+            "type": "string",
+            "enum": [
+              "fluidsynth",
+              "overtone",
+              "ace_step"
+            ]
+          },
+          "accept_license": {
+            "type": "boolean"
+          },
+          "force": {
+            "type": "boolean"
+          },
+          "soundfont_preset": {
+            "type": "string",
+            "enum": [
+              "generaluser_gs",
+              "timgm6mb",
+              "musescore_general"
+            ]
+          },
+          "timeout_seconds": {
+            "type": "integer",
+            "minimum": 10,
+            "maximum": 600
+          }
+        },
+        "required": [
+          "backend"
+        ],
+        "additionalProperties": false
+      },
+      "output_schema": {
+        "type": "object",
+        "properties": {
+          "ok": {
+            "type": "boolean"
+          },
+          "backend": {
+            "type": "string"
+          },
+          "installed": {
+            "type": "boolean"
+          },
+          "already_installed": {
+            "type": "boolean"
+          },
+          "reused": {
+            "type": "boolean"
+          },
+          "ready": {
+            "type": "boolean"
+          },
+          "managed": {
+            "type": "boolean"
+          },
+          "source": {
+            "type": "string"
+          },
+          "install_dir": {
+            "type": "string"
+          },
+          "binary_path": {
+            "type": "string"
+          },
+          "soundfont_path": {
+            "type": "string"
+          },
+          "sha256": {
+            "type": "string"
+          },
+          "bytes": {
+            "type": "integer"
+          },
+          "license": {
+            "type": "string"
+          },
+          "details": {
+            "type": "string"
+          },
+          "error": {
+            "type": "object",
+            "properties": {
+              "code": {
+                "type": "string"
+              },
+              "message": {
+                "type": "string"
+              }
+            },
+            "additionalProperties": false
+          }
+        },
+        "required": [
+          "ok"
+        ],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "backend_remove",
+      "description": "Remove an app-managed backend under data/runtime/ without touching system PATH tools or Core packs.",
+      "handler": "python",
+      "permissions": [
+        "data.read",
+        "data.write"
+      ],
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "backend": {
+            "type": "string",
+            "enum": [
+              "fluidsynth",
+              "overtone",
+              "ace_step"
+            ]
+          }
+        },
+        "required": [
+          "backend"
+        ],
+        "additionalProperties": false
+      },
+      "output_schema": {
+        "type": "object",
+        "properties": {
+          "ok": {
+            "type": "boolean"
+          },
+          "backend": {
+            "type": "string"
+          },
+          "removed": {
+            "type": "boolean"
+          },
+          "removed_path": {
+            "type": "string"
+          },
+          "still_available": {
+            "type": "boolean"
+          },
+          "source_after": {
+            "type": "string"
+          },
+          "details": {
+            "type": "string"
+          },
+          "error": {
+            "type": "object",
+            "properties": {
+              "code": {
+                "type": "string"
+              },
+              "message": {
+                "type": "string"
+              }
+            },
+            "additionalProperties": false
+          }
+        },
+        "required": [
+          "ok"
+        ],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "overtone_enhance",
+      "description": "Run installed Overtone 48 kHz mastering on a project WAV file and save the enhanced 48 kHz WAV into the DAW project.",
+      "handler": "python",
+      "permissions": [
+        "data.read",
+        "data.write",
+        "network"
+      ],
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "project_id": {
+            "type": "string",
+            "maxLength": 64
+          },
+          "input_wav_path": {
+            "type": "string",
+            "maxLength": 240
+          },
+          "output_name": {
+            "type": "string",
+            "maxLength": 80
+          },
+          "model": {
+            "type": "string",
+            "enum": [
+              "base",
+              "small"
+            ]
+          },
+          "steps": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 16
+          },
+          "fp16": {
+            "type": "boolean"
+          },
+          "timeout_seconds": {
+            "type": "integer",
+            "minimum": 10,
+            "maximum": 600
+          }
+        },
+        "required": [
+          "project_id",
+          "input_wav_path"
+        ],
+        "additionalProperties": false
+      },
+      "output_schema": {
+        "type": "object",
+        "properties": {
+          "ok": {
+            "type": "boolean"
+          },
+          "project_id": {
+            "type": "string"
+          },
+          "audio_ref_id": {
+            "type": "string"
+          },
+          "revision": {
+            "type": "integer"
+          },
+          "relative_path": {
+            "type": "string"
+          },
+          "sha256": {
+            "type": "string"
+          },
+          "bytes": {
+            "type": "integer"
+          },
+          "sample_rate": {
+            "type": "integer"
+          },
+          "channels": {
+            "type": "integer"
+          },
+          "sample_width": {
+            "type": "integer"
+          },
+          "duration_s": {
+            "type": "number"
+          },
+          "model": {
+            "type": "string"
+          },
+          "source": {
+            "type": "string"
+          },
+          "error": {
+            "type": "object",
+            "properties": {
+              "code": {
+                "type": "string"
+              },
+              "message": {
+                "type": "string"
+              }
+            },
+            "additionalProperties": false
+          }
+        },
+        "required": [
+          "ok"
+        ],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "ace_flash_render",
+      "description": "Submit a live music render to Agent Rocko's local ACE-Step/Omni service or acemusic CLI and import the produced WAV into the DAW project.",
+      "handler": "python",
+      "permissions": [
+        "data.read",
+        "data.write",
+        "network"
+      ],
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "project_id": {
+            "type": "string",
+            "maxLength": 64
+          },
+          "prompt": {
+            "type": "string",
+            "maxLength": 1000
+          },
+          "lyrics": {
+            "type": "string",
+            "maxLength": 8000
+          },
+          "duration_seconds": {
+            "type": "integer",
+            "minimum": 5,
+            "maximum": 360
+          },
+          "bpm": {
+            "type": "integer",
+            "minimum": 20,
+            "maximum": 320
+          },
+          "seed": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 4294967295
+          },
+          "model": {
+            "type": "string",
+            "maxLength": 64
+          },
+          "timeout_seconds": {
+            "type": "integer",
+            "minimum": 10,
+            "maximum": 600
+          }
+        },
+        "required": [
+          "project_id",
+          "prompt"
+        ],
+        "additionalProperties": false
+      },
+      "output_schema": {
+        "type": "object",
+        "properties": {
+          "ok": {
+            "type": "boolean"
+          },
+          "project_id": {
+            "type": "string"
+          },
+          "audio_ref_id": {
+            "type": "string"
+          },
+          "track_id": {
+            "type": "string"
+          },
+          "clip_id": {
+            "type": "string"
+          },
+          "revision": {
+            "type": "integer"
+          },
+          "relative_path": {
+            "type": "string"
+          },
+          "sha256": {
+            "type": "string"
+          },
+          "bytes": {
+            "type": "integer"
+          },
+          "sample_rate": {
+            "type": "integer"
+          },
+          "channels": {
+            "type": "integer"
+          },
+          "sample_width": {
+            "type": "integer"
+          },
+          "duration_s": {
+            "type": "number"
+          },
+          "bpm": {
+            "type": "integer"
+          },
+          "source": {
+            "type": "string"
+          },
+          "endpoint": {
+            "type": "string"
+          },
+          "error": {
+            "type": "object",
+            "properties": {
+              "code": {
+                "type": "string"
+              },
+              "message": {
+                "type": "string"
+              }
+            },
+            "additionalProperties": false
+          }
+        },
+        "required": [
+          "ok"
+        ],
+        "additionalProperties": false
       }
     }
   ],

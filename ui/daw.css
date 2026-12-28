@@ -1074,3 +1074,152 @@ body[data-mode="compact"] .mixer-rack {
 body[data-mode="compact"] .roll-wrap {
   min-height: 400px;
 }
+
+/* --- Audio Engines & Mastering (1-Click Install) Drawer --- */
+.tool-btn.engines-btn {
+  border-color: rgba(34, 211, 238, 0.42);
+  background: linear-gradient(180deg, rgba(14, 116, 144, 0.25) 0%, rgba(15, 23, 42, 0.5) 100%);
+  color: #bae6fd;
+  font-weight: 600;
+}
+
+.tool-btn.engines-btn:hover {
+  border-color: rgba(103, 232, 249, 0.8);
+  color: #ecfeff;
+}
+
+.engine-led {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: #475569;
+  flex: 0 0 auto;
+  transition: background 140ms ease, box-shadow 140ms ease;
+}
+
+.engine-led.ready {
+  background: var(--led-green);
+  box-shadow: 0 0 8px var(--led-green);
+}
+
+.engine-led.partial {
+  background: var(--led-amber);
+  box-shadow: 0 0 8px var(--led-amber);
+}
+
+.drawer.drawer-wide {
+  width: min(470px, 52vw);
+}
+
+.license-check {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 9px 10px;
+  border: 1px solid rgba(56, 189, 248, 0.28);
+  border-radius: var(--radius-sm);
+  background: rgba(12, 20, 34, 0.85);
+  color: var(--ink-secondary);
+  font-size: 11.5px;
+  line-height: 1.4;
+  cursor: pointer;
+}
+
+.license-check input[type="checkbox"] {
+  margin-top: 2px;
+  accent-color: var(--oled-cyan);
+  flex: 0 0 auto;
+}
+
+.inline-check {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11.5px;
+  color: var(--ink-secondary);
+  cursor: pointer;
+}
+
+.inline-check input[type="checkbox"] {
+  accent-color: var(--oled-cyan);
+}
+
+.engines-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.engine-card {
+  border: 1px solid var(--seam-mid);
+  border-radius: var(--radius);
+  padding: 10px 11px;
+  background: var(--chassis-raised);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.engine-card-hdr {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.engine-badges {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex-wrap: wrap;
+}
+
+.engine-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px 7px;
+  border-radius: 999px;
+  font: 700 9.5px/1 var(--font-mono);
+  letter-spacing: 0.05em;
+  text-transform: uppercase;
+  border: 1px solid var(--seam-mid);
+  background: var(--chassis-deep);
+  color: var(--ink-tertiary);
+}
+
+.engine-badge.ready {
+  border-color: rgba(34, 197, 94, 0.55);
+  background: rgba(20, 83, 45, 0.4);
+  color: #86efac;
+}
+
+.engine-badge.partial {
+  border-color: rgba(245, 158, 11, 0.55);
+  background: rgba(120, 53, 15, 0.35);
+  color: #fcd34d;
+}
+
+.engine-meta {
+  font-size: 11px;
+  color: var(--ink-tertiary);
+  line-height: 1.38;
+  overflow-wrap: anywhere;
+}
+
+.engine-panel {
+  border: 1px solid var(--seam-mid);
+  border-radius: var(--radius);
+  padding: 11px;
+  background: rgba(16, 22, 34, 0.9);
+  display: grid;
+  gap: 9px;
+}
+
+.engine-panel-hdr {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}

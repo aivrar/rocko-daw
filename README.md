@@ -19,22 +19,24 @@
     <a href="https://agentrocko.com/"><strong>Website</strong></a> ·
     <a href="https://agentrocko.com/manual/"><strong>User Manual</strong></a> ·
     <a href="https://github.com/aivrar/rocko-daw/wiki"><strong>App Wiki</strong></a> ·
-    <a href="https://github.com/aivrar/rocko-daw/releases"><strong>Releases (<code>v0.3.2</code>)</strong></a> ·
+    <a href="https://github.com/aivrar/rocko-daw/releases"><strong>Releases (<code>v0.4.0</code>)</strong></a> ·
     <a href="https://agentrocko.com/projects/#rocko-apps"><strong>All 11 Rocko Apps</strong></a>
   </p>
 </div>
 
 ---
 
-## What's New in `v0.3.2` (Game SFX Lab & Track FX Rack)
+## What's New in `v0.4.0` (1-Click Audio Engines, Overtone 48 kHz Mastering & Live ACE-Step Bridge)
 
-- **Deterministic Game SFX Synthesizer (`sfx_generate`):** Generate 44.1 kHz PCM WAV arcade/game sound effects (`laser`, `explosion`, `jump`, `coin`, `hit`, `powerup`, `blip`, `select`) with seeded determinism and SHA-256 receipts ready for Rocko Game Studio.
-- **Per-Track Web Audio FX Rack (`fx_chain_set`):** Editable per-track DSP effect chains (`eq`, `compressor`, `delay`, `reverb`, `distortion`, `filter`) with optimistic revision locking (`409` on stale writes) and live Canvas FX controls (`ui/fx_rack.js`, `ui/labs.js`).
-- **Pure-Stdlib Base + Agent Skill Guide:** Zero required pip dependencies (`isolate_from_shared: true`), `13` typed tools, and full agent co-driving documentation in [`docs/SKILL.md`](docs/SKILL.md).
+- **1-Click Engine Management (`backend_status`, `backend_install`, `backend_remove`):** Explicit license-confirmed (`accept_license=true`) installation and removal strictly under `data/runtime/` (never `C:`!) with live Canvas status badges in the new **Audio Engines & Mastering (1-Click Install)** drawer (`ui/index.html`, `ui/labs.js`).
+- **FluidSynth + Open GM SoundFont Auto-Discovery (`LGPL-2.1` + Open `.sf2`):** Downloads and validates (`RIFF` + `sfbk` header & size checks) open-licensed GM SoundFonts (`GeneralUser GS`, `TimGM6mb`, or `MuseScore General`) into `data/runtime/soundfonts/` and automatically discovers them in `midi_render(engine="fluidsynth")`.
+- **Overtone 48 kHz Stereo Mastering (`overtone_enhance`, `Apache-2.0`):** Auto-detects Agent Rocko Core's `optional_ecosystem_packs/audio.overtone` or installs `fakerybakery/overtone` in an isolated `--system-site-packages` venv under `data/runtime/overtone/`, enhancing real project WAVs to 48 kHz and saving them straight into project `audio_refs`.
+- **ACE-Step 1.5 Native Live Render Bridge (`ace_flash_render`, `Apache-2.0`):** Connects directly to Agent Rocko's local loopback ACE-Step / Omni service (`ROCKO_ACE_URL` / loopback endpoint) or installed `acemusic` CLI, imports produced WAVs directly into DAW tracks/clips/`audio_refs`, or returns a clear `runtime_unavailable` error when ACE-Step isn't loaded (never faking audio).
+- **Zero-Dependency Base (`18` Typed Tools):** Still pure stdlib (`isolate_from_shared: true`), plus deterministic Game SFX (`sfx_generate`) and per-track Web Audio FX racks (`fx_chain_set`) documented in [`docs/SKILL.md`](docs/SKILL.md).
 
 ## What It Does
 
-**Rocko DAW** (`v0.3.2`) turns [**Agent Rocko**](https://github.com/aivrar/AgentRocko) into a collaborative, AI-native multi-track music workstation inside Canvas:
+**Rocko DAW** (`v0.4.0`) turns [**Agent Rocko**](https://github.com/aivrar/AgentRocko) into a collaborative, AI-native multi-track music workstation inside Canvas:
 
 - **Live Multi-Track Sequencer & Piano Roll:** Interactive 16th-note grid, starter grooves, real-time Web Audio synth playback, track mixer (mute/solo/volume), and project history persisted in isolated SQLite.
 - **Pure-Python MIDI & FluidSynth WAV Rendering:** Import/export standard `.mid` files and render stereo WAV mixes cleanly without external DAW bloat.
@@ -51,7 +53,7 @@
 
 ## Agent Tools Exposed
 
-`project_list`, `project_create`, `project_read`, `project_edit`, `midi_import`, `midi_export`, `midi_render`, `pack_list`, `pack_set`, `pack_update_plan`, `ace_flash_plan` (optimistic revision checks via `expected_revision` and idempotent `request_id`).
+`project_list`, `project_create`, `project_read`, `project_edit`, `midi_import`, `midi_export`, `midi_render`, `pack_list`, `pack_set`, `pack_update_plan`, `ace_flash_plan`, `sfx_generate`, `fx_chain_set`, `backend_status`, `backend_install`, `backend_remove`, `overtone_enhance`, `ace_flash_render` (optimistic revision checks via `expected_revision` and idempotent `request_id`).
 
 ---
 
@@ -65,7 +67,7 @@ This app is built for [**Agent Rocko**](https://github.com/aivrar/AgentRocko) �
 | --- | --- | --- | --- |
 | [**Agent Rocko**](https://github.com/aivrar/AgentRocko) | **Core Hub** | Local-first multi-agent AI desktop workspace (Windows & Linux), Canvas apps, Role/Skill Packs & GPU creative studios | [Website](https://agentrocko.com/) · [Wiki](https://github.com/aivrar/AgentRocko/wiki) · [Windows `.exe`](https://github.com/aivrar/AgentRocko/releases/latest) |
 | [**Rocko App Manager**](https://github.com/aivrar/rocko-app-manager) | `v1.2.1` | Starter hub & visual App Builder — pin apps, wrap GitHub repos, design `rocko-app.json` blueprints | [Wiki](https://github.com/aivrar/rocko-app-manager/wiki) · [Releases](https://github.com/aivrar/rocko-app-manager/releases) |
-| **Rocko DAW** *(this app)* | `v0.3.2` | AI-native multi-track DAW — Web Audio synth, piano roll, per-track FX rack, deterministic 44.1 kHz game SFX WAVs, MIDI, FluidSynth & ACE-Step 1.5 | [Wiki](https://github.com/aivrar/rocko-daw/wiki) · [Releases](https://github.com/aivrar/rocko-daw/releases) |
+| **Rocko DAW** *(this app)* | `v0.4.0` | AI-native multi-track DAW — Web Audio synth, piano roll, per-track FX rack, deterministic 44.1 kHz game SFX WAVs, MIDI, 1-click FluidSynth+SoundFont, Overtone 48 kHz mastering & ACE-Step 1.5 live bridge | [Wiki](https://github.com/aivrar/rocko-daw/wiki) · [Releases](https://github.com/aivrar/rocko-daw/releases) |
 | [**Rocko 3D Studio**](https://github.com/aivrar/rocko-3d-studio) | `v0.3.2` | 3D Asset Factory — 17 backends (TRELLIS.2, Ashen Core, MCP for Blender, MeshLab, Hunyuan3D-2, HY-Motion, Nerfstudio), CPU procedural OBJ/glTF, UniRig planning & Canvas 3D preview | [Wiki](https://github.com/aivrar/rocko-3d-studio/wiki) · [Releases](https://github.com/aivrar/rocko-3d-studio/releases) |
 | [**Rocko Game Studio**](https://github.com/aivrar/rocko-game-studio) | `v0.2.2` | Co-driven 2D & 3D playable game workbench (Phaser/Three.js/PlayCanvas/Gelatin 3D/Rapier/Rigby2D/PixelFX/jsfxr), live Canvas playtest, HTML5 export & Godot/Unity/Unreal/Raea bridges | [Wiki](https://github.com/aivrar/rocko-game-studio/wiki) · [Releases](https://github.com/aivrar/rocko-game-studio/releases) |
 | [**Rocko CAD Studio**](https://github.com/aivrar/rocko-cad-studio) | `v0.2.2` | Code-first parametric mechanical CAD & 3D printing workbench in millimeters — 3D Canvas preview, printability checks, CadQuery scripts, opt-in OpenSCAD CLI bridge & binary STL/OBJ export | [Wiki](https://github.com/aivrar/rocko-cad-studio/wiki) · [Releases](https://github.com/aivrar/rocko-cad-studio/releases) |

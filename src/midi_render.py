@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from array import array
 import hashlib
+import json
 import math
 import os
 from pathlib import Path
@@ -22,16 +23,54 @@ class RenderError(RuntimeError):
         self.code = code
 
 
+def _is_safe_local_sf(root: Path, cand: Path) -> bool:
+    if cand.is_symlink() or not cand.is_file():
+        return False
+    try:
+        resolved = cand.resolve()
+        resolved.relative_to(root.resolve())
+    except (OSError, ValueError):
+        return False
+    if resolved.drive.upper() == "C:":
+        return False
+    parts = resolved.parts
+    if len(parts) >= 3 and parts[0] == "/" and parts[1].lower() == "mnt" and parts[2].lower() == "c":
+        return False
+    return True
+
+
 def _find_soundfont(app_dir: Path) -> Path | None:
     env_sf = os.environ.get("ROCKO_DAW_SOUNDFONT", "").strip()
     if env_sf and Path(env_sf).is_file():
         return Path(env_sf)
-    candidates = [
-        app_dir / "data" / "soundfonts",
-        Path("/usr/share/sounds/sf2"),
-        Path("/usr/share/soundfonts"),
-    ]
-    for root in candidates:
+
+    # Prefer app-managed SoundFonts installed via backend_install(backend="fluidsynth")
+    runtime_sf_dir = app_dir / "data" / "runtime" / "soundfonts"
+    if runtime_sf_dir.is_dir() and not runtime_sf_dir.is_symlink():
+        receipt = runtime_sf_dir / "install.json"
+        if receipt.is_file() and not receipt.is_symlink():
+            try:
+                doc = json.loads(receipt.read_text(encoding="utf-8"))
+                sf_name = doc.get("soundfont_file") if isinstance(doc, dict) else None
+                if isinstance(sf_name, str) and sf_name and "/" not in sf_name and "\\" not in sf_name and ".." not in sf_name:
+                    preferred = runtime_sf_dir / sf_name
+                    if _is_safe_local_sf(runtime_sf_dir, preferred):
+                        return preferred
+            except (OSError, ValueError):
+                pass
+        for ext in ("*.sf2", "*.sf3"):
+            for hit in sorted(runtime_sf_dir.glob(ext)):
+                if _is_safe_local_sf(runtime_sf_dir, hit):
+                    return hit
+
+    local_sf_dir = app_dir / "data" / "soundfonts"
+    if local_sf_dir.is_dir() and not local_sf_dir.is_symlink():
+        for ext in ("*.sf2", "*.sf3"):
+            for hit in sorted(local_sf_dir.glob(ext)):
+                if _is_safe_local_sf(local_sf_dir, hit):
+                    return hit
+
+    for root in (Path("/usr/share/sounds/sf2"), Path("/usr/share/soundfonts")):
         if root.is_dir():
             for ext in ("*.sf2", "*.sf3"):
                 hits = sorted(root.glob(ext))
@@ -348,7 +387,7 @@ def render(
     if sf is None:
         raise RenderError(
             "fluidsynth.soundfont_missing",
-            "No .sf2/.sf3 SoundFont found under data/soundfonts/ or /usr/share/sounds/sf2/. Pass engine='auto' or engine='builtin' for built-in stereo synth.",
+            "No .sf2/.sf3 SoundFont found under data/runtime/soundfonts/, data/soundfonts/, or /usr/share/sounds/sf2/. Run backend_install(backend='fluidsynth', accept_license=True) or pass engine='auto'/'builtin'.",
         )
     renders_dir = app_dir / "data" / "renders"
     renders_dir.mkdir(parents=True, exist_ok=True)

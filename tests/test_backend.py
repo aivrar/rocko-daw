@@ -16,7 +16,8 @@ import main  # noqa: E402
 ALLOWED = {"schema_version", "app_id", "name", "version", "description", "tier", "uses_rocko_components",
            "isolate_from_shared", "python", "resources", "ui", "tools", "permissions", "source"}
 TOOLS = {"project_list", "project_create", "project_read", "project_edit", "midi_import", "midi_export",
-         "midi_render", "pack_list", "pack_set", "pack_update_plan", "ace_flash_plan", "sfx_generate", "fx_chain_set"}
+         "midi_render", "pack_list", "pack_set", "pack_update_plan", "ace_flash_plan", "sfx_generate", "fx_chain_set",
+         "backend_status", "backend_install", "backend_remove", "overtone_enhance", "ace_flash_render"}
 
 
 def make_context(tmp_path):
@@ -71,6 +72,7 @@ class BackendTests(unittest.TestCase):
         def objs(s):
             if s.get("type") == "object":
                 assert s.get("additionalProperties") is False
+                assert len(s.get("properties", {})) <= 32
             for v in s.get("properties", {}).values():
                 objs(v)
             if "items" in s:

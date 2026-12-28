@@ -692,9 +692,9 @@ function wireEvents() {
   $('project-select').addEventListener('change', (event) =>
     loadProject(event.target.value).catch((err) => showBanner(err.message, true)));
 
-  for (const drawer of ['sfx', 'fx', 'packs', 'ai']) {
+  for (const drawer of ['sfx', 'fx', 'engines', 'packs', 'ai']) {
     $('btn-' + drawer).addEventListener('click', () => {
-      for (const other of ['sfx', 'fx', 'packs', 'ai']) {
+      for (const other of ['sfx', 'fx', 'engines', 'packs', 'ai']) {
         if (drawer !== other) $('drawer-' + other).hidden = true;
       }
     });
@@ -825,6 +825,7 @@ function wireEvents() {
   $('btn-render').addEventListener('click', async () => {
     try {
       const r = await api('midi_render', { project_id: currentProject.id, engine: 'auto' });
+      labs.setLastWav(r.relative_path);
       const label = r.engine === 'builtin' ? 'built-in stereo synth' : 'FluidSynth';
       showBanner(`Rendered WAV via ${label}: ${r.relative_path} (${r.bytes} bytes).`);
     } catch (err) {
@@ -946,12 +947,13 @@ function startVisualLoop() {
   requestAnimationFrame(frame);
 }
 
-const updateRack = wireLabs({
+const labs = wireLabs({
   getProject: () => currentProject,
   getTrack: () => tracks.find((track) => track.id === selectedTrackId),
   api,
   reload: loadProject,
 });
+const updateRack = labs.updateRack;
 
 wireEvents();
 startVisualLoop();
@@ -960,6 +962,7 @@ host = connect(APP_ID, {
   onInit: async () => {
     try {
       await refreshProjects();
+      labs.refreshEngines().catch(() => {});
     } catch (err) {
       showBanner(err.message, true);
     }

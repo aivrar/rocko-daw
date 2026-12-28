@@ -12,14 +12,18 @@ import uuid
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import db  # noqa: E402
 import ace_flash  # noqa: E402
+import backends  # noqa: E402
 import midi_io  # noqa: E402
 import midi_render as mr  # noqa: E402
 import fx  # noqa: E402
 import sfx  # noqa: E402
 
 SECTIONS = ("meta", "tracks", "clips", "notes", "audio_refs")
-WRITES = frozenset({"project_create", "project_edit", "midi_import", "midi_render", "pack_set",
-                    "sfx_generate", "fx_chain_set"})
+WRITES = frozenset({
+    "project_create", "project_edit", "midi_import", "midi_render", "pack_set",
+    "sfx_generate", "fx_chain_set",
+    "backend_install", "backend_remove", "overtone_enhance", "ace_flash_render",
+})
 
 
 class DawError(RuntimeError):
@@ -420,7 +424,7 @@ def midi_render(con: sqlite3.Connection, a: dict, folder: Path) -> dict:
     _, rev = _proj(con, pid)
     renders = folder / "data" / "renders"
     paths = (renders, *(renders / f"{pid}-r{rev}.{suffix}" for suffix in ("mid", "wav")))
-    if any(path.resolve().drive.upper() == "C:" for path in paths):
+    if any(backends.is_c_drive_path(path) for path in paths):
         raise DawError("daw.output_failed", "Render outputs require a non-system drive")
     proj = _load(con, pid)
     engine = str(a.get("engine") or "fluidsynth")
@@ -438,6 +442,60 @@ def ace_flash_plan(con: sqlite3.Connection, a: dict, folder: Path) -> dict:
         return ace_flash.build_plan(proj, a, folder)
     except ace_flash.AceFlashError as exc:
         raise DawError(exc.code, str(exc)) from None
+
+
+def backend_status(a: dict, folder: Path) -> dict:
+    try:
+        return backends.backend_status(folder, backend=a.get("backend"))
+    except backends.BackendError as exc:
+        raise DawError(exc.code, str(exc), **exc.extra) from None
+
+
+def backend_install(con: sqlite3.Connection, a: dict, folder: Path) -> dict:
+    try:
+        res = backends.backend_install(
+            folder,
+            str(a.get("backend") or ""),
+            accept_license=a.get("accept_license", False),
+            force=a.get("force", False),
+            soundfont_preset=str(a.get("soundfont_preset") or "generaluser_gs"),
+            timeout_seconds=a.get("timeout_seconds", 300),
+        )
+    except backends.BackendError as exc:
+        raise DawError(exc.code, str(exc), **exc.extra) from None
+    with db.tx(con):
+        db.bump(con, f"backend_install:{res['backend']}", time.time_ns())
+    return res
+
+
+def backend_remove(con: sqlite3.Connection, a: dict, folder: Path) -> dict:
+    try:
+        res = backends.backend_remove(folder, str(a.get("backend") or ""))
+    except backends.BackendError as exc:
+        raise DawError(exc.code, str(exc), **exc.extra) from None
+    with db.tx(con):
+        db.bump(con, f"backend_remove:{res['backend']}", time.time_ns())
+    return res
+
+
+def overtone_enhance(con: sqlite3.Connection, a: dict, folder: Path) -> dict:
+    pid = a.get("project_id")
+    row, rev = _proj(con, pid)
+    proj = {"id": row["id"], "name": row["name"], "bpm": int(row["bpm"]), "revision": rev}
+    try:
+        return backends.overtone_enhance(con, proj, a, folder)
+    except backends.BackendError as exc:
+        raise DawError(exc.code, str(exc), **exc.extra) from None
+
+
+def ace_flash_render(con: sqlite3.Connection, a: dict, folder: Path) -> dict:
+    pid = a.get("project_id")
+    row, rev = _proj(con, pid)
+    proj = {"id": row["id"], "name": row["name"], "bpm": int(row["bpm"]), "revision": rev}
+    try:
+        return backends.ace_flash_render(con, proj, a, folder)
+    except backends.BackendError as exc:
+        raise DawError(exc.code, str(exc), **exc.extra) from None
 
 
 def _packs(tool: str, a: dict, ctx: dict, con: sqlite3.Connection) -> dict:
@@ -465,14 +523,17 @@ def invoke(tool: str, arguments: dict, context: dict) -> dict:
         if tool in WRITES and ro:
             raise DawError("daw.read_only", "this call is read-only")
         db_path = Path(context["db_path"]).resolve()
-        if tool in WRITES and db_path.drive.upper() == "C:":
+        if tool in WRITES and backends.is_c_drive_path(db_path):
             raise DawError("daw.output_failed", "Writes require an app workspace off the system drive")
         folder = db_path.parent.parent
         con = db.connect(context["db_path"], tool not in WRITES)
         try:
             if tool in ("pack_list", "pack_set", "pack_update_plan"):
                 res = _packs(tool, a, context, con)
-            elif tool in ("midi_render", "sfx_generate"):
+            elif tool == "backend_status":
+                res = backend_status(a, folder)
+            elif tool in ("midi_render", "sfx_generate", "backend_install", "backend_remove",
+                          "overtone_enhance", "ace_flash_render"):
                 res = globals()[tool](con, a, folder)
             elif tool == "ace_flash_plan":
                 res = ace_flash_plan(con, a, folder)

@@ -80,6 +80,10 @@
         <span class="tool-sep" aria-hidden="true"></span>
         <button id="btn-fx" class="tool-btn" type="button">Synth / FX Rack</button>
         <button id="btn-sfx" class="tool-btn" type="button">Game SFX</button>
+        <button id="btn-engines" class="tool-btn engines-btn" type="button" title="Audio Engines &amp; Mastering (1-Click Install)">
+          <span id="engines-led" class="engine-led" aria-hidden="true"></span>
+          <span>Audio Engines</span>
+        </button>
         <button id="btn-ai" class="tool-btn" type="button">AI Track Brief</button>
         <button id="btn-packs" class="tool-btn" type="button">Optional Packs</button>
       </div>
@@ -234,6 +238,84 @@
         </div>
       </form>
       <p id="fx-status" class="receipt" role="status"></p>
+    </aside>
+
+    <aside id="drawer-engines" class="drawer drawer-wide" aria-labelledby="engines-title" hidden>
+      <div class="row" style="justify-content:space-between">
+        <strong id="engines-title">Audio Engines &amp; Mastering (1-Click Install)</strong>
+        <div class="row" style="gap:5px">
+          <button id="btn-engines-refresh" class="mini-btn" type="button">Refresh</button>
+          <button id="close-engines" class="mini-btn" type="button">Close</button>
+        </div>
+      </div>
+
+      <label class="license-check">
+        <input id="engines-accept-license" type="checkbox">
+        <span>I accept the upstream open-source license for the selected engine (LGPL-2.1 + Open GM SoundFont / Apache-2.0) and install runtimes off C: under <code class="mono">data/runtime/</code>.</span>
+      </label>
+
+      <div id="engines-list" class="engines-list"></div>
+      <output id="engines-status" class="receipt mono" aria-live="polite"></output>
+
+      <form id="overtone-form" class="engine-panel">
+        <div class="engine-panel-hdr">
+          <strong>Enhance WAV with Overtone</strong>
+          <span class="pill">48 kHz Stereo</span>
+        </div>
+        <div class="lab-fields">
+          <label>Input Project WAV Path
+            <input id="ot-input-wav" class="field mono" type="text" placeholder="data/renders/proj-...wav" required>
+          </label>
+          <label>Output Name (optional)
+            <input id="ot-output-name" class="field" type="text" placeholder="mix_master_48k">
+          </label>
+          <label>Model
+            <select id="ot-model" class="field">
+              <option value="base">base (30.8M · default)</option>
+              <option value="small">small (18.7M · faster)</option>
+            </select>
+          </label>
+          <label>Steps
+            <input id="ot-steps" class="field" type="number" min="1" max="16" value="2">
+          </label>
+        </div>
+        <div class="row" style="justify-content:space-between">
+          <label class="inline-check">
+            <input id="ot-fp16" type="checkbox" checked>
+            <span>FP16 / BF16 autocast</span>
+          </label>
+          <button id="btn-ot-enhance" class="btn btn-primary" type="submit">Enhance WAV with Overtone</button>
+        </div>
+        <output id="ot-result" class="receipt mono" aria-live="polite"></output>
+      </form>
+
+      <form id="ace-render-form" class="engine-panel">
+        <div class="engine-panel-hdr">
+          <strong>Render ACE-Step Clip</strong>
+          <span class="pill">ACE-Step 1.5</span>
+        </div>
+        <label class="field">Prompt
+          <textarea id="ace-render-prompt" class="field" rows="2" placeholder="e.g., Dark driving cyber-synth groove with crisp drums and analog bass" required></textarea>
+        </label>
+        <label class="field">Lyrics (optional)
+          <textarea id="ace-render-lyrics" class="field" rows="2" placeholder="[Verse 1]&#10;Neon rain over the skyline..."></textarea>
+        </label>
+        <div class="lab-fields">
+          <label>Duration (s)
+            <input id="ace-render-duration" class="field" type="number" min="5" max="360" value="30">
+          </label>
+          <label>BPM
+            <input id="ace-render-bpm" class="field" type="number" min="20" max="320" value="128">
+          </label>
+          <label>Seed (optional)
+            <input id="ace-render-seed" class="field" type="number" min="0" max="4294967295" placeholder="Random">
+          </label>
+        </div>
+        <div class="row" style="justify-content:flex-end">
+          <button id="btn-ace-render" class="btn btn-primary" type="submit">Render ACE-Step Clip</button>
+        </div>
+        <output id="ace-render-result" class="receipt mono" aria-live="polite"></output>
+      </form>
     </aside>
 
     <aside id="drawer-packs" class="drawer" hidden>

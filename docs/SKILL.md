@@ -1,6 +1,6 @@
 ---
 name: rocko-daw
-description: "Edit revisioned DAW projects, exchange MIDI, render WAVs, design arcade effects, configure playback racks and plan ACE Flash sessions."
+description: "Edit revisioned DAW projects, exchange MIDI, render WAVs, design arcade effects, configure playback racks, install audio engines (FluidSynth, Overtone, ACE-Step), master to 48 kHz, and run live ACE-Step renders."
 ---
 
 # Rocko DAW
@@ -12,6 +12,16 @@ Select by ID after paging projects. For a new session supply name and the intend
 For authorized MIDI input select the MIDI track and encode chunks within the base64 character limit. Start at offset zero. Follow acknowledged offsets and revisions, keep each chunk retry identical and set done only on the final chunk. On an ambiguous timeout check the clip before restarting. Verify note count, start position, duration and tempo. For export follow returned offsets until complete, reconstruct the MIDI bytes in order and reopen to check timing. Stop on a repeated offset or revision change.
 
 For a listening copy select fluidsynth with its SoundFont available or builtin for portable preview. Use auto if fallback is acceptable. Check stereo duration and clipping. Compare Canvas playback separately because the browser rack may differ from the MIDI render.
+
+## Manage audio engines and live mastering
+
+Call `backend_status` first to inspect live readiness for `fluidsynth` (LGPL-2.1 + open GM SoundFont `.sf2`), `overtone` (`fakerybakery/overtone`, Apache-2.0, auto-detects Core's `optional_ecosystem_packs/audio.overtone` or app-local `data/runtime/overtone/`), and `ace_step` (ACE-Step 1.5 local loopback Omni/ACE service or `acemusic` CLI).
+
+Install an engine explicitly with `backend_install` and `accept_license: true`. All downloads, git clones, isolated venvs, pip caches, and temp staging live strictly under `data/runtime/` off the `C:` drive; `C:` paths, symlinks, and `..` traversals are rejected. Call `backend_remove` to uninstall an app-managed `data/runtime/` installation without touching system PATH tools or Core packs.
+
+- **FluidSynth + SoundFont:** After `backend_install(backend="fluidsynth", accept_license=true)`, `midi_render(engine="fluidsynth")` automatically discovers `data/runtime/soundfonts/*.sf2` and renders real SoundFont stereo WAVs.
+- **Overtone 48 kHz Mastering:** Call `overtone_enhance` with `project_id` and a project-local `input_wav_path` (under `data/`) to run the installed Overtone CLI/venv and register the enhanced 48 kHz `.wav` as a project `audio_refs` record.
+- **ACE-Step 1.5 Live Rendering:** Call `ace_flash_render` with `project_id` and `prompt` (plus optional `lyrics`, `duration_seconds`, `bpm`, `seed`). It submits live generation to `ROCKO_ACE_URL` / local loopback ACE-Step / Omni service or an installed `acemusic` CLI and imports the resulting WAV straight into the project's `tracks`, `clips`, and `audio_refs`. If ACE-Step is not loaded, it returns a structured `runtime_unavailable` error and never fakes audio.
 
 ## Prepare optional packs
 
@@ -135,3 +145,33 @@ Synthesize a deterministic arcade effect and save a 44.1 kHz PCM WAV.
 Replace the ordered Web Audio effects on one track using the project revision.
 
 `{project_id:text≤64, track_id:text≤120, expected_revision:integer 1..∞, chain:[{type:reverb|delay|chorus|bitcrusher|lowpass|compressor, params?:{decay?:number 0.1..4, wet?:number 0..1, delay_time?:number 0.01..1, feedback?:number 0..0.85, rate?:number 0.1..8, depth?:number 0..0.01, bits?:integer 2..16, frequency?:number 20..20000, q?:number 0..24, threshold?:number -100..0, ratio?:number 1..20, attack?:number 0..1, release?:number 0..1}}]≤6}`
+
+### backend_status
+
+Inspect live readiness and local paths for FluidSynth+SoundFont, Overtone 48 kHz (Core pack or local), and ACE-Step 1.5 native bridge.
+
+`{backend?:fluidsynth|overtone|ace_step}`
+
+### backend_install
+
+1-click install FluidSynth GM SoundFont, Overtone 48 kHz venv, or ACE-Step bridge off C: under `data/runtime/` with `accept_license=true`.
+
+`{backend:fluidsynth|overtone|ace_step, accept_license?:boolean, force?:boolean, soundfont_preset?:generaluser_gs|timgm6mb|musescore_general, timeout_seconds?:integer 10..600}`
+
+### backend_remove
+
+Remove an app-managed backend under `data/runtime/` without touching system PATH tools or Core packs.
+
+`{backend:fluidsynth|overtone|ace_step}`
+
+### overtone_enhance
+
+Run installed Overtone 48 kHz mastering on a project WAV file and save the enhanced 48 kHz WAV into the DAW project.
+
+`{project_id:text≤64, input_wav_path:text≤240, output_name?:text≤80, model?:base|small, steps?:integer 1..16, fp16?:boolean, timeout_seconds?:integer 10..600}`
+
+### ace_flash_render
+
+Submit a live music render to Agent Rocko's local ACE-Step/Omni service or `acemusic` CLI and import the produced WAV into the DAW project.
+
+`{project_id:text≤64, prompt:text≤1000, lyrics?:text≤8000, duration_seconds?:integer 5..360, bpm?:integer 20..320, seed?:integer 0..4294967295, model?:text≤64, timeout_seconds?:integer 10..600}`
