@@ -1,14 +1,12 @@
 import { connect } from './bridge.js';
 import { DawAudioEngine } from './audio_engine.js';
 import { wireLabs } from './labs.js';
+import { ProPianoRoll, STEP_TICKS } from './piano_roll.js';
+import { MasterScopeVisualizer, LedMeterState, drawStereoLedMeter } from './scope.js';
+import { SHOWCASE_NAME, SHOWCASE_BPM, SHOWCASE_KEY, TRACK_PALETTE, buildShowcaseBatches } from './showcase.js';
 
 const APP_ID = 'rocko-daw';
-const STEP_TICKS = 120; // 16th note at 480 PPQ
-const TOTAL_STEPS = 32;
-const PITCHES = [];
-for (let p = 72; p >= 48; p -= 1) PITCHES.push(p); // C5 down to C3
-const NOTE_NAMES = ['C', 'C#', 'D', 'D#', 'E', 'F', 'F#', 'G', 'G#', 'A', 'A#', 'B'];
-const COLORS = ['#60a5fa', '#34d399', '#f472b6', '#fbbf24', '#a78bfa', '#fb7185'];
+const VOICES = ['drums', 'bass', 'synth', 'arp', 'pad', 'piano'];
 
 const engine = new DawAudioEngine();
 let host = null;
@@ -18,8 +16,16 @@ let tracks = [];
 let clips = [];
 let notes = [];
 let selectedTrackId = null;
-let currentStep = -1;
+let totalSteps = 64;
 let editChain = Promise.resolve();
+
+const trackMeterStates = new Map(); // trackId -> LedMeterState
+const trackMeterEls = new Map(); // trackId -> { canvas, dbEl }
+const masterMeterState = new LedMeterState();
+
+const $ = (id) => document.getElementById(id);
+
+const scopeViz = new MasterScopeVisualizer($('master-scope'), $('scope-mode-tag'));
 
 function enqueueEdit(fn) {
   editChain = editChain.then(fn, fn);
@@ -51,12 +57,6 @@ async function applyProjectEdits(prefix, buildEdits) {
   }
 }
 
-const $ = (id) => document.getElementById(id);
-
-function noteLabel(midi) {
-  return NOTE_NAMES[midi % 12] + (Math.floor(midi / 12) - 1);
-}
-
 function showBanner(msg, danger = false) {
   const el = $('banner');
   el.textContent = msg;
@@ -66,6 +66,26 @@ function showBanner(msg, danger = false) {
 
 function reqId(prefix) {
   return `${prefix}-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+}
+
+function gainToDbText(gain) {
+  if (!Number.isFinite(gain) || gain <= 0.004) return '-∞ dB';
+  const db = 20 * Math.log10(gain);
+  return `${db >= 0 ? '+' : ''}${db.toFixed(1)} dB`;
+}
+
+function panToText(pan) {
+  const pct = Math.round((pan || 0) * 100);
+  if (Math.abs(pct) < 3) return 'C';
+  return pct < 0 ? `L${Math.abs(pct)}` : `R${pct}`;
+}
+
+function formatBarBeat(step) {
+  const s = Math.max(0, Math.floor(step));
+  const bar = Math.floor(s / 16) + 1;
+  const beat = (Math.floor(s / 4) % 4) + 1;
+  const sub = (s % 4) + 1;
+  return `${String(bar).padStart(2, '0')}:${beat}.${sub}`;
 }
 
 async function api(tool, args = {}) {
@@ -90,12 +110,14 @@ async function refreshProjects(selectId = null) {
     projects.push(...(page.projects || []));
     offset = page.next_offset;
   } while (offset !== undefined);
+
   if (projects.length === 0) {
-    const created = await api('project_create', { name: 'Untitled Session', bpm: 120 });
+    const created = await api('project_create', { name: SHOWCASE_NAME, bpm: SHOWCASE_BPM });
     await refreshProjects(created.project_id);
-    await seedDefaultTrackIfEmpty();
+    await seedCyberPulseShowcase();
     return;
   }
+
   const sel = $('project-select');
   sel.replaceChildren();
   for (const p of projects) {
@@ -119,6 +141,20 @@ async function readSection(projectId, section, limit) {
   return records.map((record) => JSON.parse(record));
 }
 
+function computeTotalSteps(clipList, noteList) {
+  let maxTick = 3840; // minimum 2 bars (32 steps)
+  for (const c of clipList) {
+    const end = (c.start_tick || 0) + (c.length_ticks || 0);
+    if (end > maxTick) maxTick = end;
+  }
+  for (const n of noteList) {
+    const end = (n.start_tick || 0) + (n.length_ticks || STEP_TICKS);
+    if (end > maxTick) maxTick = end;
+  }
+  const bars = Math.max(2, Math.min(8, Math.ceil(maxTick / 1920)));
+  return bars * 16;
+}
+
 let lastLoad = 0;
 async function loadProject(pid) {
   const load = ++lastLoad;
@@ -129,33 +165,80 @@ async function loadProject(pid) {
     readSection(pid, 'notes', 500),
   ]);
   if (load !== lastLoad) return;
-  if (currentProject?.id !== pid) {
+
+  const switchedProject = currentProject?.id !== pid;
+  if (switchedProject) {
     selectedTrackId = null;
-    engine.stop();
+    stopTransport();
     engine.setTrackRacks([]);
   }
+
   currentProject = { id: pid, name: metaR.name, bpm: metaR.bpm, revision: metaR.revision };
   tracks = trR.sort((a, b) => (a.order ?? 0) - (b.order ?? 0));
   clips = clR;
   notes = noR;
+  totalSteps = computeTotalSteps(clips, notes);
+
   engine.setTrackRacks(tracks);
   engine.bpm = currentProject.bpm;
+  engine.totalSteps = totalSteps;
+
   $('bpm-input').value = String(currentProject.bpm);
   $('rev-pill').textContent = `rev ${currentProject.revision}`;
+  $('lcd-key').textContent = SHOWCASE_KEY;
+
   if (!selectedTrackId || !tracks.some((t) => t.id === selectedTrackId)) {
-    selectedTrackId = tracks[0]?.id || null;
+    const preferredLead = tracks.find((t) => t.id === 't-lead' || t.voice === 'synth');
+    selectedTrackId = preferredLead?.id || tracks[0]?.id || null;
   }
+
   renderTracks();
   renderRoll();
+  if (switchedProject) {
+    // Fit 2-bar projects cleanly, or use crisp 20px steps for 4-bar projects
+    if (totalSteps <= 32) pianoRoll.fitWidth();
+    else pianoRoll.setZoom(20);
+    requestAnimationFrame(() => {
+      pianoRoll._syncSizes();
+      pianoRoll.draw();
+      pianoRoll.scrollToCenterNotes();
+    });
+  }
 }
 
 async function seedDefaultTrackIfEmpty() {
   if (!currentProject || tracks.length > 0) return;
   const edits = [
-    { op: 'put', section: 'tracks', id: 't-synth', record: JSON.stringify({ id: 't-synth', name: 'Synth Lead', kind: 'midi', voice: 'synth', color: COLORS[0], order: 0, gain: 0.8, mute: false, solo: false }) },
-    { op: 'put', section: 'clips', id: 'c-synth', record: JSON.stringify({ id: 'c-synth', track_id: 't-synth', start_tick: 0, length_ticks: 3840, name: 'Main Pattern' }) },
+    {
+      op: 'put',
+      section: 'tracks',
+      id: 't-synth',
+      record: JSON.stringify({
+        id: 't-synth',
+        name: 'Synth Lead',
+        kind: 'midi',
+        voice: 'synth',
+        color: TRACK_PALETTE[2],
+        order: 0,
+        gain: 0.8,
+        pan: 0,
+        mute: false,
+        solo: false,
+      }),
+    },
+    {
+      op: 'put',
+      section: 'clips',
+      id: 'c-synth',
+      record: JSON.stringify({ id: 'c-synth', track_id: 't-synth', start_tick: 0, length_ticks: 3840, name: 'Main Pattern' }),
+    },
   ];
-  await api('project_edit', { project_id: currentProject.id, expected_revision: currentProject.revision, request_id: reqId('init'), edits });
+  await api('project_edit', {
+    project_id: currentProject.id,
+    expected_revision: currentProject.revision,
+    request_id: reqId('init'),
+    edits,
+  });
   await loadProject(currentProject.id);
 }
 
@@ -163,37 +246,83 @@ function ensureClipForTrack(trackId) {
   let clip = clips.find((c) => c.track_id === trackId);
   if (clip) return { clip, extraEdit: null };
   const cid = `c-${trackId}`;
-  clip = { id: cid, track_id: trackId, start_tick: 0, length_ticks: 3840, name: 'Pattern' };
+  clip = { id: cid, track_id: trackId, start_tick: 0, length_ticks: totalSteps * STEP_TICKS, name: 'Pattern' };
   return { clip, extraEdit: { op: 'put', section: 'clips', id: cid, record: JSON.stringify(clip) } };
+}
+
+function renderInlineFxStrip() {
+  const activeTrack = tracks.find((t) => t.id === selectedTrackId);
+  $('fx-strip-track').textContent = activeTrack ? activeTrack.name : '—';
+  const slotsEl = $('fx-strip-slots');
+  slotsEl.replaceChildren();
+  const chain = Array.isArray(activeTrack?.fx_chain) ? activeTrack.fx_chain : [];
+  if (!chain.length) {
+    const empty = document.createElement('span');
+    empty.className = 'fx-slot-empty';
+    empty.textContent = 'Bypass · No inserts loaded';
+    slotsEl.appendChild(empty);
+    return;
+  }
+  for (const fx of chain) {
+    const chip = document.createElement('button');
+    chip.type = 'button';
+    chip.className = 'fx-slot-chip';
+    chip.title = `Open FX Rack (${fx.type})`;
+    const dot = document.createElement('span');
+    dot.className = 'fx-slot-dot';
+    const lbl = document.createElement('span');
+    lbl.textContent = fx.type;
+    chip.append(dot, lbl);
+    chip.addEventListener('click', () => $('btn-fx').click());
+    slotsEl.appendChild(chip);
+  }
 }
 
 function renderTracks() {
   updateRack();
+  renderInlineFxStrip();
   const list = $('tracks-list');
   list.replaceChildren();
-  for (const tr of tracks) {
+  trackMeterEls.clear();
+
+  tracks.forEach((tr, index) => {
+    const color = tr.color || TRACK_PALETTE[index % TRACK_PALETTE.length];
     const card = document.createElement('div');
-    card.className = 'track-card' + (tr.id === selectedTrackId ? ' selected' : '');
+    card.className = 'track-card' + (tr.id === selectedTrackId ? ' selected' : '') + (tr.mute ? ' muted' : '');
+    card.style.setProperty('--tr-color', color);
     card.addEventListener('click', () => {
       selectedTrackId = tr.id;
       renderTracks();
       renderRoll();
+      pianoRoll.scrollToCenterNotes();
     });
 
+    // Row 1: Index + LED Dot + Name + Voice + FX count badge
     const head = document.createElement('div');
     head.className = 'track-head';
+
     const left = document.createElement('div');
-    left.className = 'row';
+    left.className = 'track-id-row';
+    const idxEl = document.createElement('span');
+    idxEl.className = 'track-idx';
+    idxEl.textContent = String(index + 1).padStart(2, '0');
     const dot = document.createElement('span');
     dot.className = 'track-dot';
-    dot.style.background = tr.color || COLORS[0];
-    const title = document.createElement('strong');
+    dot.style.background = color;
+    dot.style.color = color;
+    const title = document.createElement('span');
+    title.className = 'track-name';
     title.textContent = tr.name;
-    left.append(dot, title);
+    left.append(idxEl, dot, title);
+
+    const right = document.createElement('div');
+    right.className = 'track-head-right';
 
     const voiceSel = document.createElement('select');
-    voiceSel.className = 'mini-btn';
-    for (const v of ['synth', 'piano', 'bass', 'drums']) {
+    voiceSel.className = 'voice-select';
+    voiceSel.setAttribute('aria-label', `${tr.name} voice`);
+    const voiceOpts = VOICES.includes(tr.voice) ? VOICES : [...VOICES, tr.voice || 'synth'];
+    for (const v of voiceOpts) {
       const o = document.createElement('option');
       o.value = v;
       o.textContent = v;
@@ -204,43 +333,113 @@ function renderTracks() {
     voiceSel.addEventListener('change', async () => {
       await updateTrack(tr.id, { voice: voiceSel.value });
     });
-    head.append(left, voiceSel);
 
+    const fxCount = Array.isArray(tr.fx_chain) ? tr.fx_chain.length : 0;
+    const fxBtn = document.createElement('button');
+    fxBtn.type = 'button';
+    fxBtn.className = 'fx-badge' + (fxCount === 0 ? ' empty' : '');
+    fxBtn.textContent = fxCount ? `FX ${fxCount}` : 'FX';
+    fxBtn.title = 'Open Track FX Rack';
+    fxBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      selectedTrackId = tr.id;
+      renderTracks();
+      renderRoll();
+      $('btn-fx').click();
+    });
+
+    right.append(voiceSel, fxBtn);
+    head.append(left, right);
+
+    // Row 2: Live Stereo LED VU Peak Meter
+    const vuWrap = document.createElement('div');
+    vuWrap.className = 'vu-meter-wrap';
+    const vuCanvas = document.createElement('canvas');
+    vuCanvas.className = 'vu-canvas';
+    const vuDb = document.createElement('span');
+    vuDb.className = 'vu-db';
+    vuDb.textContent = gainToDbText(tr.gain ?? 0.8);
+    vuWrap.append(vuCanvas, vuDb);
+    if (!trackMeterStates.has(tr.id)) trackMeterStates.set(tr.id, new LedMeterState());
+    trackMeterEls.set(tr.id, { canvas: vuCanvas, dbEl: vuDb });
+
+    // Row 3: Hardware M/S pills + Volume fader + Pan slider
     const ctrls = document.createElement('div');
     ctrls.className = 'track-controls';
+
+    const msGroup = document.createElement('div');
+    msGroup.className = 'ms-group';
     const btnM = document.createElement('button');
-    btnM.className = 'mini-btn' + (tr.mute ? ' active' : '');
+    btnM.type = 'button';
+    btnM.className = 'pill-ms' + (tr.mute ? ' mute-on' : '');
     btnM.textContent = 'M';
-    btnM.title = 'Mute';
+    btnM.title = 'Mute Track';
     btnM.addEventListener('click', async (e) => {
       e.stopPropagation();
       await updateTrack(tr.id, { mute: !tr.mute });
     });
 
     const btnS = document.createElement('button');
-    btnS.className = 'mini-btn' + (tr.solo ? ' active' : '');
+    btnS.type = 'button';
+    btnS.className = 'pill-ms' + (tr.solo ? ' solo-on' : '');
     btnS.textContent = 'S';
-    btnS.title = 'Solo';
+    btnS.title = 'Solo Track';
     btnS.addEventListener('click', async (e) => {
       e.stopPropagation();
       await updateTrack(tr.id, { solo: !tr.solo });
     });
+    msGroup.append(btnM, btnS);
 
+    const volBox = document.createElement('div');
+    volBox.className = 'fader-box';
+    const volLbl = document.createElement('span');
+    volLbl.className = 'fader-lbl';
+    volLbl.textContent = 'VOL';
     const vol = document.createElement('input');
     vol.type = 'range';
+    vol.className = 'hw-slider';
     vol.min = '0';
     vol.max = '100';
     vol.value = String(Math.round((tr.gain ?? 0.8) * 100));
-    vol.style.width = '90px';
+    vol.setAttribute('aria-label', `${tr.name} volume`);
     vol.addEventListener('click', (e) => e.stopPropagation());
+    vol.addEventListener('input', () => {
+      const g = Number(vol.value) / 100;
+      engine.setTrackGain(tr.id, g);
+      vuDb.textContent = gainToDbText(g);
+    });
     vol.addEventListener('change', async () => {
       await updateTrack(tr.id, { gain: Number(vol.value) / 100 });
     });
+    volBox.append(volLbl, vol);
 
-    ctrls.append(btnM, btnS, vol);
-    card.append(head, ctrls);
+    const panBox = document.createElement('div');
+    panBox.className = 'fader-box pan-box';
+    const pan = document.createElement('input');
+    pan.type = 'range';
+    pan.className = 'hw-slider';
+    pan.min = '-100';
+    pan.max = '100';
+    pan.value = String(Math.round((tr.pan ?? 0) * 100));
+    pan.setAttribute('aria-label', `${tr.name} pan`);
+    const panVal = document.createElement('span');
+    panVal.className = 'fader-val';
+    panVal.textContent = panToText(tr.pan ?? 0);
+    pan.addEventListener('click', (e) => e.stopPropagation());
+    pan.addEventListener('input', () => {
+      const p = Number(pan.value) / 100;
+      engine.setTrackPan(tr.id, p);
+      panVal.textContent = panToText(p);
+    });
+    pan.addEventListener('change', async () => {
+      await updateTrack(tr.id, { pan: Number(pan.value) / 100 });
+    });
+    panBox.append(pan, panVal);
+
+    ctrls.append(msGroup, volBox, panBox);
+    card.append(head, vuWrap, ctrls);
     list.appendChild(card);
-  }
+  });
 }
 
 async function updateTrack(trackId, updated) {
@@ -248,57 +447,60 @@ async function updateTrack(trackId, updated) {
     applyProjectEdits('tr', () => {
       const latest = tracks.find((t) => t.id === trackId) || {};
       return [{ op: 'put', section: 'tracks', id: trackId, record: JSON.stringify({ ...latest, ...updated }) }];
-    })
+    }),
   );
 }
 
-function renderRoll() {
-  const table = $('piano-roll');
-  table.replaceChildren();
-  const activeTrack = tracks.find((t) => t.id === selectedTrackId);
-  $('active-track-label').textContent = activeTrack ? `Piano Roll — ${activeTrack.name} (${activeTrack.voice || 'synth'})` : 'Piano Roll';
-
-  const trackClips = new Set(clips.filter((c) => c.track_id === selectedTrackId).map((c) => c.id));
-  const cellMap = new Map();
-  for (const n of notes) {
-    if (!trackClips.has(n.clip_id)) continue;
-    const step = Math.round((n.start_tick || 0) / STEP_TICKS);
-    cellMap.set(`${n.pitch}:${step}`, n);
-  }
-
-  const thead = document.createElement('thead');
-  const hrow = document.createElement('tr');
-  const corner = document.createElement('th');
-  corner.className = 'roll-key';
-  corner.textContent = 'Note';
-  hrow.appendChild(corner);
-  for (let s = 0; s < TOTAL_STEPS; s += 1) {
-    const th = document.createElement('th');
-    th.className = 'roll-step-hdr' + (s % 4 === 0 ? ' beat' : '') + (s === currentStep ? ' now' : '');
-    th.textContent = s % 4 === 0 ? `${Math.floor(s / 16) + 1}.${(Math.floor(s / 4) % 4) + 1}` : '·';
-    hrow.appendChild(th);
-  }
-  thead.appendChild(hrow);
-  table.appendChild(thead);
-
-  const tbody = document.createElement('tbody');
-  for (const pitch of PITCHES) {
-    const tr = document.createElement('tr');
-    const lbl = document.createElement('th');
-    const name = noteLabel(pitch);
-    lbl.className = 'roll-key' + (name.includes('#') ? ' sharp' : '');
-    lbl.textContent = name;
-    tr.appendChild(lbl);
-    for (let s = 0; s < TOTAL_STEPS; s += 1) {
-      const td = document.createElement('td');
-      const existing = cellMap.get(`${pitch}:${s}`);
-      td.className = 'roll-cell' + (Math.floor(s / 4) % 2 === 1 ? ' bar-alt' : '') + (existing ? ' on' : '') + (s === currentStep ? ' playhead' : '');
-      td.addEventListener('click', () => toggleCell(pitch, s, existing));
-      tr.appendChild(td);
+const pianoRoll = new ProPianoRoll({
+  rulerCanvas: $('roll-ruler-canvas'),
+  rulerScroll: $('roll-ruler-scroll'),
+  bodyScroll: $('roll-body-scroll'),
+  keysCanvas: $('piano-keys-canvas'),
+  gridCanvas: $('piano-roll'),
+  velocityCanvas: $('velocity-canvas'),
+  velocityScroll: $('velocity-scroll'),
+  statusReadoutEl: $('roll-status-readout'),
+  onAuditionPitch: (pitch) => {
+    const activeTrack = tracks.find((t) => t.id === selectedTrackId);
+    engine.playNote(activeTrack?.voice || 'synth', pitch, 0.28, 104, activeTrack?.gain ?? 0.8, activeTrack?.id);
+    $('lcd-sr').textContent = engine.getSampleRateKhz();
+  },
+  onSeekStep: (step) => {
+    $('lcd-pos').textContent = formatBarBeat(step);
+    if (engine.playing) {
+      startTransport(step);
+    } else {
+      pianoRoll.setPlayhead(step);
     }
-    tbody.appendChild(tr);
-  }
-  table.appendChild(tbody);
+  },
+  onToggleNote: (pitch, step, existing) => toggleCell(pitch, step, existing),
+  onResizeNote: (note, newLengthTicks) => resizeNote(note, newLengthTicks),
+  onChangeVelocity: (note, newVelocity) => changeNoteVelocity(note, newVelocity),
+});
+
+function renderRoll() {
+  const activeTrack = tracks.find((t) => t.id === selectedTrackId);
+  const swatch = $('roll-color-swatch');
+  const col = activeTrack?.color || '#22d3ee';
+  swatch.style.background = col;
+  swatch.style.color = col;
+  $('active-track-label').textContent = activeTrack
+    ? `${activeTrack.name} · ${(activeTrack.voice || 'synth').toUpperCase()}`
+    : 'Piano Roll';
+
+  pianoRoll.setData({
+    tracks,
+    clips,
+    notes,
+    selectedTrackId,
+    totalSteps,
+  });
+}
+
+function defaultNoteLengthSteps(voice) {
+  if (voice === 'drums' || voice === 'arp') return 1;
+  if (voice === 'pad') return 4;
+  return 2;
 }
 
 async function toggleCell(pitch, step, existing) {
@@ -306,14 +508,15 @@ async function toggleCell(pitch, step, existing) {
   const trackId = selectedTrackId;
   const activeTrack = tracks.find((t) => t.id === trackId);
   if (!existing) {
-    engine.playNote(activeTrack?.voice || 'synth', pitch, 0.22, 96, activeTrack?.gain ?? 0.8, trackId);
+    engine.playNote(activeTrack?.voice || 'synth', pitch, 0.24, 100, activeTrack?.gain ?? 0.8, trackId);
+    $('lcd-sr').textContent = engine.getSampleRateKhz();
   }
   return enqueueEdit(() =>
     applyProjectEdits('cell', () => {
       const trackClips = new Set(clips.filter((c) => c.track_id === trackId).map((c) => c.id));
-      const curExisting = notes.find(
-        (n) => trackClips.has(n.clip_id) && n.pitch === pitch && Math.round((n.start_tick || 0) / STEP_TICKS) === step
-      );
+      const curExisting = existing
+        ? notes.find((n) => n.id === existing.id)
+        : notes.find((n) => trackClips.has(n.clip_id) && n.pitch === pitch && Math.round((n.start_tick || 0) / STEP_TICKS) === step);
       const edits = [];
       if (curExisting) {
         edits.push({ op: 'delete', section: 'notes', id: curExisting.id });
@@ -321,15 +524,59 @@ async function toggleCell(pitch, step, existing) {
         const { clip, extraEdit } = ensureClipForTrack(trackId);
         if (extraEdit) edits.push(extraEdit);
         const nid = `n-${trackId}-${pitch}-${step}`;
+        const lenSteps = defaultNoteLengthSteps(activeTrack?.voice);
         edits.push({
           op: 'put',
           section: 'notes',
           id: nid,
-          record: JSON.stringify({ id: nid, clip_id: clip.id, pitch, start_tick: step * STEP_TICKS, length_ticks: STEP_TICKS * 2, velocity: 96 }),
+          record: JSON.stringify({
+            id: nid,
+            clip_id: clip.id,
+            pitch,
+            start_tick: step * STEP_TICKS,
+            length_ticks: STEP_TICKS * lenSteps,
+            velocity: 100,
+          }),
         });
       }
       return edits;
-    })
+    }),
+  );
+}
+
+async function resizeNote(note, newLengthTicks) {
+  if (!currentProject || !note) return;
+  return enqueueEdit(() =>
+    applyProjectEdits('nlen', () => {
+      const latest = notes.find((n) => n.id === note.id);
+      if (!latest) return [];
+      return [
+        {
+          op: 'put',
+          section: 'notes',
+          id: latest.id,
+          record: JSON.stringify({ ...latest, length_ticks: Math.max(STEP_TICKS, newLengthTicks) }),
+        },
+      ];
+    }),
+  );
+}
+
+async function changeNoteVelocity(note, newVelocity) {
+  if (!currentProject || !note) return;
+  return enqueueEdit(() =>
+    applyProjectEdits('nvel', () => {
+      const latest = notes.find((n) => n.id === note.id);
+      if (!latest) return [];
+      return [
+        {
+          op: 'put',
+          section: 'notes',
+          id: latest.id,
+          record: JSON.stringify({ ...latest, velocity: Math.max(1, Math.min(127, Math.round(newVelocity))) }),
+        },
+      ];
+    }),
   );
 }
 
@@ -345,40 +592,54 @@ function scheduleForStep(step) {
     const tr = trackMap.get(clip.track_id);
     if (!tr || tr.mute) continue;
     if (anySolo && !tr.solo) continue;
-    out.push({ trackId: tr.id, voice: tr.voice || 'synth', pitch: n.pitch, lengthTicks: n.length_ticks || STEP_TICKS, velocity: n.velocity || 90, gain: tr.gain ?? 0.8 });
+    out.push({
+      trackId: tr.id,
+      voice: tr.voice || 'synth',
+      pitch: n.pitch,
+      lengthTicks: n.length_ticks || STEP_TICKS,
+      velocity: n.velocity || 90,
+      gain: tr.gain ?? 0.8,
+    });
   }
   return out;
 }
 
-async function seedStarterGroove() {
-  if (!currentProject) return;
-  const edits = [
-    { op: 'put', section: 'tracks', id: 't-drums', record: JSON.stringify({ id: 't-drums', name: 'Drums', kind: 'midi', voice: 'drums', color: COLORS[3], order: 0, gain: 0.85, mute: false, solo: false }) },
-    { op: 'put', section: 'tracks', id: 't-bass', record: JSON.stringify({ id: 't-bass', name: 'Analog Bass', kind: 'midi', voice: 'bass', color: COLORS[1], order: 1, gain: 0.8, mute: false, solo: false }) },
-    { op: 'put', section: 'tracks', id: 't-chords', record: JSON.stringify({ id: 't-chords', name: 'Synth Chords', kind: 'midi', voice: 'synth', color: COLORS[0], order: 2, gain: 0.7, mute: false, solo: false }) },
-    { op: 'put', section: 'clips', id: 'c-drums', record: JSON.stringify({ id: 'c-drums', track_id: 't-drums', start_tick: 0, length_ticks: 3840, name: 'Beat' }) },
-    { op: 'put', section: 'clips', id: 'c-bass', record: JSON.stringify({ id: 'c-bass', track_id: 't-bass', start_tick: 0, length_ticks: 3840, name: 'Bassline' }) },
-    { op: 'put', section: 'clips', id: 'c-chords', record: JSON.stringify({ id: 'c-chords', track_id: 't-chords', start_tick: 0, length_ticks: 3840, name: 'Progression' }) },
-  ];
-  for (let s = 0; s < 32; s += 1) {
-    if (s % 4 === 0) edits.push({ op: 'put', section: 'notes', id: `nd-k-${s}`, record: JSON.stringify({ id: `nd-k-${s}`, clip_id: 'c-drums', pitch: 48, start_tick: s * STEP_TICKS, length_ticks: 120, velocity: 110 }) });
-    if (s % 8 === 4) edits.push({ op: 'put', section: 'notes', id: `nd-s-${s}`, record: JSON.stringify({ id: `nd-s-${s}`, clip_id: 'c-drums', pitch: 50, start_tick: s * STEP_TICKS, length_ticks: 120, velocity: 100 }) });
-    if (s % 2 === 0) edits.push({ op: 'put', section: 'notes', id: `nd-h-${s}`, record: JSON.stringify({ id: `nd-h-${s}`, clip_id: 'c-drums', pitch: 54, start_tick: s * STEP_TICKS, length_ticks: 120, velocity: 72 }) });
-  }
-  const bassNotes = [[0, 48], [6, 48], [8, 51], [14, 53], [16, 55], [22, 53], [24, 51], [28, 50]];
-  for (const [s, p] of bassNotes) {
-    edits.push({ op: 'put', section: 'notes', id: `nb-${s}`, record: JSON.stringify({ id: `nb-${s}`, clip_id: 'c-bass', pitch: p, start_tick: s * STEP_TICKS, length_ticks: 240, velocity: 98 }) });
-  }
-  const chords = [[0, [60, 63, 67]], [8, [63, 67, 70]], [16, [65, 68, 72]], [24, [62, 67, 70]]];
-  for (const [s, ps] of chords) {
-    for (const p of ps) {
-      edits.push({ op: 'put', section: 'notes', id: `nc-${s}-${p}`, record: JSON.stringify({ id: `nc-${s}-${p}`, clip_id: 'c-chords', pitch: p, start_tick: s * STEP_TICKS, length_ticks: 720, velocity: 82 }) });
+function startTransport(startStep = 0) {
+  engine.totalSteps = totalSteps;
+  engine.onStep = (step, events) => {
+    if (step < 0) {
+      $('btn-play').classList.remove('playing');
+      $('lcd-pos').textContent = '01:1.1';
+      pianoRoll.setPlayhead(-1);
+      return;
     }
-  }
-  await api('project_edit', { project_id: currentProject.id, expected_revision: currentProject.revision, request_id: reqId('demo'), edits });
-  selectedTrackId = 't-chords';
+    $('lcd-pos').textContent = formatBarBeat(step);
+    const activeEvents = events.filter((ev) => ev.trackId === selectedTrackId);
+    if (activeEvents.length) pianoRoll.flashPitches(activeEvents);
+  };
+  engine.start(scheduleForStep, startStep);
+  $('btn-play').classList.add('playing');
+  $('lcd-sr').textContent = engine.getSampleRateKhz();
+}
+
+function stopTransport() {
+  engine.stop();
+  $('btn-play').classList.remove('playing');
+  $('lcd-pos').textContent = '01:1.1';
+  pianoRoll.setPlayhead(-1);
+}
+
+async function seedCyberPulseShowcase() {
+  if (!currentProject) return;
+  const { batches, data } = buildShowcaseBatches(currentProject.id, tracks, clips, notes);
+  await enqueueEdit(async () => {
+    for (const batch of batches) {
+      await applyProjectEdits('showcase', () => batch);
+    }
+  });
+  selectedTrackId = data.defaultTrackId;
   await loadProject(currentProject.id);
-  showBanner('Loaded 3-track Starter Groove (Drums + Analog Bass + Synth Chords). Hit Play!');
+  showBanner(`Loaded 5-track "${data.name}" (${data.tracks.length} tracks · ${data.notes.length} notes · 4 bars in D minor). Hit Play!`);
 }
 
 async function openPacksDrawer() {
@@ -430,6 +691,7 @@ async function openPacksDrawer() {
 function wireEvents() {
   $('project-select').addEventListener('change', (event) =>
     loadProject(event.target.value).catch((err) => showBanner(err.message, true)));
+
   for (const drawer of ['sfx', 'fx', 'packs', 'ai']) {
     $('btn-' + drawer).addEventListener('click', () => {
       for (const other of ['sfx', 'fx', 'packs', 'ai']) {
@@ -437,63 +699,112 @@ function wireEvents() {
       }
     });
   }
+
+  $('btn-open-fx-inline').addEventListener('click', () => $('btn-fx').click());
+
   $('btn-new-proj').addEventListener('click', async () => {
     const name = `Session ${projects.length + 1}`;
-    const c = await api('project_create', { name, bpm: 120 });
+    const c = await api('project_create', { name, bpm: 128 });
     await refreshProjects(c.project_id);
     await seedDefaultTrackIfEmpty();
   });
+
   $('bpm-input').addEventListener('change', async () => {
-    const bpm = Math.max(40, Math.min(240, Number($('bpm-input').value) || 120));
+    const bpm = Math.max(40, Math.min(240, Math.round(Number($('bpm-input').value) || 128)));
     engine.bpm = bpm;
-    await api('project_edit', {
-      project_id: currentProject.id,
-      expected_revision: currentProject.revision,
-      request_id: reqId('bpm'),
-      edits: [{ op: 'put', section: 'meta', id: currentProject.id, record: JSON.stringify({ name: currentProject.name, bpm }) }],
-    });
-    await loadProject(currentProject.id);
+    $('bpm-input').value = String(bpm);
+    await enqueueEdit(() =>
+      applyProjectEdits('bpm', () => [
+        { op: 'put', section: 'meta', id: currentProject.id, record: JSON.stringify({ name: currentProject.name, bpm }) },
+      ]),
+    );
   });
+
   $('btn-play').addEventListener('click', () => {
-    engine.onStep = (s) => {
-      currentStep = s;
-      renderRoll();
-    };
-    engine.start(scheduleForStep);
+    if (engine.playing) stopTransport();
+    else startTransport(0);
   });
-  $('btn-stop').addEventListener('click', () => engine.stop());
+
+  $('btn-stop').addEventListener('click', () => stopTransport());
+
+  $('btn-loop').addEventListener('click', () => {
+    engine.loop = !engine.loop;
+    $('btn-loop').classList.toggle('loop-on', engine.loop);
+  });
+
   $('btn-metro').addEventListener('click', () => {
     engine.metronome = !engine.metronome;
-    $('btn-metro').textContent = `Click: ${engine.metronome ? 'On' : 'Off'}`;
+    $('btn-metro').classList.toggle('toggle-on', engine.metronome);
+    $('metro-label').textContent = engine.metronome ? 'Click ON' : 'Click';
   });
-  $('btn-demo').addEventListener('click', seedStarterGroove);
+
+  $('btn-demo').addEventListener('click', () =>
+    seedCyberPulseShowcase().catch((err) => showBanner(err.message, true)));
+
+  // Master output fader
+  $('master-gain').addEventListener('input', (e) => {
+    const pct = Number(e.target.value);
+    const gain = pct / 100;
+    engine.setMasterGain(gain);
+    $('master-pct').textContent = `${pct}%`;
+    $('master-db').textContent = gainToDbText(gain);
+  });
+
+  // Piano roll view controls
+  $('btn-ghost-toggle').addEventListener('click', () => {
+    pianoRoll.showGhostNotes = !pianoRoll.showGhostNotes;
+    $('btn-ghost-toggle').classList.toggle('active', pianoRoll.showGhostNotes);
+    pianoRoll.draw();
+  });
+  $('btn-zoom-in').addEventListener('click', () => pianoRoll.setZoom(pianoRoll.stepW + 4));
+  $('btn-zoom-out').addEventListener('click', () => pianoRoll.setZoom(pianoRoll.stepW - 4));
+  $('btn-zoom-fit').addEventListener('click', () => pianoRoll.fitWidth());
+
   $('btn-add-track').addEventListener('click', async () => {
     const n = tracks.length + 1;
     const tid = `t-${Date.now().toString(36)}`;
     const cid = `c-${tid}`;
-    await api('project_edit', {
-      project_id: currentProject.id,
-      expected_revision: currentProject.revision,
-      request_id: reqId('addtr'),
-      edits: [
-        { op: 'put', section: 'tracks', id: tid, record: JSON.stringify({ id: tid, name: `Track ${n}`, kind: 'midi', voice: 'piano', color: COLORS[n % COLORS.length], order: n, gain: 0.8, mute: false, solo: false }) },
-        { op: 'put', section: 'clips', id: cid, record: JSON.stringify({ id: cid, track_id: tid, start_tick: 0, length_ticks: 3840, name: 'Pattern' }) },
-      ],
-    });
-    await loadProject(currentProject.id);
+    await enqueueEdit(() =>
+      applyProjectEdits('addtr', () => [
+        {
+          op: 'put',
+          section: 'tracks',
+          id: tid,
+          record: JSON.stringify({
+            id: tid,
+            name: `Synth ${n}`,
+            kind: 'midi',
+            voice: 'synth',
+            color: TRACK_PALETTE[(n - 1) % TRACK_PALETTE.length],
+            order: n,
+            gain: 0.8,
+            pan: 0,
+            mute: false,
+            solo: false,
+          }),
+        },
+        {
+          op: 'put',
+          section: 'clips',
+          id: cid,
+          record: JSON.stringify({ id: cid, track_id: tid, start_tick: 0, length_ticks: totalSteps * STEP_TICKS, name: 'Pattern' }),
+        },
+      ]),
+    );
     selectedTrackId = tid;
     renderTracks();
     renderRoll();
   });
+
   $('btn-clear-track').addEventListener('click', async () => {
     const tClips = new Set(clips.filter((c) => c.track_id === selectedTrackId).map((c) => c.id));
     const edits = notes.filter((n) => tClips.has(n.clip_id)).map((n) => ({ op: 'delete', section: 'notes', id: n.id }));
     if (!edits.length) return;
-    await api('project_edit', { project_id: currentProject.id, expected_revision: currentProject.revision, request_id: reqId('clr'), edits });
-    await loadProject(currentProject.id);
+    await enqueueEdit(() => applyProjectEdits('clr', () => edits));
   });
+
   $('btn-export').addEventListener('click', async () => {
-    let chunks = [];
+    const chunks = [];
     let off = 0;
     while (true) {
       const r = await api('midi_export', { project_id: currentProject.id, offset: off });
@@ -510,6 +821,7 @@ function wireEvents() {
     setTimeout(() => URL.revokeObjectURL(url), 1000);
     showBanner(`Exported Standard MIDI File (${blob.size} bytes).`);
   });
+
   $('btn-render').addEventListener('click', async () => {
     try {
       const r = await api('midi_render', { project_id: currentProject.id, engine: 'auto' });
@@ -519,15 +831,17 @@ function wireEvents() {
       showBanner(err.message, true);
     }
   });
+
   $('btn-packs').addEventListener('click', openPacksDrawer);
   $('close-packs').addEventListener('click', () => { $('drawer-packs').hidden = true; });
   $('btn-ai').addEventListener('click', () => { $('drawer-ai').hidden = false; });
   $('close-ai').addEventListener('click', () => { $('drawer-ai').hidden = true; });
+
   $('btn-flash-plan').addEventListener('click', async () => {
     if (!currentProject) return;
     const eng = $('ai-engine').value;
     const backend = eng === 'ace-flash-studio' ? 'pytorch' : 'gguf';
-    const description = $('ai-prompt').value.trim() || 'Warm analog synthwave groove with crisp drums and expressive lead';
+    const description = $('ai-prompt').value.trim() || 'Dark driving cyber-techno groove with punchy drums and expressive lead';
     const lyrics = ($('ai-lyrics')?.value || '').trim();
     try {
       const r = await api('ace_flash_plan', {
@@ -550,9 +864,10 @@ function wireEvents() {
       showBanner(err.message, true);
     }
   });
+
   $('btn-copy-brief').addEventListener('click', () => {
     const eng = $('ai-engine').value;
-    const dir = $('ai-prompt').value.trim() || 'Upbeat electronic synth groove';
+    const dir = $('ai-prompt').value.trim() || 'Driving cyber-techno synth groove';
     const lyrics = ($('ai-lyrics')?.value || '').trim();
     const text =
       `[Rocko DAW -> ${eng}]\n` +
@@ -566,6 +881,69 @@ function wireEvents() {
     navigator.clipboard?.writeText?.(text).catch(() => {});
     showBanner('AI Track Brief ready (and copied to clipboard if permitted). Paste into Rocko Chat!');
   });
+
+  // Keyboard shortcut: Spacebar to toggle playback
+  window.addEventListener('keydown', (e) => {
+    if (e.code !== 'Space') return;
+    const tag = document.activeElement?.tagName;
+    if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || tag === 'BUTTON') return;
+    e.preventDefault();
+    if (engine.playing) stopTransport();
+    else startTransport(0);
+  });
+
+  window.addEventListener('resize', () => {
+    pianoRoll._syncSizes();
+    pianoRoll.draw();
+  });
+  if (typeof ResizeObserver === 'function' && $('roll-body-scroll')) {
+    const ro = new ResizeObserver(() => {
+      pianoRoll._syncSizes();
+      pianoRoll.draw();
+    });
+    ro.observe($('roll-body-scroll'));
+  }
+}
+
+// 60fps Hardware Visualization & Smooth Playhead Loop
+function startVisualLoop() {
+  const frame = (nowMs) => {
+    // 1. Live Stereo Oscilloscope + FFT Spectrum Visualizer
+    scopeViz.render(engine, nowMs);
+
+    // 2. Per-Track Stereo LED VU Peak Meters
+    for (const [tid, els] of trackMeterEls) {
+      const st = trackMeterStates.get(tid);
+      if (!st) continue;
+      const sample = engine.getTrackMeter(tid);
+      st.update(sample.l, sample.r);
+      drawStereoLedMeter(els.canvas, st, 22);
+    }
+
+    // 3. Master Stereo LED VU Peak Meter
+    const mSample = engine.getMasterMeter();
+    masterMeterState.update(mSample.l, mSample.r);
+    drawStereoLedMeter($('master-vu'), masterMeterState, 28);
+
+    // 4. Smooth interpolated Playhead Laser & flashing piano keys
+    if (engine.playing) {
+      const fracStep = engine.getFractionalStep();
+      pianoRoll.setPlayhead(fracStep);
+    } else if (pianoRoll.activePitches.size > 0) {
+      const now = performance.now();
+      let changed = false;
+      for (const [pitch, until] of pianoRoll.activePitches) {
+        if (until <= now) {
+          pianoRoll.activePitches.delete(pitch);
+          changed = true;
+        }
+      }
+      if (changed) pianoRoll._drawKeys();
+    }
+
+    requestAnimationFrame(frame);
+  };
+  requestAnimationFrame(frame);
 }
 
 const updateRack = wireLabs({
@@ -574,7 +952,10 @@ const updateRack = wireLabs({
   api,
   reload: loadProject,
 });
+
 wireEvents();
+startVisualLoop();
+
 host = connect(APP_ID, {
   onInit: async () => {
     try {

@@ -5,88 +5,184 @@
   <meta name="viewport" content="width=device-width,initial-scale=1">
   <title>Rocko DAW</title>
   <link rel="stylesheet" href="shell.css">
-  <style>
-    .daw-main { display: grid; grid-template-columns: 270px 1fr; gap: var(--gap); padding: var(--pad); flex: 1 1 auto; min-height: 0; overflow: hidden; }
-    body[data-mode="compact"] .daw-main, body[data-mode="short"] .daw-main { grid-template-columns: 1fr; overflow: auto; }
-    .tracks-col { display: flex; flex-direction: column; gap: 8px; overflow: auto; }
-    .track-card { border: 1px solid var(--border); border-radius: var(--radius); padding: 8px; background: var(--panel); display: flex; flex-direction: column; gap: 6px; cursor: pointer; }
-    .track-card.selected { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent); }
-    .track-head { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
-    .track-dot { width: 10px; height: 10px; border-radius: 50%; flex: 0 0 auto; }
-    .track-controls { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
-    .mini-btn { min-height: 26px; min-width: 28px; padding: 2px 7px; font-size: 12px; border: 1px solid var(--border); border-radius: 6px; background: var(--bg); color: var(--text); cursor: pointer; }
-    .mini-btn.active { background: var(--accent); color: var(--accent-fg); border-color: var(--accent); font-weight: 600; }
-    .roll-wrap { display: flex; flex-direction: column; gap: 8px; min-width: 0; min-height: 0; overflow: hidden; }
-    .roll-grid-scroll { flex: 1 1 auto; overflow: auto; border: 1px solid var(--border); border-radius: var(--radius); background: var(--panel); }
-    .roll-table { border-collapse: collapse; width: max-content; min-width: 100%; user-select: none; }
-    .roll-table th, .roll-table td { border: 1px solid var(--border); padding: 0; text-align: center; }
-    .roll-key { position: sticky; left: 0; z-index: 2; width: 52px; font-size: 11px; background: var(--panel); color: var(--muted); padding: 2px 6px; }
-    .roll-key.sharp { background: #14171d; }
-    .roll-step-hdr { width: 26px; height: 22px; font-size: 10px; color: var(--muted); background: var(--panel); }
-    .roll-step-hdr.beat { color: var(--text); font-weight: 600; }
-    .roll-step-hdr.now { background: var(--accent); color: var(--accent-fg); }
-    .roll-cell { width: 26px; height: 22px; cursor: pointer; background: var(--bg); }
-    .roll-cell.bar-alt { background: #161a21; }
-    .roll-cell.on { background: var(--accent); }
-    .roll-cell.playhead { box-shadow: inset 0 0 0 1px #facc15; }
-    .pill { font-size: 11px; padding: 2px 8px; border-radius: 999px; border: 1px solid var(--border); color: var(--muted); }
-    .pack-item { border: 1px solid var(--border); border-radius: var(--radius); padding: 10px; display: flex; flex-direction: column; gap: 6px; }
-    .row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
-    .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12px; }
-    .lab-fields { display: grid; grid-template-columns: repeat(auto-fit, minmax(125px, 1fr)); gap: 10px; }
-    .lab-fields label { display: grid; gap: 4px; align-content: start; }
-    .rack-entry { border: 1px solid var(--border); border-radius: var(--radius); padding: 10px; min-width: 0; }
-    #sfx-form, #fx-form, #fx-chain { display: grid; gap: 10px; }
-    #sfx-form > button { justify-self: start; }
-    .receipt { overflow-wrap: anywhere; white-space: pre-wrap; }
-  </style>
+  <link rel="stylesheet" href="daw.css">
 </head>
 <body>
   <div class="app">
     <div id="shell-status" class="notice" hidden></div>
-    <header class="bar">
-      <strong>Rocko DAW</strong>
-      <select id="project-select" class="field" aria-label="Project"></select>
-      <button id="btn-new-proj" class="btn" type="button">+ Project</button>
-      <label class="row">BPM <input id="bpm-input" class="field" type="number" min="40" max="240" value="120" style="width:74px"></label>
-      <button id="btn-play" class="btn btn-primary" type="button">Play</button>
-      <button id="btn-stop" class="btn" type="button">Stop</button>
-      <button id="btn-metro" class="btn" type="button">Click: Off</button>
-      <button id="btn-demo" class="btn" type="button">Starter Groove</button>
-      <button id="btn-export" class="btn" type="button">Export MIDI</button>
-      <button id="btn-render" class="btn" type="button">FluidSynth WAV</button>
-      <button id="btn-ai" class="btn" type="button">AI Track Brief</button>
-      <button id="btn-packs" class="btn" type="button">Optional Packs</button>
-      <button id="btn-sfx" class="btn" type="button">Game SFX</button>
-      <button id="btn-fx" class="btn" type="button">Synth / FX</button>
-      <span id="rev-pill" class="pill">rev -</span>
+
+    <!-- Top Anodized Hardware Transport Console -->
+    <header class="transport-console">
+      <div class="console-zone">
+        <div class="brand-plate">
+          <div class="brand-led" aria-hidden="true">RD</div>
+          <div class="brand-text">
+            <strong>Rocko DAW</strong>
+            <span>Studio DSP</span>
+          </div>
+        </div>
+        <div class="project-picker">
+          <select id="project-select" class="field" aria-label="Project"></select>
+          <button id="btn-new-proj" class="btn" type="button" title="Create new session" aria-label="Create new session" style="padding:0 8px;min-width:28px">+</button>
+        </div>
+      </div>
+
+      <div class="console-zone">
+        <div class="transport-deck" role="group" aria-label="Transport controls">
+          <button id="btn-play" class="hw-transport-btn play-btn" type="button" title="Play (Space)">
+            <svg viewBox="0 0 12 12" aria-hidden="true"><polygon points="2,1 11,6 2,11"/></svg>
+            <span>Play</span>
+          </button>
+          <button id="btn-stop" class="hw-transport-btn stop-btn" type="button" title="Stop">
+            <svg viewBox="0 0 12 12" aria-hidden="true"><rect x="2" y="2" width="8" height="8" rx="1"/></svg>
+            <span>Stop</span>
+          </button>
+          <button id="btn-loop" class="hw-transport-btn loop-on" type="button" title="Toggle loop playback">
+            <span>Loop</span>
+          </button>
+          <button id="btn-metro" class="hw-transport-btn" type="button" title="Toggle metronome click">
+            <span class="led-dot" aria-hidden="true"></span>
+            <span id="metro-label">Click</span>
+          </button>
+        </div>
+
+        <div class="oled-bay" aria-label="Session telemetry">
+          <div class="oled-cell">
+            <span class="oled-lbl">BPM</span>
+            <input id="bpm-input" class="oled-bpm-input" type="number" min="40" max="240" value="128" aria-label="Tempo BPM">
+          </div>
+          <div class="oled-cell" style="min-width:86px">
+            <span class="oled-lbl">BAR:BEAT</span>
+            <span id="lcd-pos" class="oled-val">01:1.1</span>
+          </div>
+          <div class="oled-cell" style="min-width:74px">
+            <span class="oled-lbl">KEY</span>
+            <span id="lcd-key" class="oled-val emerald">D MIN</span>
+          </div>
+          <div class="oled-cell" style="min-width:68px">
+            <span class="oled-lbl">CLOCK</span>
+            <span id="lcd-sr" class="oled-val subtle">48 kHz</span>
+          </div>
+        </div>
+      </div>
+
+      <div class="scope-housing" title="Stereo Oscilloscope + FFT Frequency Spectrum">
+        <canvas id="master-scope"></canvas>
+        <span class="scope-tag">STEREO SCOPE · FFT</span>
+        <span id="scope-mode-tag" class="scope-mode-tag">STANDBY</span>
+      </div>
     </header>
 
-    <div id="banner" class="notice" hidden></div>
+    <!-- Studio Utilities & Export Sub-Bar -->
+    <div class="sub-toolbar">
+      <div class="sub-toolbar-group">
+        <button id="btn-demo" class="tool-btn showcase-btn" type="button">Load Cyber Pulse Showcase</button>
+        <span class="tool-sep" aria-hidden="true"></span>
+        <button id="btn-fx" class="tool-btn" type="button">Synth / FX Rack</button>
+        <button id="btn-sfx" class="tool-btn" type="button">Game SFX</button>
+        <button id="btn-ai" class="tool-btn" type="button">AI Track Brief</button>
+        <button id="btn-packs" class="tool-btn" type="button">Optional Packs</button>
+      </div>
+      <div class="sub-toolbar-group">
+        <button id="btn-export" class="tool-btn" type="button">Export MIDI</button>
+        <button id="btn-render" class="tool-btn" type="button">Render WAV</button>
+        <span id="rev-pill" class="pill">rev -</span>
+      </div>
+    </div>
 
+    <div id="banner" class="notice" style="margin:6px 10px 0" hidden></div>
+
+    <!-- Main Studio Workstation -->
     <main class="daw-main">
-      <section class="tracks-col">
-        <div class="row" style="justify-content:space-between">
-          <strong>Tracks &amp; Mixer</strong>
+      <!-- Left Column: Pro Mixer Rack + Master & FX Chain Strip -->
+      <section class="mixer-rack" aria-label="Mixer and Tracks">
+        <div class="rack-hdr">
+          <span class="rack-title">Mixer &amp; Channel Rack</span>
           <button id="btn-add-track" class="mini-btn" type="button">+ Track</button>
         </div>
-        <div id="tracks-list" class="tracks-col"></div>
+
+        <div id="tracks-list" class="tracks-scroll"></div>
+
+        <!-- Integrated Active Track FX Chain + Master Channel Bus -->
+        <div class="master-console">
+          <div class="fx-strip">
+            <div class="fx-strip-hdr">
+              <span>FX<span class="fx-track-name-wrap"> Chain · <span id="fx-strip-track" style="color:var(--ink-secondary)">—</span></span></span>
+              <button id="btn-open-fx-inline" class="mini-btn" type="button" style="height:19px;font-size:10px;padding:0 6px">Edit FX</button>
+            </div>
+            <div id="fx-strip-slots" class="fx-slots"></div>
+          </div>
+
+          <div class="master-bus-card">
+            <div class="master-bus-top">
+              <span class="master-label">
+                <span>Master Bus</span>
+                <span class="limiter-led">LIM</span>
+              </span>
+              <span id="master-db" class="vu-db">-1.1 dB</span>
+            </div>
+            <canvas id="master-vu"></canvas>
+            <div class="fader-box">
+              <span class="fader-lbl">OUT</span>
+              <input id="master-gain" class="hw-slider" type="range" min="0" max="115" value="88" aria-label="Master output volume">
+              <span id="master-pct" class="fader-val">88%</span>
+            </div>
+          </div>
+        </div>
       </section>
 
-      <section class="roll-wrap">
-        <div class="row" style="justify-content:space-between">
-          <div class="row">
+      <!-- Right Column: Tactile Piano Keyboard + Canvas2D Piano Roll + Velocity Stem Lane -->
+      <section class="roll-wrap" aria-label="Piano Roll Editor">
+        <div class="roll-topbar">
+          <div class="roll-track-badge">
+            <span id="roll-color-swatch" class="roll-color-swatch"></span>
             <strong id="active-track-label">Piano Roll</strong>
-            <span class="pill">Click cells to add/remove notes (16th grid · 2 bars)</span>
+            <span id="roll-status-readout" class="roll-meta-readout">16th Grid · Click to draw · Drag edge to resize</span>
           </div>
-          <button id="btn-clear-track" class="mini-btn" type="button">Clear Track Notes</button>
+          <div class="roll-controls">
+            <button id="btn-ghost-toggle" class="mini-btn active" type="button" title="Show notes from other tracks">Ghost Tracks</button>
+            <button id="btn-zoom-out" class="mini-btn" type="button" title="Zoom out">−</button>
+            <button id="btn-zoom-fit" class="mini-btn" type="button" title="Fit all bars">Fit</button>
+            <button id="btn-zoom-in" class="mini-btn" type="button" title="Zoom in">+</button>
+            <button id="btn-clear-track" class="mini-btn" type="button" title="Clear all notes on selected track">Clear Track</button>
+          </div>
         </div>
-        <div class="roll-grid-scroll">
-          <table id="piano-roll" class="roll-table"></table>
+
+        <div class="roll-ruler-row">
+          <div class="roll-corner">KEYS</div>
+          <div id="roll-ruler-scroll" class="roll-ruler-scroll">
+            <canvas id="roll-ruler-canvas"></canvas>
+          </div>
+        </div>
+
+        <div id="roll-body-scroll" class="roll-body-scroll">
+          <div class="roll-stage">
+            <div class="piano-keys-sticky">
+              <canvas id="piano-keys-canvas" aria-label="Piano keyboard"></canvas>
+            </div>
+            <div class="roll-canvas-wrap">
+              <canvas id="piano-roll" aria-label="Piano roll note grid"></canvas>
+            </div>
+          </div>
+        </div>
+
+        <div class="velocity-lane" aria-label="Velocity Stem Lane">
+          <div class="velocity-gutter">
+            <span class="velocity-gutter-title">VELOCITY</span>
+            <div class="velocity-scale">
+              <span>127</span>
+              <span>64</span>
+              <span>0</span>
+            </div>
+          </div>
+          <div id="velocity-scroll" class="velocity-scroll">
+            <canvas id="velocity-canvas"></canvas>
+          </div>
         </div>
       </section>
     </main>
 
+    <!-- Slide-over Drawers (100% compatible with labs.js & backend tools) -->
     <aside id="drawer-sfx" class="drawer" aria-labelledby="sfx-title" hidden>
       <div class="row" style="justify-content:space-between">
         <strong id="sfx-title">Game SFX · jsfxr</strong>
@@ -104,7 +200,7 @@
         </div>
         <details>
           <summary>Oscillator and envelope overrides</summary>
-          <div class="lab-fields">
+          <div class="lab-fields" style="margin-top:8px">
             <label>Waveform
               <select id="sfx-waveform" class="field">
                 <option value="">Preset</option><option>square</option><option>sawtooth</option>
@@ -128,7 +224,7 @@
         <strong id="fx-title">Synth / FX · Track Rack</strong>
         <button id="close-fx" class="mini-btn" type="button">Close</button>
       </div>
-      <div id="fx-track"></div>
+      <div id="fx-track" class="pill" style="align-self:flex-start"></div>
       <form id="fx-form">
         <div id="fx-chain"></div>
         <div class="row">
@@ -166,7 +262,7 @@
         </select>
       </label>
       <label class="field">Prompt / Musical Direction
-        <textarea id="ai-prompt" class="field" rows="3" placeholder="e.g., Warm analog synthwave bassline in C minor at 120 BPM with punchy snare"></textarea>
+        <textarea id="ai-prompt" class="field" rows="3" placeholder="e.g., Dark driving cyber-techno bassline in D minor at 128 BPM with crisp snare"></textarea>
       </label>
       <label class="field">Lyrics (optional · for ACE Music V1 Flash / ACE-Step)
         <textarea id="ai-lyrics" class="field" rows="3" placeholder="[Verse 1]&#10;Neon lights across the rain..."></textarea>

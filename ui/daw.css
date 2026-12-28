@@ -1,0 +1,1076 @@
+/* ==========================================================================
+   Rocko DAW — Pro Hardware Workstation Stylesheet
+   ========================================================================== */
+
+/* --- Top Anodized Hardware Transport Console --- */
+.transport-console {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 5px 10px;
+  background:
+    linear-gradient(180deg, rgba(255, 255, 255, 0.045) 0%, rgba(255, 255, 255, 0) 24%),
+    linear-gradient(180deg, #171c29 0%, #10141e 100%);
+  border-bottom: 1px solid var(--seam-mid);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.07), 0 4px 16px rgba(0, 0, 0, 0.4);
+  flex: 0 0 auto;
+  min-height: 50px;
+  overflow: hidden;
+}
+
+.console-zone {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+  flex: 0 0 auto;
+}
+
+.brand-plate {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding-right: 8px;
+  border-right: 1px solid var(--seam);
+  flex: 0 0 auto;
+}
+
+.brand-led {
+  width: 24px;
+  height: 24px;
+  border-radius: 6px;
+  background: linear-gradient(135deg, #22d3ee 0%, #3b82f6 55%, #a855f7 100%);
+  display: grid;
+  place-items: center;
+  box-shadow: 0 0 12px rgba(34, 211, 238, 0.35), inset 0 1px 0 rgba(255, 255, 255, 0.4);
+  color: #050b14;
+  font: 800 10.5px/1 var(--font-mono);
+  letter-spacing: -0.02em;
+}
+
+.brand-text {
+  display: flex;
+  flex-direction: column;
+  line-height: 1.05;
+}
+
+.brand-text strong {
+  font-size: 12px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--ink-primary);
+  white-space: nowrap;
+}
+
+.brand-text span {
+  font: 500 9px/1.2 var(--font-mono);
+  letter-spacing: 0.1em;
+  color: var(--oled-cyan);
+  text-transform: uppercase;
+  white-space: nowrap;
+}
+
+.project-picker {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+}
+
+#project-select {
+  height: 28px;
+  min-height: 28px;
+  width: clamp(162px, 18.5vw, 226px);
+  font-weight: 600;
+  font-size: 11.5px;
+  padding: 0 20px 0 7px;
+  background: var(--chassis-deep);
+  border-color: var(--seam-mid);
+  color: var(--ink-primary);
+  text-overflow: ellipsis;
+}
+
+/* Transport Controls Cluster */
+.transport-deck {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px;
+  border-radius: 7px;
+  background: var(--chassis-deep);
+  border: 1px solid var(--seam);
+  box-shadow: inset 0 2px 6px rgba(0, 0, 0, 0.6);
+  flex: 0 0 auto;
+}
+
+.hw-transport-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  height: 28px;
+  padding: 0 9px;
+  border-radius: 5px;
+  border: 1px solid rgba(255, 255, 255, 0.09);
+  background: linear-gradient(180deg, #21283a 0%, #151a26 100%);
+  color: var(--ink-secondary);
+  font: 600 10.5px/1 var(--font-ui);
+  letter-spacing: 0.03em;
+  text-transform: uppercase;
+  cursor: pointer;
+  white-space: nowrap;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.09), 0 2px 4px rgba(0, 0, 0, 0.45);
+  transition: all 130ms cubic-bezier(0.23, 1, 0.32, 1);
+}
+
+.hw-transport-btn:hover {
+  border-color: rgba(255, 255, 255, 0.22);
+  color: var(--ink-primary);
+}
+
+.hw-transport-btn:active {
+  transform: scale(0.96);
+}
+
+.hw-transport-btn svg {
+  width: 10px;
+  height: 10px;
+  fill: currentColor;
+  flex: 0 0 auto;
+}
+
+.hw-transport-btn.play-btn {
+  padding: 0 11px;
+  border-color: rgba(34, 197, 94, 0.38);
+  color: #86efac;
+  background: linear-gradient(180deg, #163026 0%, #0f211b 100%);
+}
+
+.hw-transport-btn.play-btn:hover {
+  border-color: rgba(74, 222, 128, 0.75);
+  color: #dcfce7;
+  box-shadow: 0 0 14px rgba(34, 197, 94, 0.28), inset 0 1px 0 rgba(255, 255, 255, 0.14);
+}
+
+.hw-transport-btn.play-btn.playing {
+  background: linear-gradient(180deg, #22c55e 0%, #15803d 100%);
+  border-color: #86efac;
+  color: #03150a;
+  box-shadow: 0 0 18px rgba(34, 197, 94, 0.55), inset 0 1px 0 rgba(255, 255, 255, 0.45);
+}
+
+.hw-transport-btn.stop-btn:hover {
+  border-color: rgba(248, 113, 113, 0.5);
+  color: #fecaca;
+}
+
+.hw-transport-btn.toggle-on {
+  background: linear-gradient(180deg, #332510 0%, #221809 100%);
+  border-color: rgba(245, 158, 11, 0.7);
+  color: #fcd34d;
+  box-shadow: 0 0 12px rgba(245, 158, 11, 0.28), inset 0 1px 0 rgba(255, 255, 255, 0.12);
+}
+
+.hw-transport-btn .led-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: #3d475d;
+  transition: background 120ms ease, box-shadow 120ms ease;
+}
+
+.hw-transport-btn.toggle-on .led-dot {
+  background: var(--led-amber);
+  box-shadow: 0 0 8px var(--led-amber);
+}
+
+.hw-transport-btn.loop-on {
+  background: linear-gradient(180deg, #102a38 0%, #0a1d28 100%);
+  border-color: rgba(34, 211, 238, 0.6);
+  color: #67e8f9;
+  box-shadow: 0 0 10px rgba(34, 211, 238, 0.22);
+}
+
+/* Recessed OLED Telemetry Display */
+.oled-bay {
+  display: flex;
+  align-items: stretch;
+  background: linear-gradient(180deg, #05070b 0%, #080d16 100%);
+  border: 1px solid rgba(56, 189, 248, 0.2);
+  border-radius: 7px;
+  box-shadow: inset 0 2px 10px rgba(0, 0, 0, 0.85), 0 1px 0 rgba(255, 255, 255, 0.06);
+  overflow: hidden;
+  flex: 0 0 auto;
+}
+
+.oled-cell {
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  padding: 3px 8px;
+  border-right: 1px solid rgba(255, 255, 255, 0.06);
+  min-width: 50px !important;
+}
+
+.oled-cell:last-child {
+  border-right: 0;
+}
+
+.oled-lbl {
+  font: 600 8px/1 var(--font-mono);
+  letter-spacing: 0.1em;
+  text-transform: uppercase;
+  color: #546985;
+  margin-bottom: 2px;
+  white-space: nowrap;
+}
+
+.oled-val {
+  font: 700 13px/1.1 var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  color: #67e8f9;
+  text-shadow: 0 0 10px rgba(34, 211, 238, 0.45);
+  white-space: nowrap;
+}
+
+.oled-val.amber {
+  color: #fbbf24;
+  text-shadow: 0 0 10px rgba(245, 158, 11, 0.4);
+}
+
+.oled-val.emerald {
+  color: #34d399;
+  text-shadow: 0 0 10px rgba(16, 185, 129, 0.35);
+}
+
+.oled-val.subtle {
+  color: #93c5fd;
+  font-size: 11.5px;
+  text-shadow: 0 0 8px rgba(59, 130, 246, 0.35);
+}
+
+.oled-bpm-input {
+  width: 40px;
+  min-height: 0 !important;
+  height: 16px;
+  padding: 0 !important;
+  margin: 0;
+  border: 0 !important;
+  background: transparent !important;
+  box-shadow: none !important;
+  font: 700 13.5px/1 var(--font-mono) !important;
+  font-variant-numeric: tabular-nums;
+  color: #fbbf24 !important;
+  text-shadow: 0 0 10px rgba(245, 158, 11, 0.45);
+  appearance: textfield;
+}
+
+.oled-bpm-input:focus {
+  outline: none;
+  color: #fde68a !important;
+}
+
+/* Live Stereo Oscilloscope + FFT Spectrum Housing */
+.scope-housing {
+  position: relative;
+  display: flex;
+  align-items: center;
+  height: 38px;
+  border-radius: 7px;
+  background: linear-gradient(180deg, #05070c 0%, #090e18 100%);
+  border: 1px solid rgba(56, 189, 248, 0.24);
+  box-shadow: inset 0 2px 12px rgba(0, 0, 0, 0.9), 0 0 16px rgba(6, 182, 212, 0.08);
+  overflow: hidden;
+  flex: 1 1 175px;
+  min-width: 155px;
+  max-width: 248px;
+}
+
+#master-scope {
+  width: 100%;
+  height: 100%;
+  display: block;
+}
+
+.scope-tag {
+  position: absolute;
+  top: 2px;
+  left: 6px;
+  font: 700 7.5px/1 var(--font-mono);
+  letter-spacing: 0.08em;
+  color: rgba(103, 232, 249, 0.78);
+  pointer-events: none;
+  text-transform: uppercase;
+}
+
+.scope-mode-tag {
+  position: absolute;
+  top: 2px;
+  right: 6px;
+  font: 700 7.5px/1 var(--font-mono);
+  letter-spacing: 0.08em;
+  color: rgba(148, 163, 184, 0.68);
+  pointer-events: none;
+  text-transform: uppercase;
+}
+
+.scope-mode-tag.live {
+  color: #4ade80;
+  text-shadow: 0 0 6px rgba(74, 222, 128, 0.6);
+}
+
+/* --- Secondary Utility & Action Sub-Bar --- */
+.sub-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 4px 10px;
+  background: #0f131d;
+  border-bottom: 1px solid var(--seam);
+  flex: 0 0 auto;
+  flex-wrap: wrap;
+}
+
+.sub-toolbar-group {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex-wrap: wrap;
+}
+
+.tool-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 24px;
+  padding: 0 8px;
+  border-radius: 5px;
+  border: 1px solid var(--seam);
+  background: var(--chassis-raised);
+  color: var(--ink-secondary);
+  font: 500 11px/1 var(--font-ui);
+  cursor: pointer;
+  white-space: nowrap;
+  transition: border-color 120ms ease, color 120ms ease, background 120ms ease, transform 100ms ease;
+}
+
+.tool-btn:hover {
+  border-color: rgba(56, 189, 248, 0.45);
+  color: var(--ink-primary);
+  background: #21293b;
+}
+
+.tool-btn:active {
+  transform: scale(0.97);
+}
+
+.tool-btn.showcase-btn {
+  border-color: rgba(168, 85, 247, 0.48);
+  background: linear-gradient(180deg, rgba(168, 85, 247, 0.24) 0%, rgba(59, 130, 246, 0.14) 100%);
+  color: #e9d5ff;
+  font-weight: 600;
+}
+
+.tool-btn.showcase-btn:hover {
+  border-color: rgba(192, 132, 252, 0.85);
+  box-shadow: 0 0 12px rgba(168, 85, 247, 0.28);
+}
+
+.tool-sep {
+  width: 1px;
+  height: 14px;
+  background: var(--seam-mid);
+  margin: 0 2px;
+}
+
+/* --- Main Workstation Split (2-column side-by-side on wide AND short viewports >= 760px!) --- */
+.daw-main {
+  display: grid;
+  grid-template-columns: 300px 1fr;
+  gap: 8px;
+  padding: 8px;
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow: hidden;
+}
+
+body[data-mode="short"] .daw-main {
+  grid-template-columns: 282px 1fr;
+  gap: 6px;
+  padding: 6px;
+}
+
+body[data-mode="compact"] .daw-main {
+  grid-template-columns: 1fr;
+  overflow: auto;
+}
+
+@media (max-width: 759px) {
+  .daw-main,
+  body[data-mode="short"] .daw-main {
+    grid-template-columns: 1fr;
+    overflow: auto;
+  }
+}
+
+/* --- Left Column: Pro Mixer Rack + Master/FX Strip --- */
+.mixer-rack {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-height: 0;
+  overflow: hidden;
+  background: linear-gradient(180deg, #121723 0%, #0e121b 100%);
+  border: 1px solid var(--seam-mid);
+  border-radius: var(--radius);
+  padding: 7px;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.04);
+}
+
+.rack-hdr {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding-bottom: 5px;
+  border-bottom: 1px solid var(--seam);
+  flex: 0 0 auto;
+}
+
+.rack-title {
+  font: 700 10px/1 var(--font-mono);
+  letter-spacing: 0.11em;
+  text-transform: uppercase;
+  color: var(--ink-tertiary);
+}
+
+.tracks-scroll {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  overflow-y: auto;
+  flex: 1 1 auto;
+  min-height: 0;
+  padding-right: 2px;
+}
+
+/* Individual Channel Strip Card */
+.track-card {
+  position: relative;
+  border: 1px solid var(--seam);
+  border-left: 4px solid var(--tr-color, #3b82f6);
+  border-radius: 6px;
+  padding: 6px 7px 6px 8px;
+  background: linear-gradient(180deg, #191f2e 0%, #141925 100%);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  cursor: pointer;
+  flex: 0 0 auto;
+  transition: border-color 140ms ease, background 140ms ease, box-shadow 140ms ease;
+}
+
+body[data-mode="short"] .track-card {
+  padding: 4px 6px 4px 7px;
+  gap: 3px;
+}
+
+body[data-mode="short"] .fx-strip {
+  flex-direction: row;
+  align-items: center;
+  justify-content: space-between;
+  padding: 4px 6px;
+  gap: 5px;
+}
+
+body[data-mode="short"] .fx-strip-hdr {
+  display: contents;
+}
+
+body[data-mode="short"] .fx-strip-hdr > span {
+  order: 1;
+}
+
+body[data-mode="short"] .fx-slots {
+  order: 2;
+  flex: 1 1 auto;
+}
+
+body[data-mode="short"] #btn-open-fx-inline {
+  order: 3;
+  flex: 0 0 auto;
+}
+
+body[data-mode="short"] .fx-strip-hdr .fx-track-name-wrap {
+  display: none;
+}
+
+body[data-mode="short"] .master-bus-card {
+  padding: 4px 7px;
+  gap: 3px;
+}
+
+body[data-mode="short"] #master-vu {
+  height: 11px;
+}
+
+.track-card:hover {
+  border-color: rgba(255, 255, 255, 0.16);
+  border-left-color: var(--tr-color, #3b82f6);
+  background: linear-gradient(180deg, #1e2638 0%, #171d2b 100%);
+}
+
+.track-card.selected {
+  border-color: color-mix(in srgb, var(--tr-color, #22d3ee) 60%, rgba(255, 255, 255, 0.2));
+  border-left-color: var(--tr-color, #22d3ee);
+  background: linear-gradient(180deg, #212a3e 0%, #171e2d 100%);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.08), 0 0 0 1px color-mix(in srgb, var(--tr-color, #22d3ee) 25%, transparent);
+}
+
+.track-card.muted {
+  opacity: 0.56;
+}
+
+.track-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 5px;
+}
+
+.track-id-row {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.track-idx {
+  font: 700 9.5px/1 var(--font-mono);
+  color: var(--ink-muted);
+  flex: 0 0 auto;
+}
+
+.track-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  flex: 0 0 auto;
+  box-shadow: 0 0 7px currentColor;
+}
+
+.track-name {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--ink-primary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.track-head-right {
+  display: flex;
+  align-items: center;
+  gap: 3px;
+  flex: 0 0 auto;
+}
+
+.voice-select {
+  height: 19px;
+  padding: 0 4px;
+  border-radius: 4px;
+  border: 1px solid var(--seam-mid);
+  background: var(--chassis-deep);
+  color: var(--ink-secondary);
+  font: 600 9px/1 var(--font-mono);
+  text-transform: uppercase;
+  cursor: pointer;
+}
+
+.voice-select option {
+  background: #141925;
+  color: var(--ink-primary);
+}
+
+.fx-badge {
+  height: 19px;
+  padding: 0 5px;
+  border-radius: 4px;
+  border: 1px solid rgba(34, 211, 238, 0.35);
+  background: rgba(34, 211, 238, 0.1);
+  color: #67e8f9;
+  font: 700 9px/1 var(--font-mono);
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+}
+
+.fx-badge.empty {
+  border-color: var(--seam);
+  background: transparent;
+  color: var(--ink-muted);
+}
+
+/* Stereo Horizontal LED VU Meter inside Track Strip */
+.vu-meter-wrap {
+  display: grid;
+  grid-template-columns: 1fr auto;
+  align-items: center;
+  gap: 6px;
+}
+
+.vu-canvas {
+  width: 100%;
+  height: 10px;
+  display: block;
+  border-radius: 3px;
+  background: #07090e;
+  border: 1px solid rgba(255, 255, 255, 0.06);
+}
+
+.vu-db {
+  font: 600 9.5px/1 var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  color: var(--ink-tertiary);
+  min-width: 44px;
+  text-align: right;
+  white-space: nowrap;
+}
+
+/* Track Controls: M/S + Vol + Pan */
+.track-controls {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.ms-group {
+  display: flex;
+  align-items: center;
+  gap: 3px;
+  flex: 0 0 auto;
+}
+
+.pill-ms {
+  width: 20px;
+  height: 19px;
+  padding: 0;
+  border-radius: 4px;
+  border: 1px solid var(--seam-mid);
+  background: var(--chassis-deep);
+  color: var(--ink-tertiary);
+  font: 800 9.5px/1 var(--font-mono);
+  cursor: pointer;
+  display: grid;
+  place-items: center;
+  transition: all 120ms ease;
+}
+
+.pill-ms:hover {
+  border-color: rgba(255, 255, 255, 0.25);
+  color: var(--ink-primary);
+}
+
+.pill-ms.mute-on {
+  background: linear-gradient(180deg, #ef4444 0%, #b91c1c 100%);
+  border-color: #fca5a5;
+  color: #fff;
+  box-shadow: 0 0 10px rgba(239, 68, 68, 0.45);
+}
+
+.pill-ms.solo-on {
+  background: linear-gradient(180deg, #f59e0b 0%, #d97706 100%);
+  border-color: #fde68a;
+  color: #160c02;
+  box-shadow: 0 0 10px rgba(245, 158, 11, 0.45);
+}
+
+.fader-box {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.fader-box.pan-box {
+  flex: 0 0 74px;
+}
+
+.fader-lbl {
+  font: 600 8.5px/1 var(--font-mono);
+  color: var(--ink-muted);
+  text-transform: uppercase;
+  flex: 0 0 auto;
+}
+
+.fader-val {
+  font: 600 9px/1 var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  color: var(--ink-secondary);
+  min-width: 24px;
+  text-align: right;
+  white-space: nowrap;
+  flex: 0 0 auto;
+}
+
+/* Precision Hardware Range Sliders */
+input[type="range"].hw-slider {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 100%;
+  height: 4px;
+  border-radius: 999px;
+  background: #080b11;
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  outline: none;
+  cursor: pointer;
+}
+
+input[type="range"].hw-slider::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 10px;
+  height: 14px;
+  border-radius: 3px;
+  background: linear-gradient(180deg, #e2e8f0 0%, #94a3b8 100%);
+  border: 1px solid #090c12;
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.65), inset 0 1px 0 rgba(255, 255, 255, 0.6);
+  cursor: pointer;
+}
+
+input[type="range"].hw-slider:hover::-webkit-slider-thumb {
+  background: linear-gradient(180deg, #ffffff 0%, #bae6fd 100%);
+}
+
+/* --- Master Channel + Inline Active FX Chain Strip --- */
+.master-console {
+  flex: 0 0 auto;
+  border-top: 1px solid var(--seam-mid);
+  padding-top: 6px;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.fx-strip {
+  background: var(--chassis-deep);
+  border: 1px solid var(--seam);
+  border-radius: 6px;
+  padding: 5px 7px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.fx-strip-hdr {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  font: 700 9px/1 var(--font-mono);
+  letter-spacing: 0.09em;
+  text-transform: uppercase;
+  color: var(--ink-tertiary);
+}
+
+.fx-slots {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-wrap: wrap;
+}
+
+.fx-slot-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 6px;
+  border-radius: 4px;
+  border: 1px solid rgba(34, 211, 238, 0.35);
+  background: linear-gradient(180deg, rgba(14, 116, 144, 0.3) 0%, rgba(8, 51, 68, 0.4) 100%);
+  color: #a5f3fc;
+  font: 600 9.5px/1 var(--font-mono);
+  text-transform: uppercase;
+  cursor: pointer;
+}
+
+.fx-slot-chip:hover {
+  border-color: #67e8f9;
+  box-shadow: 0 0 8px rgba(34, 211, 238, 0.25);
+}
+
+.fx-slot-dot {
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: #22d3ee;
+  box-shadow: 0 0 6px #22d3ee;
+}
+
+.fx-slot-empty {
+  font: 500 10px/1.2 var(--font-ui);
+  color: var(--ink-muted);
+}
+
+.master-bus-card {
+  background: linear-gradient(180deg, #1b2233 0%, #121724 100%);
+  border: 1px solid rgba(56, 189, 248, 0.22);
+  border-radius: 6px;
+  padding: 6px 7px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.master-bus-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.master-label {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  font: 700 10px/1 var(--font-mono);
+  letter-spacing: 0.1em;
+  text-transform: uppercase;
+  color: var(--ink-primary);
+}
+
+.limiter-led {
+  font: 700 8.5px/1 var(--font-mono);
+  padding: 2px 4px;
+  border-radius: 3px;
+  background: rgba(34, 197, 94, 0.14);
+  border: 1px solid rgba(34, 197, 94, 0.4);
+  color: #4ade80;
+}
+
+#master-vu {
+  width: 100%;
+  height: 13px;
+  display: block;
+  border-radius: 3px;
+  background: #06080d;
+  border: 1px solid rgba(255, 255, 255, 0.08);
+}
+
+/* --- Right Column: Pro Piano Roll + Tactile Keyboard + Velocity Lane --- */
+.roll-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 0;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+  border: 1px solid var(--seam-mid);
+  border-radius: var(--radius);
+  background: var(--chassis-deep);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.04);
+}
+
+.roll-topbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 5px 9px;
+  background: linear-gradient(180deg, #161c2a 0%, #111622 100%);
+  border-bottom: 1px solid var(--seam-mid);
+  flex: 0 0 auto;
+  flex-wrap: wrap;
+}
+
+.roll-track-badge {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.roll-color-swatch {
+  width: 9px;
+  height: 9px;
+  border-radius: 3px;
+  background: var(--oled-cyan);
+  box-shadow: 0 0 8px currentColor;
+  flex: 0 0 auto;
+}
+
+#active-track-label {
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--ink-primary);
+  white-space: nowrap;
+}
+
+.roll-meta-readout {
+  font: 500 10.5px/1.35 var(--font-mono);
+  color: var(--ink-tertiary);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  padding: 1px 0;
+}
+
+.roll-controls {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
+/* Piano Roll Timeline Ruler Row */
+.roll-ruler-row {
+  display: grid;
+  grid-template-columns: 74px 1fr;
+  height: 22px;
+  background: #10141f;
+  border-bottom: 1px solid var(--seam-mid);
+  flex: 0 0 auto;
+}
+
+.roll-corner {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border-right: 1px solid var(--seam-mid);
+  font: 700 9px/1 var(--font-mono);
+  letter-spacing: 0.1em;
+  color: var(--ink-muted);
+  text-transform: uppercase;
+  background: #0d111a;
+}
+
+.roll-ruler-scroll {
+  overflow: hidden;
+  position: relative;
+}
+
+#roll-ruler-canvas {
+  display: block;
+  height: 22px;
+  cursor: pointer;
+}
+
+/* Main Piano Roll Scroll Viewport */
+.roll-body-scroll {
+  flex: 1 1 auto;
+  min-height: 120px;
+  overflow: auto;
+  position: relative;
+  background: #090c13;
+}
+
+.roll-stage {
+  display: flex;
+  align-items: flex-start;
+  width: max-content;
+  min-width: 100%;
+  position: relative;
+}
+
+.piano-keys-sticky {
+  position: sticky;
+  left: 0;
+  z-index: 6;
+  width: 74px;
+  flex: 0 0 74px;
+  border-right: 1px solid rgba(0, 0, 0, 0.85);
+  box-shadow: 3px 0 12px rgba(0, 0, 0, 0.45);
+  background: #141822;
+}
+
+#piano-keys-canvas {
+  display: block;
+  width: 74px;
+  cursor: pointer;
+}
+
+.roll-canvas-wrap {
+  position: relative;
+  flex: 1 0 auto;
+}
+
+#piano-roll {
+  display: block;
+  cursor: crosshair;
+}
+
+/* Bottom Velocity Stem Lane */
+.velocity-lane {
+  display: grid;
+  grid-template-columns: 74px 1fr;
+  height: 78px;
+  flex: 0 0 78px;
+  border-top: 1px solid var(--seam-mid);
+  background: #0a0d14;
+}
+
+body[data-mode="short"] .velocity-lane {
+  height: 58px;
+  flex: 0 0 58px;
+}
+
+.velocity-gutter {
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  padding: 4px 6px;
+  border-right: 1px solid var(--seam-mid);
+  background: #0e121c;
+}
+
+.velocity-gutter-title {
+  font: 700 8.5px/1 var(--font-mono);
+  letter-spacing: 0.09em;
+  text-transform: uppercase;
+  color: var(--ink-tertiary);
+}
+
+.velocity-scale {
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  align-items: flex-end;
+  flex: 1 1 auto;
+  padding-top: 3px;
+  font: 600 8px/1 var(--font-mono);
+  color: var(--ink-muted);
+}
+
+.velocity-scroll {
+  overflow: hidden;
+  position: relative;
+}
+
+#velocity-canvas {
+  display: block;
+  height: 100%;
+  cursor: ns-resize;
+}
+
+/* Narrow Responsive Adaptations */
+body[data-mode="compact"] .transport-console {
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+body[data-mode="compact"] .scope-housing {
+  flex: 1 1 100%;
+  max-width: none;
+}
+
+body[data-mode="compact"] .mixer-rack {
+  max-height: 320px;
+}
+
+body[data-mode="compact"] .roll-wrap {
+  min-height: 400px;
+}

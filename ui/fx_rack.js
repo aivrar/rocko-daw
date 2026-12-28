@@ -9,7 +9,7 @@ export const EFFECTS = {
     attack: [.003, 0, 1, .001, 'Attack (s)'], release: [.25, 0, 1, .01, 'Release (s)'] },
 };
 
-export function buildRack(ctx, chain) {
+export function buildRack(ctx, chain, destination = ctx.destination) {
   const nodes = [];
   const oscillators = [];
   const keep = (node) => {
@@ -28,7 +28,7 @@ export function buildRack(ctx, chain) {
     switch (type) {
       case 'reverb': {
         effect = keep(ctx.createConvolver());
-        const length = Math.ceil(p.decay * ctx.sampleRate);
+        const length = Math.max(1, Math.ceil(p.decay * ctx.sampleRate));
         const impulse = ctx.createBuffer(2, length, ctx.sampleRate);
         for (let ch = 0; ch < 2; ch++) {
           const samples = impulse.getChannelData(ch);
@@ -94,12 +94,16 @@ export function buildRack(ctx, chain) {
       output = mix;
     }
   }
-  output.connect(ctx.destination);
+  output.connect(destination);
   return {
     input,
     dispose() {
-      for (const oscillator of oscillators) oscillator.stop();
-      for (const node of nodes) node.disconnect();
+      for (const oscillator of oscillators) {
+        try { oscillator.stop(); } catch { /* ignore */ }
+      }
+      for (const node of nodes) {
+        try { node.disconnect(); } catch { /* ignore */ }
+      }
     },
   };
 }
