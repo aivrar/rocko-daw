@@ -19,14 +19,14 @@
     <a href="https://agentrocko.com/"><strong>Website</strong></a> ·
     <a href="https://agentrocko.com/manual/"><strong>User Manual</strong></a> ·
     <a href="https://github.com/aivrar/rocko-daw/wiki"><strong>App Wiki</strong></a> ·
-    <a href="https://github.com/aivrar/rocko-daw/releases"><strong>Releases (<code>v0.4.0</code>)</strong></a> ·
+    <a href="https://github.com/aivrar/rocko-daw/releases"><strong>Releases (<code>v0.4.1</code>)</strong></a> ·
     <a href="https://agentrocko.com/projects/#rocko-apps"><strong>All 11 Rocko Apps</strong></a>
   </p>
 </div>
 
 ---
 
-## What's New in `v0.4.0` (1-Click Audio Engines, Overtone 48 kHz Mastering & Live ACE-Step Bridge)
+## What's New in `v0.4.1` (Security Hardening, 1-Click Audio Engines, Overtone 48 kHz Mastering & Live ACE-Step Bridge)
 
 - **1-Click Engine Management (`backend_status`, `backend_install`, `backend_remove`):** Explicit license-confirmed (`accept_license=true`) installation and removal strictly under `data/runtime/` (never `C:`!) with live Canvas status badges in the new **Audio Engines & Mastering (1-Click Install)** drawer (`ui/index.html`, `ui/labs.js`).
 - **FluidSynth + Open GM SoundFont Auto-Discovery (`LGPL-2.1` + Open `.sf2`):** Downloads and validates (`RIFF` + `sfbk` header & size checks) open-licensed GM SoundFonts (`GeneralUser GS`, `TimGM6mb`, or `MuseScore General`) into `data/runtime/soundfonts/` and automatically discovers them in `midi_render(engine="fluidsynth")`.
@@ -36,7 +36,7 @@
 
 ## What It Does
 
-**Rocko DAW** (`v0.4.0`) turns [**Agent Rocko**](https://github.com/aivrar/AgentRocko) into a collaborative, AI-native multi-track music workstation inside Canvas:
+**Rocko DAW** (`v0.4.1`) turns [**Agent Rocko**](https://github.com/aivrar/AgentRocko) into a collaborative, AI-native multi-track music workstation inside Canvas:
 
 - **Live Multi-Track Sequencer & Piano Roll:** Interactive 16th-note grid, starter grooves, real-time Web Audio synth playback, track mixer (mute/solo/volume), and project history persisted in isolated SQLite.
 - **Pure-Python MIDI & FluidSynth WAV Rendering:** Import/export standard `.mid` files and render stereo WAV mixes cleanly without external DAW bloat.
@@ -67,11 +67,11 @@ This app is built for [**Agent Rocko**](https://github.com/aivrar/AgentRocko) �
 | --- | --- | --- | --- |
 | [**Agent Rocko**](https://github.com/aivrar/AgentRocko) | **Core Hub** | Local-first multi-agent AI desktop workspace (Windows & Linux), Canvas apps, Role/Skill Packs & GPU creative studios | [Website](https://agentrocko.com/) · [Wiki](https://github.com/aivrar/AgentRocko/wiki) · [Windows `.exe`](https://github.com/aivrar/AgentRocko/releases/latest) |
 | [**Rocko App Manager**](https://github.com/aivrar/rocko-app-manager) | `v1.2.1` | Starter hub & visual App Builder — pin apps, wrap GitHub repos, design `rocko-app.json` blueprints | [Wiki](https://github.com/aivrar/rocko-app-manager/wiki) · [Releases](https://github.com/aivrar/rocko-app-manager/releases) |
-| **Rocko DAW** *(this app)* | `v0.4.0` | AI-native multi-track DAW — Web Audio synth, piano roll, per-track FX rack, deterministic 44.1 kHz game SFX WAVs, MIDI, 1-click FluidSynth+SoundFont, Overtone 48 kHz mastering & ACE-Step 1.5 live bridge | [Wiki](https://github.com/aivrar/rocko-daw/wiki) · [Releases](https://github.com/aivrar/rocko-daw/releases) |
+| **Rocko DAW** *(this app)* | `v0.4.1` | AI-native multi-track DAW — Web Audio synth, piano roll, per-track FX rack, deterministic 44.1 kHz game SFX WAVs, MIDI, 1-click FluidSynth+SoundFont, Overtone 48 kHz mastering & ACE-Step 1.5 live bridge | [Wiki](https://github.com/aivrar/rocko-daw/wiki) · [Releases](https://github.com/aivrar/rocko-daw/releases) |
 | [**Rocko 3D Studio**](https://github.com/aivrar/rocko-3d-studio) | `v0.3.2` | 3D Asset Factory — 17 backends (TRELLIS.2, Ashen Core, MCP for Blender, MeshLab, Hunyuan3D-2, HY-Motion, Nerfstudio), CPU procedural OBJ/glTF, UniRig planning & Canvas 3D preview | [Wiki](https://github.com/aivrar/rocko-3d-studio/wiki) · [Releases](https://github.com/aivrar/rocko-3d-studio/releases) |
 | [**Rocko Game Studio**](https://github.com/aivrar/rocko-game-studio) | `v0.2.2` | Co-driven 2D & 3D playable game workbench (Phaser/Three.js/PlayCanvas/Gelatin 3D/Rapier/Rigby2D/PixelFX/jsfxr), live Canvas playtest, HTML5 export & Godot/Unity/Unreal/Raea bridges | [Wiki](https://github.com/aivrar/rocko-game-studio/wiki) · [Releases](https://github.com/aivrar/rocko-game-studio/releases) |
 | [**Rocko CAD Studio**](https://github.com/aivrar/rocko-cad-studio) | `v0.2.2` | Code-first parametric mechanical CAD & 3D printing workbench in millimeters — 3D Canvas preview, printability checks, CadQuery scripts, opt-in OpenSCAD CLI bridge & binary STL/OBJ export | [Wiki](https://github.com/aivrar/rocko-cad-studio/wiki) · [Releases](https://github.com/aivrar/rocko-cad-studio/releases) |
-| [**Rocko Motion Studio**](https://github.com/aivrar/rocko-motion-studio) | `v0.2.1` | Code-first 60 FPS motion graphics, explainers & launch video workbench — 7 shot recipes incl. Ashen Core 3D cinematic shot, beat-synced timeline, Brand Kits, `brag_from_repo`, external renderer handoffs & VME export | [Wiki](https://github.com/aivrar/rocko-motion-studio/wiki) · [Releases](https://github.com/aivrar/rocko-motion-studio/releases) |
+| [**Rocko Motion Studio**](https://github.com/aivrar/rocko-motion-studio) | `v0.3.3` | Code-first 60 FPS motion graphics, explainers & launch video workbench — 7 shot recipes incl. Ashen Core 3D cinematic shot, beat-synced timeline, Brand Kits, `brag_from_repo`, external renderer handoffs & VME export | [Wiki](https://github.com/aivrar/rocko-motion-studio/wiki) · [Releases](https://github.com/aivrar/rocko-motion-studio/releases) |
 | [**Rocko Code IDE**](https://github.com/aivrar/rocko-code-ide) | `v0.1.1` | VS Code-inspired co-driven codebase workbench — live diffs, SHA-256 locking, local Git, diagnostics, bounded runner & Stage 2 OpenVSCode status | [Wiki](https://github.com/aivrar/rocko-code-ide/wiki) · [Releases](https://github.com/aivrar/rocko-code-ide/releases) |
 | [**Rocko LoRA Studio**](https://github.com/aivrar/rocko-lora-studio) | `v0.1.2` | Flux, Wan 2.1, and SDXL LoRA training studio wrapping `ostris/ai-toolkit` with captioning | [Wiki](https://github.com/aivrar/rocko-lora-studio/wiki) · [Releases](https://github.com/aivrar/rocko-lora-studio/releases) |
 | [**Rocko Talking Studio**](https://github.com/aivrar/rocko-talking-studio) | `v0.2.1` | Audio-driven lip-sync & portrait expression studio — MuseTalk lip-sync + LivePortrait expression/gaze/head-pose animation & combined pipeline | [Wiki](https://github.com/aivrar/rocko-talking-studio/wiki) · [Releases](https://github.com/aivrar/rocko-talking-studio/releases) |

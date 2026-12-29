@@ -1,4 +1,4 @@
-"""Real 1-click backend management and live execution for Rocko DAW v0.4.0.
+"""Real 1-click backend management and live execution for Rocko DAW v0.4.1.
 
 Manages three opt-in audio backends strictly off the C: drive under data/runtime/:
 1. `fluidsynth` (LGPL-2.1 + open GM SoundFont `.sf2`)
@@ -8,8 +8,14 @@ Manages three opt-in audio backends strictly off the C: drive under data/runtime
 from __future__ import annotations
 
 import base64
+from contextlib import contextmanager
 from datetime import datetime, timezone
+try:
+    import fcntl as _fcntl
+except ImportError:  # pragma: no cover - Windows host fallback
+    _fcntl = None  # type: ignore[assignment]
 import hashlib
+import hmac
 import json
 import os
 from pathlib import Path, PurePosixPath
@@ -39,28 +45,80 @@ MIN_SOUNDFONT_BYTES = 1024
 MAX_RECEIPT_BYTES = 16 * 1024
 MAX_ACE_RESPONSE_BYTES = 128 * 1024 * 1024
 
+ALLOWED_SOUNDFONT_HOSTS = frozenset({
+    "raw.githubusercontent.com",
+    "objects.githubusercontent.com",
+    "github.com",
+    "release-assets.githubusercontent.com",
+    "ftp.osuosl.org",
+})
+
 SOUNDFONT_PRESETS: dict[str, dict[str, str]] = {
     "generaluser_gs": {
         "name": "GeneralUser GS",
         "filename": "GeneralUser-GS.sf2",
         "url": "https://raw.githubusercontent.com/mrbumpy409/GeneralUser-GS/main/GeneralUser-GS.sf2",
+        "sha256": "9575028c7a1f589f5770fccc8cff2734566af40cd26ed836944e9a5152688cfe",
         "license": "GeneralUser GS License v2.0",
     },
     "timgm6mb": {
         "name": "TimGM6mb",
         "filename": "TimGM6mb.sf2",
         "url": "https://raw.githubusercontent.com/craffel/pretty-midi/main/pretty_midi/TimGM6mb.sf2",
+        "sha256": "82475b91a76de15cb28a104707d3247ba932e228bada3f47bba63c6b31aaf7a1",
         "license": "GPL-2.0",
     },
     "musescore_general": {
         "name": "MuseScore General",
         "filename": "MuseScore_General.sf2",
         "url": "https://ftp.osuosl.org/pub/musescore/soundfont/MuseScore_General/MuseScore_General.sf2",
+        "sha256": "ee51d2c4b1525e70f19a45909c4fd7a2e26d91d115fa89dbf5a6bc413d8b9bf3",
         "license": "MIT",
     },
 }
 
 _SAFE_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,79}\Z")
+_MODEL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}\Z")
+
+
+def _validate_https_download_url(raw_url: str) -> str:
+    """Enforce HTTPS-only downloads against the SoundFont host allowlist with no downgrade."""
+    if not isinstance(raw_url, str) or not raw_url.strip():
+        raise BackendError("backend.unsafe_url", "Download URL is empty")
+    parsed = urllib.parse.urlparse(raw_url.strip())
+    if parsed.scheme != "https":
+        raise BackendError(
+            "backend.unsafe_url",
+            f"Download URL must use https:// (got {parsed.scheme or 'none'})",
+        )
+    if parsed.username or parsed.password:
+        raise BackendError("backend.unsafe_url", "Download URL must not contain credentials")
+    host = (parsed.hostname or "").lower()
+    if host not in ALLOWED_SOUNDFONT_HOSTS:
+        raise BackendError(
+            "backend.unsafe_url",
+            f"Download host {host!r} is not in the SoundFont allowlist",
+        )
+    return raw_url.strip()
+
+
+class _StrictHttpsRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        resolved = urllib.parse.urljoin(req.full_url, newurl)
+        _validate_https_download_url(resolved)
+        return super().redirect_request(req, fp, code, msg, headers, resolved)
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise BackendError(
+            "ace_step.redirect_forbidden",
+            f"ACE-Step loopback endpoint attempted forbidden HTTP {code} redirect",
+        )
+
+
+_SOUNDFONT_OPENER = urllib.request.build_opener(_StrictHttpsRedirectHandler())
+_LOOPBACK_OPENER = urllib.request.build_opener(_NoRedirectHandler())
 
 
 class BackendError(RuntimeError):
@@ -438,25 +496,93 @@ def _venv_python(venv_dir: Path) -> Path | None:
     return None
 
 
+@contextmanager
+def _backend_lock(app_dir: Path, backend: str):
+    """Acquire a cross-process per-backend exclusive lock (POSIX fcntl / Windows msvcrt)."""
+    rt = _runtime_dir(app_dir)
+    locks_dir = rt / "_locks"
+    locks_dir.mkdir(parents=True, exist_ok=True)
+    _assert_no_symlinks(rt, locks_dir, "backend locks dir")
+    lock_path = locks_dir / f"{backend}.lock"
+    if lock_path.is_symlink():
+        raise BackendError("backend.symlink_forbidden", f"Lock path {lock_path} must not be a symlink")
+    fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        if _fcntl is not None:
+            _fcntl.flock(fd, _fcntl.LOCK_EX)
+            try:
+                yield lock_path
+            finally:
+                _fcntl.flock(fd, _fcntl.LOCK_UN)
+        else:
+            import msvcrt
+
+            os.lseek(fd, 0, os.SEEK_SET)
+            msvcrt.locking(fd, msvcrt.LK_LOCK, 1)
+            try:
+                yield lock_path
+            finally:
+                os.lseek(fd, 0, os.SEEK_SET)
+                msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+    finally:
+        os.close(fd)
+
+
+def _scan_tree_no_symlinks(root: Path, label: str = "cloned repository") -> None:
+    """Reject any symbolic links anywhere under root."""
+    if root.is_symlink():
+        raise BackendError("backend.symlink_forbidden", f"{label} root must not be a symlink")
+    for current, dirnames, filenames in os.walk(root, followlinks=False):
+        cur_path = Path(current)
+        for name in (*dirnames, *filenames):
+            entry = cur_path / name
+            if entry.is_symlink():
+                raise BackendError(
+                    "backend.symlink_forbidden",
+                    f"{label} contains forbidden symbolic link: {entry.relative_to(root).as_posix()}",
+                )
+
+
+def _swap_dir_with_backup(target_dir: Path, staged_dir: Path) -> None:
+    """Atomically replace target_dir with staged_dir, restoring backup on swap failure."""
+    backup_dir: Path | None = None
+    if target_dir.exists():
+        backup_dir = target_dir.parent / f"{target_dir.name}_backup_{os.getpid()}_{time.time_ns()}"
+        target_dir.rename(backup_dir)
+    try:
+        staged_dir.rename(target_dir)
+    except Exception:
+        if backup_dir is not None and backup_dir.exists() and not target_dir.exists():
+            backup_dir.rename(target_dir)
+        raise
+    else:
+        if backup_dir is not None and backup_dir.exists():
+            shutil.rmtree(backup_dir, ignore_errors=True)
+
+
 def _probe_ace_http(base_url: str, timeout: float = 1.2) -> tuple[bool, str]:
-    """Quick read-only probe of a local loopback ACE-Step / Omni service."""
+    """Quick read-only probe of a local loopback ACE-Step / Omni service (no redirects)."""
     try:
         clean = validate_loopback_url(base_url)
     except BackendError as exc:
         return False, str(exc)
+    deadline = time.monotonic() + max(0.5, float(timeout) * 2.0)
     for path in ("/ace_step/state", "/health", "/v1/models", "/"):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return False, f"Probe timed out at {clean}"
         req = urllib.request.Request(
             f"{clean}{path}",
             method="GET",
-            headers={"User-Agent": "rocko-daw/0.4.0", "Accept": "application/json"},
+            headers={"User-Agent": "rocko-daw/0.4.1", "Accept": "application/json"},
         )
         try:
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
+            with _LOOPBACK_OPENER.open(req, timeout=min(timeout, remaining)) as resp:
                 if 200 <= resp.status < 300:
                     return True, f"HTTP {resp.status} at {clean}{path}"
+        except BackendError as exc:
+            return False, str(exc)
         except urllib.error.HTTPError as exc:
-            # 404/405 on one probe path still tells us an HTTP server is bound;
-            # keep probing the known routes before deciding.
             if exc.code in (401, 403):
                 return False, f"HTTP {exc.code} at {clean}{path}"
             continue
@@ -810,23 +936,24 @@ def backend_status(app_dir: Path, backend: str | None = None) -> dict:
 
 
 def _download_file(url: str, dest: Path, *, max_bytes: int, timeout_seconds: int) -> None:
-    if not url.startswith("https://"):
-        raise BackendError("backend.unsafe_url", "Download URL must use https://")
-    req = urllib.request.Request(url, headers={"User-Agent": "rocko-daw/0.4.0"})
+    clean_url = _validate_https_download_url(url)
+    req = urllib.request.Request(clean_url, headers={"User-Agent": "rocko-daw/0.4.1"})
     total = 0
     try:
-        with urllib.request.urlopen(req, timeout=timeout_seconds) as resp, dest.open("wb") as out:
-            while True:
-                chunk = resp.read(256 * 1024)
-                if not chunk:
-                    break
-                total += len(chunk)
-                if total > max_bytes:
-                    raise BackendError(
-                        "fluidsynth.download_too_large",
-                        f"Download exceeded maximum allowed size ({max_bytes} bytes)",
-                    )
-                out.write(chunk)
+        with _SOUNDFONT_OPENER.open(req, timeout=timeout_seconds) as resp:
+            _validate_https_download_url(resp.geturl())
+            with dest.open("wb") as out:
+                while True:
+                    chunk = resp.read(256 * 1024)
+                    if not chunk:
+                        break
+                    total += len(chunk)
+                    if total > max_bytes:
+                        raise BackendError(
+                            "fluidsynth.download_too_large",
+                            f"Download exceeded maximum allowed size ({max_bytes} bytes)",
+                        )
+                    out.write(chunk)
     except BackendError:
         raise
     except (urllib.error.URLError, TimeoutError, OSError) as exc:
@@ -855,9 +982,12 @@ def _install_fluidsynth(
     target_sf = sf_dir / spec["filename"]
     receipt_path = sf_dir / "install.json"
 
+    expected_sha = spec.get("sha256", "")
     if not force and target_sf.is_file() and not target_sf.is_symlink() and receipt_path.is_file():
         try:
             info = validate_sf2_file(target_sf)
+            if not expected_sha or not hmac.compare_digest(info["sha256"].lower(), expected_sha.lower()):
+                raise BackendError("fluidsynth.sha256_mismatch", "Cached SoundFont failed SHA-256 verification")
             st = detect_fluidsynth(app_dir)
             return {
                 "backend": "fluidsynth",
@@ -885,6 +1015,11 @@ def _install_fluidsynth(
             staging = Path(fh.name)
         _download_file(spec["url"], staging, max_bytes=MAX_SOUNDFONT_BYTES, timeout_seconds=timeout_seconds)
         info = validate_sf2_file(staging)
+        if not expected_sha or not hmac.compare_digest(info["sha256"].lower(), expected_sha.lower()):
+            raise BackendError(
+                "fluidsynth.sha256_mismatch",
+                f"Downloaded SoundFont {spec['filename']} failed pinned SHA-256 verification",
+            )
         staging.replace(target_sf)
         staging = None
     finally:
@@ -945,26 +1080,28 @@ def _install_overtone(app_dir: Path, *, force: bool = False, timeout_seconds: in
         }
 
     rt = _runtime_dir(app_dir)
+    rt.mkdir(parents=True, exist_ok=True)
     ot_dir = rt / "overtone"
-    src_dir = ot_dir / "src"
-    venv_dir = ot_dir / "venv"
-    cache_dir = ot_dir / "cache"
-    ot_dir.mkdir(parents=True, exist_ok=True)
-    _assert_no_symlinks(rt, ot_dir, "overtone dir")
-
-    env, tmp_dir = runtime_tmp_env(app_dir, extra_cache_dir=cache_dir)
-    pip_cache = tmp_dir / "pip-cache"
+    if ot_dir.is_symlink():
+        raise BackendError("backend.symlink_forbidden", "overtone dir must not be a symlink")
 
     git_bin = shutil.which("git")
     if not git_bin:
         raise BackendError("overtone.git_missing", "git CLI is required to install fakerybakery/overtone")
 
-    if force and src_dir.exists():
-        _assert_no_symlinks(ot_dir, src_dir, "overtone src")
-        shutil.rmtree(src_dir)
-    if not (src_dir / "pyproject.toml").is_file():
+    staging_dir = rt / f"overtone_staging_{os.getpid()}_{time.time_ns()}"
+    staged_src = staging_dir / "src"
+    staged_venv = staging_dir / "venv"
+    staged_cache = staging_dir / "cache"
+
+    try:
+        staging_dir.mkdir(parents=True, exist_ok=False)
+        env, tmp_dir = runtime_tmp_env(app_dir, extra_cache_dir=staged_cache)
+        env["GIT_TERMINAL_PROMPT"] = "0"
+        pip_cache = tmp_dir / "pip-cache"
+
         clone = subprocess.run(
-            [git_bin, "clone", "--depth", "1", OVERTONE_REPO_URL, str(src_dir)],
+            [git_bin, "clone", "-c", "core.symlinks=false", "--depth", "1", OVERTONE_REPO_URL, str(staged_src)],
             env=env,
             capture_output=True,
             text=True,
@@ -977,13 +1114,24 @@ def _install_overtone(app_dir: Path, *, force: bool = False, timeout_seconds: in
                 f"git clone failed ({clone.returncode}): {(clone.stderr or clone.stdout).strip()[:240]}",
             )
 
-    if force and venv_dir.exists():
-        _assert_no_symlinks(ot_dir, venv_dir, "overtone venv")
-        shutil.rmtree(venv_dir)
-    venv_py = _venv_python(venv_dir)
-    if venv_py is None:
+        commit = ""
+        rev_proc = subprocess.run(
+            [git_bin, "-C", str(staged_src), "rev-parse", "HEAD"],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+        )
+        if rev_proc.returncode == 0:
+            commit = rev_proc.stdout.strip()[:40]
+
+        _scan_tree_no_symlinks(staged_src, "overtone repository")
+
+        # Note: --system-site-packages is intentionally retained so Overtone can reuse
+        # preinstalled GPU PyTorch/CUDA wheels without duplicating multi-GB binaries.
         mk_venv = subprocess.run(
-            [sys.executable, "-m", "venv", "--system-site-packages", str(venv_dir)],
+            [sys.executable, "-m", "venv", "--system-site-packages", str(staged_venv)],
             env=env,
             capture_output=True,
             text=True,
@@ -995,65 +1143,77 @@ def _install_overtone(app_dir: Path, *, force: bool = False, timeout_seconds: in
                 "overtone.venv_failed",
                 f"venv creation failed ({mk_venv.returncode}): {(mk_venv.stderr or mk_venv.stdout).strip()[:240]}",
             )
-        venv_py = _venv_python(venv_dir)
-    if venv_py is None:
-        raise BackendError("overtone.venv_failed", "Isolated venv Python executable was not created")
+        staged_py = _venv_python(staged_venv)
+        if staged_py is None:
+            raise BackendError("overtone.venv_failed", "Isolated venv Python executable was not created")
 
-    pip_run = subprocess.run(
-        [str(venv_py), "-m", "pip", "install", "--cache-dir", str(pip_cache), "--prefer-binary", str(src_dir)],
-        env=env,
-        capture_output=True,
-        text=True,
-        timeout=timeout_seconds,
-        check=False,
-    )
-    if pip_run.returncode != 0:
-        raise BackendError(
-            "overtone.install_failed",
-            f"pip install overtone failed ({pip_run.returncode}): {(pip_run.stderr or pip_run.stdout).strip()[:260]}",
+        pip_run = subprocess.run(
+            [str(staged_py), "-m", "pip", "install", "--cache-dir", str(pip_cache), "--prefer-binary", str(staged_src)],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=timeout_seconds,
+            check=False,
         )
+        if pip_run.returncode != 0:
+            raise BackendError(
+                "overtone.install_failed",
+                f"pip install overtone failed ({pip_run.returncode}): {(pip_run.stderr or pip_run.stdout).strip()[:260]}",
+            )
 
-    verify = subprocess.run(
-        [str(venv_py), "-c", "import overtone; print(getattr(overtone, '__file__', 'ok'))"],
-        env=env,
-        capture_output=True,
-        text=True,
-        timeout=30,
-        check=False,
-    )
-    if verify.returncode != 0:
-        raise BackendError(
-            "overtone.verify_failed",
-            f"Overtone import check failed ({verify.returncode}): {(verify.stderr or verify.stdout).strip()[:240]}",
+        verify = subprocess.run(
+            [str(staged_py), "-c", "import overtone; print(getattr(overtone, '__file__', 'ok'))"],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
         )
+        if verify.returncode != 0:
+            raise BackendError(
+                "overtone.verify_failed",
+                f"Overtone import check failed ({verify.returncode}): {(verify.stderr or verify.stdout).strip()[:240]}",
+            )
 
-    cli_bin = _venv_bin(venv_dir, "overtone")
-    commit = ""
-    rev_proc = subprocess.run(
-        [git_bin, "-C", str(src_dir), "rev-parse", "HEAD"],
-        env=env,
-        capture_output=True,
-        text=True,
-        timeout=15,
-        check=False,
-    )
-    if rev_proc.returncode == 0:
-        commit = rev_proc.stdout.strip()[:40]
+        # Rewrite console script shebangs in staged venv from staging path to final canonical path before swap.
+        final_src = ot_dir / "src"
+        final_venv = ot_dir / "venv"
+        staged_py_rel = staged_py.relative_to(staging_dir)
+        final_py = ot_dir / staged_py_rel
+        staged_cli = _venv_bin(staged_venv, "overtone")
+        final_cli = (ot_dir / staged_cli.relative_to(staging_dir)) if staged_cli is not None else None
+        old_shebang = f"#!{staged_py}".encode("utf-8")
+        new_shebang = f"#!{final_py}".encode("utf-8")
+        for script_dir in (staged_venv / "bin", staged_venv / "Scripts"):
+            if script_dir.is_dir():
+                for item in script_dir.iterdir():
+                    if item.is_file() and not item.is_symlink():
+                        try:
+                            raw = item.read_bytes()
+                            if raw.startswith(old_shebang):
+                                item.write_bytes(new_shebang + raw[len(old_shebang):])
+                        except OSError:
+                            pass
 
-    receipt = {
-        "schema_version": 1,
-        "backend": "overtone",
-        "license": "Apache-2.0",
-        "upstream_url": OVERTONE_REPO_URL,
-        "src_dir": str(src_dir),
-        "venv_dir": str(venv_dir),
-        "venv_python": str(venv_py),
-        "cli_path": str(cli_bin) if cli_bin else "",
-        "commit": commit,
-        "verified": True,
-        "installed_at": _utc_now(),
-    }
-    _write_json_atomic(ot_dir / "install.json", receipt)
+        receipt = {
+            "schema_version": 1,
+            "backend": "overtone",
+            "license": "Apache-2.0",
+            "upstream_url": OVERTONE_REPO_URL,
+            "src_dir": str(final_src),
+            "venv_dir": str(final_venv),
+            "venv_python": str(final_py),
+            "cli_path": str(final_cli) if final_cli else "",
+            "commit": commit,
+            "verified": True,
+            "installed_at": _utc_now(),
+        }
+        _write_json_atomic(staging_dir / "install.json", receipt)
+        _swap_dir_with_backup(ot_dir, staging_dir)
+    finally:
+        if staging_dir.exists():
+            shutil.rmtree(staging_dir, ignore_errors=True)
+
     st = detect_overtone(app_dir)
     return {
         "backend": "overtone",
@@ -1135,13 +1295,14 @@ def backend_install(
         raise BackendError("backend.bad_field", "timeout_seconds must be an integer 10..600")
     assert_off_c_drive(app_dir, "app_dir")
 
-    if backend == "fluidsynth":
-        return _install_fluidsynth(
-            app_dir, preset=soundfont_preset, force=force, timeout_seconds=timeout_seconds
-        )
-    if backend == "overtone":
-        return _install_overtone(app_dir, force=force, timeout_seconds=timeout_seconds)
-    return _install_ace_step(app_dir, force=force)
+    with _backend_lock(app_dir, backend):
+        if backend == "fluidsynth":
+            return _install_fluidsynth(
+                app_dir, preset=soundfont_preset, force=force, timeout_seconds=timeout_seconds
+            )
+        if backend == "overtone":
+            return _install_overtone(app_dir, force=force, timeout_seconds=timeout_seconds)
+        return _install_ace_step(app_dir, force=force)
 
 
 def backend_remove(app_dir: Path, backend: str) -> dict:
@@ -1153,37 +1314,38 @@ def backend_remove(app_dir: Path, backend: str) -> dict:
         "overtone": "overtone",
         "ace_step": "ace_step",
     }
-    target = rt / sub_map[backend]
-    if target.is_symlink():
-        raise BackendError("backend.symlink_forbidden", f"Managed runtime path {target} must not be a symlink")
-    if not target.exists():
+    with _backend_lock(app_dir, backend):
+        target = rt / sub_map[backend]
+        if target.is_symlink():
+            raise BackendError("backend.symlink_forbidden", f"Managed runtime path {target} must not be a symlink")
+        if not target.exists():
+            after = backend_status(app_dir, backend)["backends"][0]
+            return {
+                "backend": backend,
+                "removed": False,
+                "removed_path": "",
+                "still_available": bool(after["installed"]),
+                "source_after": after["source"],
+                "details": (
+                    f"No app-managed {backend} runtime exists under data/runtime/. "
+                    + (f"Still available via {after['source']}." if after["installed"] else "")
+                ).strip(),
+            }
+
+        _assert_no_symlinks(rt, target, f"{backend} runtime dir")
+        shutil.rmtree(target)
         after = backend_status(app_dir, backend)["backends"][0]
         return {
             "backend": backend,
-            "removed": False,
-            "removed_path": "",
+            "removed": True,
+            "removed_path": str(target),
             "still_available": bool(after["installed"]),
             "source_after": after["source"],
             "details": (
-                f"No app-managed {backend} runtime exists under data/runtime/. "
-                + (f"Still available via {after['source']}." if after["installed"] else "")
-            ).strip(),
+                f"Removed app-managed {backend} runtime."
+                + (f" External {after['source']} installation remains untouched." if after["installed"] else "")
+            ),
         }
-
-    _assert_no_symlinks(rt, target, f"{backend} runtime dir")
-    shutil.rmtree(target)
-    after = backend_status(app_dir, backend)["backends"][0]
-    return {
-        "backend": backend,
-        "removed": True,
-        "removed_path": str(target),
-        "still_available": bool(after["installed"]),
-        "source_after": after["source"],
-        "details": (
-            f"Removed app-managed {backend} runtime."
-            + (f" External {after['source']} installation remains untouched." if after["installed"] else "")
-        ),
-    }
 
 
 def _sanitize_output_stem(raw: str | None, fallback: str) -> str:
@@ -1380,10 +1542,15 @@ def _try_ace_http_render(
     payload: dict,
     *,
     timeout_seconds: int,
+    deadline: float | None = None,
 ) -> tuple[bytes | None, str]:
     clean = validate_loopback_url(base_url)
     body = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+    end_time = deadline if deadline is not None else (time.monotonic() + timeout_seconds)
     for route in ("/infer/ace_generate", "/generate"):
+        remaining = end_time - time.monotonic()
+        if remaining <= 0:
+            raise BackendError("ace_step.timeout", f"ACE-Step render timed out after {timeout_seconds}s")
         endpoint = f"{clean}{route}"
         req = urllib.request.Request(
             endpoint,
@@ -1392,15 +1559,17 @@ def _try_ace_http_render(
             headers={
                 "Content-Type": "application/json",
                 "Accept": "application/json, audio/wav",
-                "User-Agent": "rocko-daw/0.4.0",
+                "User-Agent": "rocko-daw/0.4.1",
             },
         )
         try:
-            with urllib.request.urlopen(req, timeout=timeout_seconds) as resp:
+            with _LOOPBACK_OPENER.open(req, timeout=max(0.5, remaining)) as resp:
                 raw = resp.read(MAX_ACE_RESPONSE_BYTES + 1)
                 if len(raw) > MAX_ACE_RESPONSE_BYTES:
                     raise BackendError("ace_step.render_failed", "ACE-Step audio response exceeds 128 MiB limit")
                 return _extract_audio_bytes_from_http(resp, raw), endpoint
+        except BackendError:
+            raise
         except urllib.error.HTTPError as exc:
             if exc.code == 404:
                 continue
@@ -1418,7 +1587,13 @@ def _try_ace_http_render(
                 "ace_step.render_failed",
                 f"ACE-Step service returned HTTP {exc.code} at {endpoint}: {detail[:180]}",
             ) from None
-        except (urllib.error.URLError, TimeoutError, OSError):
+        except TimeoutError:
+            if time.monotonic() >= end_time:
+                raise BackendError("ace_step.timeout", f"ACE-Step render timed out after {timeout_seconds}s") from None
+            return None, endpoint
+        except (urllib.error.URLError, OSError):
+            if time.monotonic() >= end_time:
+                raise BackendError("ace_step.timeout", f"ACE-Step render timed out after {timeout_seconds}s") from None
             return None, endpoint
     return None, f"{clean}/infer/ace_generate"
 
@@ -1445,8 +1620,11 @@ def ace_flash_render(con: sqlite3.Connection, project: dict, args: dict, app_dir
     if seed is not None and (type(seed) is not int or not (0 <= seed <= 2**32 - 1)):
         raise BackendError("backend.bad_field", "seed must be an unsigned 32-bit integer")
     model = str(args.get("model") or "flash-q4").strip()
-    if not model or len(model) > 64 or any(c.isspace() for c in model):
-        raise BackendError("backend.bad_field", "model must be 1..64 non-whitespace characters")
+    if not _MODEL_RE.fullmatch(model):
+        raise BackendError(
+            "backend.bad_field",
+            "model must start with an alphanumeric character and contain 1..64 safe characters (A-Z, a-z, 0-9, '.', '_', '-')",
+        )
     timeout_s = args.get("timeout_seconds", 180)
     if type(timeout_s) is not int or not (10 <= timeout_s <= 600):
         raise BackendError("backend.bad_field", "timeout_seconds must be an integer 10..600")
@@ -1474,10 +1652,15 @@ def ace_flash_render(con: sqlite3.Connection, project: dict, args: dict, app_dir
     if seed is not None:
         payload["seed"] = seed
 
+    deadline = time.monotonic() + timeout_s
     try:
-        # 1. Try local loopback native ACE-Step / Omni service endpoints
+        # 1. Try local loopback native ACE-Step / Omni service endpoints within a single cumulative deadline
         for cand_url in _ace_candidate_urls(app_root):
-            audio_bytes, ep = _try_ace_http_render(cand_url, payload, timeout_seconds=timeout_s)
+            if time.monotonic() >= deadline:
+                raise BackendError("ace_step.timeout", f"ACE-Step render timed out after {timeout_s}s")
+            audio_bytes, ep = _try_ace_http_render(
+                cand_url, payload, timeout_seconds=timeout_s, deadline=deadline
+            )
             if audio_bytes is not None:
                 staging.write_bytes(audio_bytes)
                 source_used = "local_service"
@@ -1489,18 +1672,22 @@ def ace_flash_render(con: sqlite3.Connection, project: dict, args: dict, app_dir
             rt_cli = ace_flash.detect_runtime(app_root)
             cli_bin = str(rt_cli.get("binary") or "")
             if cli_bin:
-                cmd = [cli_bin, "run", prompt, "--model", model, "-o", str(staging)]
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise BackendError("ace_step.timeout", f"acemusic timed out after {timeout_s}s")
+                cmd = [cli_bin, "run", "--model", model, "-o", str(staging)]
                 if lyrics:
                     lyrics_tmp = tmp_dir / f"ace-lyrics-{os.getpid()}-{time.time_ns()}.txt"
                     lyrics_tmp.write_text(lyrics, encoding="utf-8")
                     cmd.extend(["--lyrics-file", str(lyrics_tmp)])
+                cmd.extend(["--", prompt])
                 try:
                     proc = subprocess.run(
                         cmd,
                         env=env,
                         capture_output=True,
                         text=True,
-                        timeout=timeout_s,
+                        timeout=max(1.0, remaining),
                         check=False,
                     )
                 except subprocess.TimeoutExpired:

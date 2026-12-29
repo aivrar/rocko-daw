@@ -8,7 +8,7 @@ PPQ = 480
 
 
 def _vlq_encode(value: int) -> bytes:
-    value = max(0, int(value))
+    value = min(max(0, int(value)), 0x0FFFFFFF)
     chunks = [value & 0x7F]
     value >>= 7
     while value:

@@ -273,7 +273,7 @@ export function wireLabs({ getProject, getTrack, api, reload }) {
           const args = { backend: b.backend, accept_license: true };
           if (b.backend === 'fluidsynth') args.soundfont_preset = selectedSoundfontPreset;
           if (b.managed) args.force = true;
-          const res = await api('backend_install', args);
+          const res = await api('backend_install', args, { timeoutMs: 600000 });
           statusOut.textContent = `${b.name}: ${res.details || 'Installed.'}`;
           await refreshEngines();
         } catch (err) {
@@ -361,7 +361,7 @@ export function wireLabs({ getProject, getTrack, api, reload }) {
     $('btn-ot-enhance').disabled = true;
     out.textContent = 'Enhancing WAV to 48 kHz with Overtone…';
     try {
-      const res = await api('overtone_enhance', payload);
+      const res = await api('overtone_enhance', payload, { timeoutMs: 600000 });
       out.textContent = [
         `Enhanced WAV saved: ${res.relative_path}`,
         `Format: ${res.sample_rate.toLocaleString()} Hz · ${res.channels}ch · ${res.duration_s}s · ${res.bytes.toLocaleString()} bytes`,
@@ -402,7 +402,7 @@ export function wireLabs({ getProject, getTrack, api, reload }) {
     $('btn-ace-render').disabled = true;
     out.textContent = 'Submitting live render to local ACE-Step 1.5 service…';
     try {
-      const res = await api('ace_flash_render', payload);
+      const res = await api('ace_flash_render', payload, { timeoutMs: 600000 });
       setLastWav(res.relative_path);
       out.textContent = [
         `Imported ACE-Step clip: ${res.relative_path}`,

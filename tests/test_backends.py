@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import base64
+import hashlib
 from http.server import BaseHTTPRequestHandler, HTTPServer
 import io
 import json
@@ -114,15 +115,24 @@ class BackendsV04Tests(unittest.TestCase):
         self.assertEqual(bad["error"]["code"], "fluidsynth.invalid_soundfont")
         self.assertFalse((self.app / "data" / "runtime" / "soundfonts" / "GeneralUser-GS.sf2").exists())
 
-        # 2. Valid RIFF+sfbk SoundFont installs cleanly under data/runtime/soundfonts/
+        # 2. Valid RIFF+sfbk SoundFont with matching pinned SHA-256 installs cleanly under data/runtime/soundfonts/
         sf2_bytes = _make_sf2_bytes()
+        sf2_sha = hashlib.sha256(sf2_bytes).hexdigest()
 
         def fake_good_download(url, dest, *, max_bytes, timeout_seconds):
             self.assertTrue(url.startswith("https://"))
             self.assertFalse(backends.is_c_drive_path(dest))
             dest.write_bytes(sf2_bytes)
 
+        # 2a. Mismatched SHA-256 against pinned digest must be rejected (DAW-03)
+        with patch.object(backends, "_download_file", side_effect=fake_good_download):
+            mismatch = call(self.ctx, "backend_install", backend="fluidsynth", accept_license=True)
+        self.assertFalse(mismatch["ok"])
+        self.assertEqual(mismatch["error"]["code"], "fluidsynth.sha256_mismatch")
+        self.assertFalse((self.app / "data" / "runtime" / "soundfonts" / "GeneralUser-GS.sf2").exists())
+
         with (
+            patch.dict(backends.SOUNDFONT_PRESETS["generaluser_gs"], {"sha256": sf2_sha}),
             patch.object(backends, "_download_file", side_effect=fake_good_download),
             patch.object(backends.shutil, "which", lambda name: "/usr/bin/fluidsynth" if name == "fluidsynth" else None),
         ):
@@ -185,9 +195,7 @@ class BackendsV04Tests(unittest.TestCase):
         pack_dir = self.tmp / "optional_ecosystem_packs" / "audio.overtone"
         bin_dir = pack_dir / "bin"
         bin_dir.mkdir(parents=True)
-        cli = bin_dir / "overtone"
-        cli.write_text(
-            f"#!{sys.executable}\n"
+        runner_body = (
             "import sys, struct, wave\n"
             "in_p, out_p = sys.argv[1], sys.argv[2]\n"
             "with wave.open(in_p, 'rb') as r:\n"
@@ -196,14 +204,25 @@ class BackendsV04Tests(unittest.TestCase):
             "    w.setnchannels(2)\n"
             "    w.setsampwidth(2)\n"
             "    w.setframerate(48000)\n"
-            "    w.writeframes(struct.pack('<' + 'h' * 4800, *([900, -900] * 2400)))\n",
-            encoding="utf-8",
+            "    w.writeframes(struct.pack('<' + 'h' * 4800, *([900, -900] * 2400)))\n"
         )
-        cli.chmod(cli.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
-        (pack_dir / "install.json").write_text(
-            json.dumps({"schema_version": 1, "pack_id": "audio.overtone", "payload": "bin/overtone"}),
-            encoding="utf-8",
-        )
+        if os.name == "nt":
+            runner_py = bin_dir / "overtone_runner.py"
+            runner_py.write_text(runner_body, encoding="utf-8")
+            cli = bin_dir / "overtone.cmd"
+            cli.write_text(f'@"{sys.executable}" "{runner_py}" %*\r\n', encoding="utf-8")
+            pack_receipt = {
+                "schema_version": 1,
+                "pack_id": "audio.overtone",
+                "payload": "bin/overtone.cmd",
+                "cli_path": str(cli),
+            }
+        else:
+            cli = bin_dir / "overtone"
+            cli.write_text(f"#!{sys.executable}\n{runner_body}", encoding="utf-8")
+            cli.chmod(cli.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+            pack_receipt = {"schema_version": 1, "pack_id": "audio.overtone", "payload": "bin/overtone"}
+        (pack_dir / "install.json").write_text(json.dumps(pack_receipt), encoding="utf-8")
 
         # Auto-detection must discover Core pack via ROCKO_STATE_ROOT and via default parent.parent.parent!
         for env_override in ({"ROCKO_STATE_ROOT": str(self.tmp)}, {"ROCKO_STATE_ROOT": ""}):
@@ -420,10 +439,225 @@ class BackendsV04Tests(unittest.TestCase):
         renders = self.app / "data" / "renders"
         renders.mkdir(parents=True, exist_ok=True)
         link = renders / "link.wav"
-        link.symlink_to(outside)
-        r_link = call(self.ctx, "overtone_enhance", project_id=self.pid, input_wav_path="data/renders/link.wav")
-        self.assertFalse(r_link["ok"])
-        self.assertEqual(r_link["error"]["code"], "backend.symlink_forbidden")
+        try:
+            link.symlink_to(outside)
+        except OSError:
+            if os.name != "nt":
+                raise
+        else:
+            r_link = call(self.ctx, "overtone_enhance", project_id=self.pid, input_wav_path="data/renders/link.wav")
+            self.assertFalse(r_link["ok"])
+            self.assertEqual(r_link["error"]["code"], "backend.symlink_forbidden")
+
+    def test_daw02_cli_argument_injection_and_model_flag_rejected(self):
+        # Leading '-' on model must be rejected
+        bad_model = call(
+            self.ctx,
+            "ace_flash_render",
+            project_id=self.pid,
+            prompt="chill lofi beat",
+            model="--evil-flag",
+        )
+        self.assertFalse(bad_model["ok"])
+        self.assertEqual(bad_model["error"]["code"], "backend.bad_field")
+
+        # acemusic CLI invocation must place '--' before prompt even when prompt starts with '-'
+        seen_cmds = []
+
+        def fake_cli_run(cmd, **kwargs):
+            seen_cmds.append(list(cmd))
+            out_idx = cmd.index("-o") + 1
+            Path(cmd[out_idx]).write_bytes(_make_wav_bytes(48000, 2, 2400))
+
+            class P:
+                returncode = 0
+                stdout = "ok"
+                stderr = ""
+
+            return P()
+
+        with (
+            patch.object(backends.ace_flash, "detect_runtime", lambda app: {"detected": True, "source": "path", "binary": "/usr/bin/acemusic"}),
+            patch.object(backends.subprocess, "run", side_effect=fake_cli_run),
+        ):
+            res = call(
+                self.ctx,
+                "ace_flash_render",
+                project_id=self.pid,
+                prompt="--output=/tmp/escape.wav synthwave",
+                model="flash-q4",
+            )
+        self.assertTrue(res["ok"], res)
+        self.assertEqual(len(seen_cmds), 1)
+        cmd = seen_cmds[0]
+        sep_idx = cmd.index("--")
+        self.assertEqual(cmd[sep_idx + 1], "--output=/tmp/escape.wav synthwave")
+        self.assertLess(cmd.index("--model"), sep_idx)
+        self.assertLess(cmd.index("-o"), sep_idx)
+
+        # ace_flash_plan also places '--' before description
+        plan_res = call(
+            self.ctx,
+            "ace_flash_plan",
+            project_id=self.pid,
+            description="--output=/tmp/evil.flac dark techno",
+        )
+        self.assertTrue(plan_res["ok"], plan_res)
+        self.assertIn(" -- ", plan_res["cli_command"])
+
+    def test_daw03_04_redirect_policies_and_loopback_deadline(self):
+        # DAW-03: Strict HTTPS redirect handler blocks HTTP downgrade and non-allowlisted hosts
+        handler = backends._StrictHttpsRedirectHandler()
+        req = backends.urllib.request.Request("https://raw.githubusercontent.com/a/b.sf2")
+        with self.assertRaises(backends.BackendError) as exc_http:
+            handler.redirect_request(req, None, 302, "Found", {}, "http://raw.githubusercontent.com/a/b.sf2")
+        self.assertEqual(exc_http.exception.code, "backend.unsafe_url")
+
+        with self.assertRaises(backends.BackendError) as exc_host:
+            handler.redirect_request(req, None, 302, "Found", {}, "https://evil.example.com/a/b.sf2")
+        self.assertEqual(exc_host.exception.code, "backend.unsafe_url")
+
+        # DAW-04: Loopback ACE-Step endpoints block 302 redirects (SSRF protection)
+        class RedirectHandler(BaseHTTPRequestHandler):
+            def log_message(self, fmt, *args):
+                return
+
+            def do_GET(self):
+                self.send_response(302)
+                self.send_header("Location", "http://169.254.169.254/latest/meta-data/")
+                self.end_headers()
+
+            def do_POST(self):
+                self.send_response(307)
+                self.send_header("Location", "http://169.254.169.254/latest/meta-data/")
+                self.end_headers()
+
+        srv = HTTPServer(("127.0.0.1", 0), RedirectHandler)
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            url = f"http://127.0.0.1:{srv.server_address[1]}"
+            ok, msg = backends._probe_ace_http(url, timeout=1.0)
+            self.assertFalse(ok)
+            self.assertIn("redirect", msg.lower())
+
+            with patch.dict(os.environ, {"ROCKO_ACE_URL": url}, clear=False):
+                res = call(self.ctx, "ace_flash_render", project_id=self.pid, prompt="Ambient pad")
+            self.assertFalse(res["ok"])
+            self.assertEqual(res["error"]["code"], "ace_step.redirect_forbidden")
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+        # DAW-04: Expired cumulative deadline raises ace_step.timeout immediately
+        with self.assertRaises(backends.BackendError) as exc_to:
+            backends._try_ace_http_render(
+                f"http://127.0.0.1:{self.closed_port}",
+                {"prompt": "test"},
+                timeout_seconds=10,
+                deadline=backends.time.monotonic() - 1.0,
+            )
+        self.assertEqual(exc_to.exception.code, "ace_step.timeout")
+
+    def test_daw05_overtone_staging_atomic_rollback_and_symlink_scan(self):
+        # Seed an existing live overtone install
+        ot_dir = self.app / "data" / "runtime" / "overtone"
+        (ot_dir / "bin").mkdir(parents=True)
+        (ot_dir / "bin" / "overtone").write_text("#!/bin/sh\n", encoding="utf-8")
+        sentinel = ot_dir / "sentinel.txt"
+        sentinel.write_text("KEEP_ME", encoding="utf-8")
+        (ot_dir / "install.json").write_text(
+            json.dumps({"schema_version": 1, "backend": "overtone", "cli_path": str(ot_dir / "bin" / "overtone")}),
+            encoding="utf-8",
+        )
+
+        # Force reinstall where pip install fails: live install + sentinel must remain intact!
+        def failing_pip_run(cmd, *, env=None, **kwargs):
+            if "clone" in cmd:
+                src_dir = Path(cmd[-1])
+                src_dir.mkdir(parents=True, exist_ok=True)
+                (src_dir / "pyproject.toml").write_text("[project]\nname='overtone'\n", encoding="utf-8")
+                return type("P", (), {"returncode": 0, "stdout": "", "stderr": ""})()
+            if "-m" in cmd and "venv" in cmd:
+                vdir = Path(cmd[-1])
+                (vdir / "bin").mkdir(parents=True, exist_ok=True)
+                (vdir / "bin" / "python").write_text("#!/bin/sh\n", encoding="utf-8")
+                return type("P", (), {"returncode": 0, "stdout": "", "stderr": ""})()
+            if "-m" in cmd and "pip" in cmd:
+                return type("P", (), {"returncode": 1, "stdout": "", "stderr": "network failure"})()
+            return type("P", (), {"returncode": 0, "stdout": "abc123", "stderr": ""})()
+
+        with (
+            patch.object(backends.shutil, "which", lambda name: "/usr/bin/git" if name == "git" else None),
+            patch.object(backends.subprocess, "run", side_effect=failing_pip_run),
+        ):
+            fail_res = call(self.ctx, "backend_install", backend="overtone", accept_license=True, force=True)
+        self.assertFalse(fail_res["ok"])
+        self.assertEqual(fail_res["error"]["code"], "overtone.install_failed")
+        self.assertTrue(sentinel.is_file())
+        self.assertEqual(sentinel.read_text(encoding="utf-8"), "KEEP_ME")
+        # No leftover staging directories
+        leftovers = list((self.app / "data" / "runtime").glob("overtone_staging_*"))
+        self.assertEqual(leftovers, [])
+
+    def test_daw06_12_midi_import_note_cap_and_clean_mit_license(self):
+        # DAW-06: midi_import caps note count at MAX_IMPORT_NOTES
+        tr_res = call(
+            self.ctx,
+            "project_edit",
+            project_id=self.pid,
+            expected_revision=self.rev,
+            request_id="add-t1",
+            edits=[{
+                "op": "put",
+                "section": "tracks",
+                "id": "t-1",
+                "record": json.dumps({"id": "t-1", "name": "Lead", "kind": "midi"}),
+            }],
+        )
+        self.assertTrue(tr_res["ok"], tr_res)
+        rev2 = tr_res["revision"]
+
+        # Reject boolean expected_revision (DAW-07)
+        bool_res = call(
+            self.ctx,
+            "midi_import",
+            project_id=self.pid,
+            track_id="t-1",
+            request_id="bool-rev",
+            expected_revision=True,
+            offset=0,
+            base64=base64.b64encode(b"MThd").decode(),
+            done=True,
+        )
+        self.assertFalse(bool_res["ok"])
+        self.assertEqual(bool_res["error"]["code"], "daw.bad_field")
+
+        # Reject > MAX_IMPORT_NOTES notes cleanly with daw.too_large
+        huge_notes = [
+            {"pitch": 60, "start_tick": i * 10, "length_ticks": 10, "velocity": 80}
+            for i in range(main.MAX_IMPORT_NOTES + 1)
+        ]
+        with patch.object(main.midi_io, "parse", return_value=huge_notes):
+            too_many = call(
+                self.ctx,
+                "midi_import",
+                project_id=self.pid,
+                track_id="t-1",
+                request_id="too-many-notes",
+                expected_revision=rev2,
+                offset=0,
+                base64=base64.b64encode(b"MThd").decode(),
+                done=True,
+            )
+        self.assertFalse(too_many["ok"])
+        self.assertEqual(too_many["error"]["code"], "daw.too_large")
+
+        # DAW-12: LICENSE must be pure MIT with no leaked scratch notes
+        lic = (ROOT / "LICENSE").read_text(encoding="utf-8")
+        self.assertIn("MIT License", lic)
+        self.assertNotIn("```", lic)
+        self.assertNotIn("UNVERIFIED", lic)
 
 
 if __name__ == "__main__":

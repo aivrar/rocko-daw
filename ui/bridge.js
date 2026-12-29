@@ -5,6 +5,7 @@ const MAX_IN_FLIGHT = 4;
 const MAX_RATE_RETRIES = 2;
 const MAX_READY_RETRIES = 10;
 const INVOKE_TIMEOUT_MS = 75000;
+const MAX_INVOKE_TIMEOUT_MS = 600000;
 const encoder = typeof TextEncoder === 'function' ? new TextEncoder() : null;
 
 function byteLength(obj) {
@@ -119,7 +120,7 @@ export function connect(
         inFlight.delete(requestId);
         active.entry.reject(makeError('bridge.timeout', 'Host invoke timed out', false));
         pump();
-      }, INVOKE_TIMEOUT_MS);
+      }, entry.timeoutMs || INVOKE_TIMEOUT_MS);
       timer.unref?.();
       inFlight.set(requestId, { entry, timer });
       post(msg);
@@ -225,10 +226,14 @@ export function connect(
     applyMode();
   }
 
-  function invoke(tool, invokeArguments = {}) {
+  function invoke(tool, invokeArguments = {}, options = {}) {
     if (disposed) {
       return Promise.reject(makeError('bridge.disposed', 'Bridge has been disposed', false));
     }
+    const rawTimeout = options && typeof options === 'object' ? Number(options.timeoutMs) : NaN;
+    const timeoutMs = Number.isFinite(rawTimeout) && rawTimeout > 0
+      ? Math.min(MAX_INVOKE_TIMEOUT_MS, Math.max(1000, Math.floor(rawTimeout)))
+      : INVOKE_TIMEOUT_MS;
     let preSize;
     try {
       preSize = byteLength({
@@ -248,7 +253,7 @@ export function connect(
       return Promise.reject(makeError('bridge.too_large', `Message exceeds ${MAX_BYTES} bytes`, false));
     }
     return new Promise((resolve, reject) => {
-      queue.push({ tool, invokeArguments, resolve, reject, retries: 0 });
+      queue.push({ tool, invokeArguments, timeoutMs, resolve, reject, retries: 0 });
       pump();
     });
   }

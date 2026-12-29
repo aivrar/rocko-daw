@@ -19,6 +19,8 @@ import fx  # noqa: E402
 import sfx  # noqa: E402
 
 SECTIONS = ("meta", "tracks", "clips", "notes", "audio_refs")
+MAX_IMPORT_NOTES = 4000
+MAX_EDITS_PER_CALL = 250
 WRITES = frozenset({
     "project_create", "project_edit", "midi_import", "midi_render", "pack_set",
     "sfx_generate", "fx_chain_set",
@@ -179,6 +181,8 @@ def project_edit(con: sqlite3.Connection, a: dict) -> dict:
     edits = a.get("edits")
     if not isinstance(edits, list):
         raise DawError("daw.bad_field", "edits must be a list")
+    if len(edits) > MAX_EDITS_PER_CALL:
+        raise DawError("daw.bad_field", f"edits exceeds {MAX_EDITS_PER_CALL} items per call")
 
     with db.tx(con):
         replay = con.execute(
@@ -194,8 +198,12 @@ def project_edit(con: sqlite3.Connection, a: dict) -> dict:
                 f"Revision conflict: expected {exp}, current is {rev}",
                 current_revision=rev,
             )
+        cur_name = row["name"]
+        cur_bpm = int(row["bpm"])
         applied = 0
         for ed in edits:
+            if not isinstance(ed, dict):
+                raise DawError("daw.bad_field", "Each edit entry must be an object")
             op = ed.get("op")
             sec = ed.get("section")
             rid = str(ed.get("id") or "").strip()
@@ -204,16 +212,36 @@ def project_edit(con: sqlite3.Connection, a: dict) -> dict:
             if sec == "meta":
                 if op != "put":
                     raise DawError("daw.bad_field", "Cannot delete meta")
-                rec = json.loads(ed.get("record") or "{}")
-                new_name = str(rec.get("name") or row["name"]).strip()[:120]
-                new_bpm = int(rec.get("bpm") or row["bpm"])
+                try:
+                    rec = json.loads(ed.get("record") or "{}")
+                except (ValueError, TypeError):
+                    raise DawError("daw.bad_field", "Invalid JSON in meta record") from None
+                if not isinstance(rec, dict):
+                    raise DawError("daw.bad_field", "record must be JSON object")
+                if "name" in rec and rec["name"] is not None:
+                    new_name = str(rec["name"]).strip()[:120]
+                    if not new_name:
+                        raise DawError("daw.bad_field", "name must be 1..120 characters")
+                else:
+                    new_name = cur_name
+                if "bpm" in rec and rec["bpm"] is not None:
+                    raw_bpm = rec["bpm"]
+                    if isinstance(raw_bpm, bool) or not isinstance(raw_bpm, int):
+                        raise DawError("daw.bad_field", "bpm must be an integer 20..320")
+                    new_bpm = raw_bpm
+                else:
+                    new_bpm = cur_bpm
                 if not 20 <= new_bpm <= 320:
                     raise DawError("daw.bad_field", "bpm out of range 20..320")
+                cur_name, cur_bpm = new_name, new_bpm
                 con.execute(
-                    "UPDATE daw_projects SET name=?, bpm=? WHERE id=?", (new_name, new_bpm, pid)
+                    "UPDATE daw_projects SET name=?, bpm=? WHERE id=?", (cur_name, cur_bpm, pid)
                 )
             elif op == "put":
-                rec = json.loads(ed.get("record") or "{}")
+                try:
+                    rec = json.loads(ed.get("record") or "{}")
+                except (ValueError, TypeError):
+                    raise DawError("daw.bad_field", "Invalid JSON in edit record") from None
                 if not isinstance(rec, dict):
                     raise DawError("daw.bad_field", "record must be JSON object")
                 rec["id"] = rid
@@ -314,6 +342,8 @@ def midi_import(con: sqlite3.Connection, a: dict) -> dict:
     done = bool(a.get("done"))
     if not req_id or not track_id:
         raise DawError("daw.bad_field", "request_id and track_id are required")
+    if isinstance(exp, bool) or not isinstance(exp, int) or exp < 1:
+        raise DawError("daw.bad_field", "expected_revision must be >= 1")
     if type(off) is not int or off < 0:
         raise DawError("daw.bad_field", "offset must be a non-negative integer")
     try:
@@ -366,7 +396,15 @@ def midi_import(con: sqlite3.Connection, a: dict) -> dict:
                 "DELETE FROM daw_midi_uploads WHERE project_id=? AND track_id=?",
                 (pid, track_id),
             )
-            notes = midi_io.parse(buf)
+            try:
+                notes = midi_io.parse(buf)
+            except ValueError as exc:
+                raise DawError("daw.bad_field", f"Invalid MIDI file: {exc}") from None
+            if len(notes) > MAX_IMPORT_NOTES:
+                raise DawError(
+                    "daw.too_large",
+                    f"MIDI import exceeds {MAX_IMPORT_NOTES} note limit ({len(notes)} notes)",
+                )
             clip_id = "clip-" + uuid.uuid4().hex[:10]
             max_end = max((n["start_tick"] + n["length_ticks"] for n in notes), default=1920)
             clip = {
@@ -505,14 +543,16 @@ def _packs(tool: str, a: dict, ctx: dict, con: sqlite3.Connection) -> dict:
         raise DawError("daw.packs_missing", "src/packs.py is not installed")
     if tool != "pack_set":
         res = packs.handle(tool, a, ctx, con)
+        if isinstance(res, dict) and res.get("ok") is False:
+            err = res.get("error") or {}
+            raise DawError(str(err.get("code") or "pack.error"), str(err.get("message") or "Pack error"))
     else:
         with db.tx(con):
             res = packs.handle(tool, a, ctx, con)
-            if not isinstance(res, dict) or res.get("ok") is not False:
-                db.bump(con, "packs", time.time_ns())
-    if isinstance(res, dict) and res.get("ok") is False:
-        err = res.get("error") or {}
-        raise DawError(str(err.get("code") or "pack.error"), str(err.get("message") or "Pack error"))
+            if isinstance(res, dict) and res.get("ok") is False:
+                err = res.get("error") or {}
+                raise DawError(str(err.get("code") or "pack.error"), str(err.get("message") or "Pack error"))
+            db.bump(con, "packs", time.time_ns())
     return {k: v for k, v in res.items() if k != "ok"} if isinstance(res, dict) else {}
 
 

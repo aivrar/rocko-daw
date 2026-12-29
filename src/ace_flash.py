@@ -110,7 +110,6 @@ def build_plan(project: dict, args: dict, app_folder: Path) -> dict:
     cmd_parts = [
         "acemusic",
         "run",
-        description,
         "--model",
         variant,
         "-o",
@@ -118,6 +117,7 @@ def build_plan(project: dict, args: dict, app_folder: Path) -> dict:
     ]
     if lyrics:
         cmd_parts.extend(["--lyrics-file", f"data/renders/{safe_name}_{tag}_lyrics.txt"])
+    cmd_parts.extend(["--", description])
 
     rt = detect_runtime(app_folder)
     storage_hint = str(app_folder / "data" / "runtime" / "ace-music-v1-flash")

@@ -33,10 +33,10 @@ function enqueueEdit(fn) {
 }
 
 async function applyProjectEdits(prefix, buildEdits) {
-  if (!currentProject) return;
+  if (!currentProject) return false;
   for (let attempt = 0; attempt < 2; attempt += 1) {
     const edits = buildEdits();
-    if (!edits || !edits.length) return;
+    if (!edits || !edits.length) return true;
     try {
       await api('project_edit', {
         project_id: currentProject.id,
@@ -45,16 +45,17 @@ async function applyProjectEdits(prefix, buildEdits) {
         edits,
       });
       await loadProject(currentProject.id);
-      return;
+      return true;
     } catch (err) {
       if (attempt === 0 && (err.code === 'daw.revision_conflict' || /revision/i.test(err.message || ''))) {
         await loadProject(currentProject.id);
         continue;
       }
       showBanner(err.message, true);
-      return;
+      return false;
     }
   }
+  return false;
 }
 
 function showBanner(msg, danger = false) {
@@ -88,8 +89,8 @@ function formatBarBeat(step) {
   return `${String(bar).padStart(2, '0')}:${beat}.${sub}`;
 }
 
-async function api(tool, args = {}) {
-  const raw = await host.invoke(tool, args);
+async function api(tool, args = {}, options = {}) {
+  const raw = await host.invoke(tool, args, options);
   const res =
     raw && typeof raw === 'object' && raw.result && typeof raw.result === 'object' && !Array.isArray(raw.result)
       ? raw.result
@@ -703,10 +704,14 @@ function wireEvents() {
   $('btn-open-fx-inline').addEventListener('click', () => $('btn-fx').click());
 
   $('btn-new-proj').addEventListener('click', async () => {
-    const name = `Session ${projects.length + 1}`;
-    const c = await api('project_create', { name, bpm: 128 });
-    await refreshProjects(c.project_id);
-    await seedDefaultTrackIfEmpty();
+    try {
+      const name = `Session ${projects.length + 1}`;
+      const c = await api('project_create', { name, bpm: 128 });
+      await refreshProjects(c.project_id);
+      await seedDefaultTrackIfEmpty();
+    } catch (err) {
+      showBanner(err.message, true);
+    }
   });
 
   $('bpm-input').addEventListener('change', async () => {
@@ -797,29 +802,55 @@ function wireEvents() {
   });
 
   $('btn-clear-track').addEventListener('click', async () => {
-    const tClips = new Set(clips.filter((c) => c.track_id === selectedTrackId).map((c) => c.id));
-    const edits = notes.filter((n) => tClips.has(n.clip_id)).map((n) => ({ op: 'delete', section: 'notes', id: n.id }));
-    if (!edits.length) return;
-    await enqueueEdit(() => applyProjectEdits('clr', () => edits));
+    await enqueueEdit(async () => {
+      const CHUNK_SIZE = 200;
+      while (currentProject) {
+        const tClips = new Set(clips.filter((c) => c.track_id === selectedTrackId).map((c) => c.id));
+        const ids = notes.filter((n) => tClips.has(n.clip_id)).map((n) => n.id);
+        if (!ids.length) break;
+        const batchIds = new Set(ids.slice(0, CHUNK_SIZE));
+        const ok = await applyProjectEdits('clr', () => {
+          const curClips = new Set(clips.filter((c) => c.track_id === selectedTrackId).map((c) => c.id));
+          return notes
+            .filter((n) => curClips.has(n.clip_id) && batchIds.has(n.id))
+            .slice(0, CHUNK_SIZE)
+            .map((n) => ({ op: 'delete', section: 'notes', id: n.id }));
+        });
+        if (!ok) break;
+      }
+    });
   });
 
   $('btn-export').addEventListener('click', async () => {
-    const chunks = [];
-    let off = 0;
-    while (true) {
-      const r = await api('midi_export', { project_id: currentProject.id, offset: off });
-      chunks.push(Uint8Array.from(atob(r.base64), (c) => c.charCodeAt(0)));
-      off = r.next_offset;
-      if (r.done) break;
+    if (!currentProject) return;
+    try {
+      const chunks = [];
+      let off = 0;
+      let expectedRev = null;
+      while (true) {
+        const r = await api('midi_export', { project_id: currentProject.id, offset: off });
+        if (expectedRev === null) expectedRev = r.revision;
+        else if (r.revision !== expectedRev) {
+          throw new Error('Project changed during MIDI export; retry export.');
+        }
+        chunks.push(Uint8Array.from(atob(r.base64), (c) => c.charCodeAt(0)));
+        if (r.done) break;
+        if (!(r.next_offset > off)) {
+          throw new Error('MIDI export stalled at repeated offset.');
+        }
+        off = r.next_offset;
+      }
+      const blob = new Blob(chunks, { type: 'audio/midi' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `${currentProject.name.replace(/[^a-z0-9_-]+/gi, '_')}.mid`;
+      a.click();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+      showBanner(`Exported Standard MIDI File (${blob.size} bytes).`);
+    } catch (err) {
+      showBanner(err.message, true);
     }
-    const blob = new Blob(chunks, { type: 'audio/midi' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = `${currentProject.name.replace(/[^a-z0-9_-]+/gi, '_')}.mid`;
-    a.click();
-    setTimeout(() => URL.revokeObjectURL(url), 1000);
-    showBanner(`Exported Standard MIDI File (${blob.size} bytes).`);
   });
 
   $('btn-render').addEventListener('click', async () => {
