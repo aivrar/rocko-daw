@@ -8,7 +8,9 @@ import math
 import os
 from pathlib import Path
 import shutil
+import stat
 import subprocess
+import uuid
 import wave
 
 SAMPLE_RATE = 44100
@@ -21,6 +23,46 @@ class RenderError(RuntimeError):
     def __init__(self, code: str, message: str):
         super().__init__(message)
         self.code = code
+
+
+def _is_symlink_or_junction(path: Path) -> bool:
+    junction_tag = getattr(stat, "IO_REPARSE_TAG_MOUNT_POINT", None)
+    try:
+        info = path.lstat()
+    except OSError:
+        return False
+    if stat.S_ISLNK(info.st_mode):
+        return True
+    if junction_tag and getattr(info, "st_reparse_tag", 0) == junction_tag:
+        return True
+    return False
+
+
+def _prepare_renders_dir(app_dir: Path) -> Path:
+    app_root = app_dir.resolve()
+    data_dir = app_dir / "data"
+    if _is_symlink_or_junction(data_dir):
+        raise RenderError("render.symlink_forbidden", "data directory must not be a symlink")
+    renders_dir = data_dir / "renders"
+    if _is_symlink_or_junction(renders_dir):
+        raise RenderError("render.symlink_forbidden", "renders directory must not be a symlink")
+    renders_dir.mkdir(parents=True, exist_ok=True)
+    if _is_symlink_or_junction(renders_dir):
+        raise RenderError("render.symlink_forbidden", "renders directory must not be a symlink")
+    try:
+        renders_dir.resolve().relative_to(app_root)
+    except ValueError:
+        raise RenderError("render.unsafe_path", "renders directory escapes app directory") from None
+    return renders_dir
+
+
+def _checked_render_target(renders_dir: Path, filename: str) -> Path:
+    if not filename or "/" in filename or "\\" in filename or ".." in filename or "\x00" in filename:
+        raise RenderError("render.unsafe_path", f"Invalid render target filename: {filename!r}")
+    target = renders_dir / filename
+    if _is_symlink_or_junction(target):
+        raise RenderError("render.symlink_forbidden", f"Render target {filename!r} must not be a symlink")
+    return target
 
 
 def _is_safe_local_sf(root: Path, cand: Path) -> bool:
@@ -334,16 +376,23 @@ def render_builtin(app_dir: Path, project: dict) -> dict:
         pcm.append(max(-32767, min(32767, int(left[i] * scale * 32767.0))))
         pcm.append(max(-32767, min(32767, int(right[i] * scale * 32767.0))))
 
-    renders_dir = app_dir / "data" / "renders"
-    renders_dir.mkdir(parents=True, exist_ok=True)
-    wav_path = renders_dir / f"{pid}-r{rev}.wav"
-    with wave.open(str(wav_path), "wb") as wf:
-        wf.setnchannels(2)
-        wf.setsampwidth(2)
-        wf.setframerate(SAMPLE_RATE)
-        wf.writeframes(pcm.tobytes())
+    renders_dir = _prepare_renders_dir(app_dir)
+    wav_path = _checked_render_target(renders_dir, f"{pid}-r{rev}.wav")
+    token = f"{os.getpid()}.{uuid.uuid4().hex[:8]}"
+    tmp_wav = renders_dir / f".{pid}-r{rev}.{token}.wav"
+    try:
+        with wave.open(str(tmp_wav), "wb") as wf:
+            wf.setnchannels(2)
+            wf.setsampwidth(2)
+            wf.setframerate(SAMPLE_RATE)
+            wf.writeframes(pcm.tobytes())
+        raw = tmp_wav.read_bytes()
+        if _is_symlink_or_junction(wav_path):
+            raise RenderError("render.symlink_forbidden", f"Render target {wav_path.name!r} must not be a symlink")
+        os.replace(tmp_wav, wav_path)
+    finally:
+        tmp_wav.unlink(missing_ok=True)
 
-    raw = wav_path.read_bytes()
     return {
         "relative_path": wav_path.relative_to(app_dir).as_posix(),
         "sha256": hashlib.sha256(raw).hexdigest(),
@@ -389,27 +438,32 @@ def render(
             "fluidsynth.soundfont_missing",
             "No .sf2/.sf3 SoundFont found under data/runtime/soundfonts/, data/soundfonts/, or /usr/share/sounds/sf2/. Run backend_install(backend='fluidsynth', accept_license=True) or pass engine='auto'/'builtin'.",
         )
-    renders_dir = app_dir / "data" / "renders"
-    renders_dir.mkdir(parents=True, exist_ok=True)
-    mid_path = renders_dir / f"{project_id}-r{revision}.mid"
-    wav_path = renders_dir / f"{project_id}-r{revision}.wav"
-    mid_path.write_bytes(midi_bytes)
+    renders_dir = _prepare_renders_dir(app_dir)
+    wav_path = _checked_render_target(renders_dir, f"{project_id}-r{revision}.wav")
+    token = f"{os.getpid()}.{uuid.uuid4().hex[:8]}"
+    tmp_mid = renders_dir / f".{project_id}-r{revision}.{token}.mid"
+    tmp_wav = renders_dir / f".{project_id}-r{revision}.{token}.wav"
     try:
+        tmp_mid.write_bytes(midi_bytes)
         proc = subprocess.run(
-            [fs, "-ni", "-F", str(wav_path), "-r", "44100", str(sf), str(mid_path)],
+            [fs, "-ni", "-F", str(tmp_wav), "-r", "44100", str(sf), str(tmp_mid)],
             capture_output=True,
             text=True,
             timeout=120,
             check=False,
         )
-        if proc.returncode != 0 or not wav_path.is_file():
+        if proc.returncode != 0 or not tmp_wav.is_file() or _is_symlink_or_junction(tmp_wav):
             raise RenderError(
                 "fluidsynth.failed",
                 f"FluidSynth failed ({proc.returncode}): {(proc.stderr or proc.stdout).strip()[:240]}",
             )
+        raw = tmp_wav.read_bytes()
+        if _is_symlink_or_junction(wav_path):
+            raise RenderError("render.symlink_forbidden", f"Render target {wav_path.name!r} must not be a symlink")
+        os.replace(tmp_wav, wav_path)
     finally:
-        mid_path.unlink(missing_ok=True)
-    raw = wav_path.read_bytes()
+        tmp_mid.unlink(missing_ok=True)
+        tmp_wav.unlink(missing_ok=True)
     return {
         "relative_path": wav_path.relative_to(app_dir).as_posix(),
         "sha256": hashlib.sha256(raw).hexdigest(),

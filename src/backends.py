@@ -1,4 +1,4 @@
-"""Real 1-click backend management and live execution for Rocko DAW v0.4.1.
+"""Real 1-click backend management and live execution for Rocko DAW v0.4.2.
 
 Manages three opt-in audio backends strictly off the C: drive under data/runtime/:
 1. `fluidsynth` (LGPL-2.1 + open GM SoundFont `.sf2`)
@@ -574,7 +574,7 @@ def _probe_ace_http(base_url: str, timeout: float = 1.2) -> tuple[bool, str]:
         req = urllib.request.Request(
             f"{clean}{path}",
             method="GET",
-            headers={"User-Agent": "rocko-daw/0.4.1", "Accept": "application/json"},
+            headers={"User-Agent": "rocko-daw/0.4.2", "Accept": "application/json"},
         )
         try:
             with _LOOPBACK_OPENER.open(req, timeout=min(timeout, remaining)) as resp:
@@ -657,6 +657,10 @@ def detect_fluidsynth(app_dir: Path) -> dict:
     }
 
 
+def _is_windows() -> bool:
+    return os.name == "nt"
+
+
 def _detect_overtone_in_dir(base_dir: Path, source: str, *, require_pack_id: str | None = None) -> dict | None:
     if is_c_drive_path(base_dir) or not base_dir.is_dir() or base_dir.is_symlink():
         return None
@@ -712,14 +716,23 @@ def _detect_overtone_in_dir(base_dir: Path, source: str, *, require_pack_id: str
                 py_path = _venv_python(vdir)
 
     if cli_path is None:
-        for rel in ("bin/overtone", "Scripts/overtone.exe", "overtone"):
+        is_win = _is_windows()
+        fallback_rels = (
+            ("Scripts/overtone.exe", "bin/overtone.exe", "bin/overtone.cmd", "bin/overtone.bat", "overtone.exe", "overtone.cmd", "overtone.bat")
+            if is_win
+            else ("bin/overtone", "Scripts/overtone.exe", "overtone")
+        )
+        for rel in fallback_rels:
             cand = base_dir / rel
             if cand.is_file() and not cand.is_symlink():
                 cli_path = cand
                 break
 
     if cli_path is None and payload_path is not None:
-        if payload_path.name.lower() in ("overtone", "overtone.exe") or os.access(payload_path, os.X_OK):
+        if _is_windows():
+            if payload_path.suffix.lower() in (".exe", ".cmd", ".bat"):
+                cli_path = payload_path
+        elif payload_path.name.lower() in ("overtone", "overtone.exe") or os.access(payload_path, os.X_OK):
             cli_path = payload_path
 
     ready = bool(cli_path or py_path)
@@ -937,7 +950,7 @@ def backend_status(app_dir: Path, backend: str | None = None) -> dict:
 
 def _download_file(url: str, dest: Path, *, max_bytes: int, timeout_seconds: int) -> None:
     clean_url = _validate_https_download_url(url)
-    req = urllib.request.Request(clean_url, headers={"User-Agent": "rocko-daw/0.4.1"})
+    req = urllib.request.Request(clean_url, headers={"User-Agent": "rocko-daw/0.4.2"})
     total = 0
     try:
         with _SOUNDFONT_OPENER.open(req, timeout=timeout_seconds) as resp:
@@ -1175,23 +1188,35 @@ def _install_overtone(app_dir: Path, *, force: bool = False, timeout_seconds: in
                 f"Overtone import check failed ({verify.returncode}): {(verify.stderr or verify.stdout).strip()[:240]}",
             )
 
-        # Rewrite console script shebangs in staged venv from staging path to final canonical path before swap.
+        # Rewrite POSIX text console script shebangs/trampolines from staging path to final path
+        # (never mutates binary Windows .exe launchers; overtone_enhance invokes venv_python directly).
         final_src = ot_dir / "src"
         final_venv = ot_dir / "venv"
         staged_py_rel = staged_py.relative_to(staging_dir)
         final_py = ot_dir / staged_py_rel
         staged_cli = _venv_bin(staged_venv, "overtone")
         final_cli = (ot_dir / staged_cli.relative_to(staging_dir)) if staged_cli is not None else None
-        old_shebang = f"#!{staged_py}".encode("utf-8")
-        new_shebang = f"#!{final_py}".encode("utf-8")
+        old_py_bytes = str(staged_py).encode("utf-8")
+        new_py_bytes = str(final_py).encode("utf-8")
+        old_shebang = b"#!" + old_py_bytes
+        new_shebang = b"#!" + new_py_bytes
+        quoted_final = str(final_py).replace("'", "'\\''")
+        sh_trampoline = f"#!/bin/sh\n'''exec' '{quoted_final}' \"$0\" \"$@\"\n' '''".encode("utf-8")
+        use_trampoline = len(new_shebang) > 125 or any(ch.isspace() for ch in str(final_py))
         for script_dir in (staged_venv / "bin", staged_venv / "Scripts"):
             if script_dir.is_dir():
                 for item in script_dir.iterdir():
-                    if item.is_file() and not item.is_symlink():
+                    if item.is_file() and not item.is_symlink() and item.suffix.lower() != ".exe":
                         try:
                             raw = item.read_bytes()
+                            if b"\x00" in raw or old_py_bytes not in raw:
+                                continue
                             if raw.startswith(old_shebang):
-                                item.write_bytes(new_shebang + raw[len(old_shebang):])
+                                rest = raw[len(old_shebang):]
+                                prefix = sh_trampoline if use_trampoline else new_shebang
+                                item.write_bytes(prefix + rest)
+                            elif raw.startswith(b"#!/bin/sh"):
+                                item.write_bytes(raw.replace(old_py_bytes, new_py_bytes, 1))
                         except OSError:
                             pass
 
@@ -1410,9 +1435,7 @@ def overtone_enhance(con: sqlite3.Connection, project: dict, args: dict, app_dir
     venv_py = ot.get("venv_python") or ""
     staging = tmp_dir / f"overtone-{os.getpid()}-{time.time_ns()}.wav"
 
-    if cli_path:
-        cmd = [cli_path, str(in_path), str(staging), "--model", model, "--steps", str(steps)]
-    elif venv_py:
+    if venv_py:
         cmd = [
             venv_py,
             "-c",
@@ -1424,6 +1447,8 @@ def overtone_enhance(con: sqlite3.Connection, project: dict, args: dict, app_dir
             "--steps",
             str(steps),
         ]
+    elif cli_path:
+        cmd = [cli_path, str(in_path), str(staging), "--model", model, "--steps", str(steps)]
     else:
         raise BackendError("overtone.runtime_unavailable", "Overtone executable not found")
     if fp16:
@@ -1559,7 +1584,7 @@ def _try_ace_http_render(
             headers={
                 "Content-Type": "application/json",
                 "Accept": "application/json, audio/wav",
-                "User-Agent": "rocko-daw/0.4.1",
+                "User-Agent": "rocko-daw/0.4.2",
             },
         )
         try:

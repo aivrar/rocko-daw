@@ -31,8 +31,22 @@ def _vlq_decode(data: bytes, pos: int) -> tuple[int, int]:
     raise ValueError("MIDI variable-length quantity overflow")
 
 
+def _event_sort_key(item: tuple[int, bytes]) -> tuple[int, int]:
+    tick, payload = item
+    if not payload:
+        return (int(tick), 2)
+    status = payload[0]
+    if (status & 0xF0) == 0x80 or ((status & 0xF0) == 0x90 and len(payload) >= 3 and payload[2] == 0):
+        priority = 0
+    elif status == 0xFF:
+        priority = 1
+    else:
+        priority = 2
+    return (int(tick), priority)
+
+
 def _make_track(events: list[tuple[int, bytes]]) -> bytes:
-    events.sort(key=lambda item: item[0])
+    events.sort(key=_event_sort_key)
     out = bytearray()
     last_tick = 0
     for tick, payload in events:
