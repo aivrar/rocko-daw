@@ -1,5 +1,6 @@
 import { connect } from './bridge.js';
 import { DawAudioEngine } from './audio_engine.js';
+import { ArrangementTimeline, TICKS_PER_BAR } from './arrangement.js';
 import { wireLabs } from './labs.js';
 import { ProPianoRoll, STEP_TICKS } from './piano_roll.js';
 import { MasterScopeVisualizer, LedMeterState, drawStereoLedMeter } from './scope.js';
@@ -15,8 +16,16 @@ let currentProject = null; // { id, name, bpm, revision }
 let tracks = [];
 let clips = [];
 let notes = [];
+let audioRefs = [];
+let automation = [];
 let selectedTrackId = null;
-let totalSteps = 64;
+let transportTotalSteps = 64;
+let rollTotalSteps = 64;
+let activeView = 'roll'; // 'roll' | 'arrange'
+let transportGen = 0;
+let activeRenderJobId = null;
+let renderCancelRequested = false;
+let midiStepBuckets = new Map();
 let editChain = Promise.resolve();
 
 const trackMeterStates = new Map(); // trackId -> LedMeterState
@@ -134,55 +143,236 @@ async function refreshProjects(selectId = null) {
 
 async function readSection(projectId, section, limit) {
   const records = [];
+  let rev = null;
   let page;
   do {
     page = await api('project_read', { project_id: projectId, section, limit, offset: records.length });
+    if (rev === null) rev = page.revision;
+    else if (page.revision !== rev) {
+      const err = new Error('Concurrent project update during paginated read');
+      err.code = 'daw.revision_skew';
+      throw err;
+    }
     records.push(...page.records);
   } while (page.records.length && records.length < page.total);
-  return records.map((record) => JSON.parse(record));
+  return { revision: rev, items: records.map((record) => JSON.parse(record)) };
 }
 
-function computeTotalSteps(clipList, noteList) {
+function computeTotalSteps(clipList, noteList, forArrangement = false) {
   let maxTick = 3840; // minimum 2 bars (32 steps)
+  const clipMap = new Map();
   for (const c of clipList) {
+    if (!c || c.muted) continue;
+    clipMap.set(c.id, c);
     const end = (c.start_tick || 0) + (c.length_ticks || 0);
     if (end > maxTick) maxTick = end;
   }
   for (const n of noteList) {
-    const end = (n.start_tick || 0) + (n.length_ticks || STEP_TICKS);
+    const clip = clipMap.get(n.clip_id);
+    if (!clip) continue;
+    const end = (clip.start_tick || 0) + (n.start_tick || 0) + (n.length_ticks || STEP_TICKS);
     if (end > maxTick) maxTick = end;
   }
-  const bars = Math.max(2, Math.min(8, Math.ceil(maxTick / 1920)));
+  const rawBars = Math.max(2, Math.ceil(maxTick / TICKS_PER_BAR));
+  const bars = forArrangement ? Math.min(20000, rawBars) : Math.min(8, rawBars);
   return bars * 16;
+}
+
+function rebuildMidiStepIndex() {
+  midiStepBuckets = new Map();
+  const anySolo = tracks.some((t) => t.solo);
+  const trackMap = new Map(tracks.map((t) => [t.id, t]));
+  const clipMap = new Map(clips.map((c) => [c.id, c]));
+  const maxStep = Math.max(1, transportTotalSteps);
+  const pushStep = (step, ev) => {
+    if (step < 0 || step >= maxStep) return;
+    let list = midiStepBuckets.get(step);
+    if (!list) {
+      list = [];
+      midiStepBuckets.set(step, list);
+    }
+    list.push(ev);
+  };
+  for (const n of notes) {
+    const clip = clipMap.get(n.clip_id);
+    if (!clip || clip.muted) continue;
+    const tr = trackMap.get(clip.track_id);
+    if (!tr || tr.mute) continue;
+    if (anySolo && !tr.solo) continue;
+    const cStart = Number(clip.start_tick) || 0;
+    const cLen = Number(clip.length_ticks) || 0;
+    const cEnd = cLen > 0 ? cStart + cLen : Infinity;
+    const relStart = Number(n.start_tick) || 0;
+    const nLen = Math.max(STEP_TICKS, Number(n.length_ticks) || STEP_TICKS);
+    const baseEv = {
+      trackId: tr.id,
+      voice: tr.voice || 'synth',
+      pitch: n.pitch,
+      lengthTicks: nLen,
+      velocity: n.velocity || 90,
+      gain: tr.gain ?? 0.8,
+    };
+    if (clip.loop_enabled && cLen > 0) {
+      const loopTicks = Math.max(STEP_TICKS, Number(clip.loop_length_ticks) || TICKS_PER_BAR);
+      for (let iter = 0; cStart + iter * loopTicks + relStart < cEnd; iter += 1) {
+        const absTick = cStart + iter * loopTicks + relStart;
+        const step = Math.round(absTick / STEP_TICKS);
+        if (step >= maxStep) break;
+        pushStep(step, baseEv);
+      }
+    } else {
+      const absTick = cStart + relStart;
+      if (absTick >= cEnd) continue;
+      pushStep(Math.round(absTick / STEP_TICKS), baseEv);
+    }
+  }
+}
+
+function setEditorView(mode) {
+  activeView = mode === 'arrange' ? 'arrange' : 'roll';
+  const isArrange = activeView === 'arrange';
+  $('btn-view-roll')?.classList.toggle('active', !isArrange);
+  $('btn-view-arrange')?.classList.toggle('active', isArrange);
+  $('btn-view-roll')?.setAttribute('aria-selected', String(!isArrange));
+  $('btn-view-arrange')?.setAttribute('aria-selected', String(isArrange));
+  if ($('arrange-scroll')) $('arrange-scroll').hidden = !isArrange;
+  if ($('arrange-auto-param')) $('arrange-auto-param').hidden = !isArrange;
+  if ($('roll-ruler-row')) $('roll-ruler-row').hidden = isArrange;
+  if ($('roll-body-scroll')) $('roll-body-scroll').hidden = isArrange;
+  if ($('velocity-lane')) $('velocity-lane').hidden = isArrange;
+  if ($('btn-ghost-toggle')) $('btn-ghost-toggle').hidden = isArrange;
+  if ($('btn-clear-track')) $('btn-clear-track').hidden = isArrange;
+  // Never alter transport duration solely because the user toggled views!
+  if (isArrange) {
+    syncArrangementView();
+    arrangement.fitWidth();
+  } else {
+    renderRoll();
+  }
+}
+
+function syncArrangementView() {
+  arrangement.setState({
+    tracks,
+    clips,
+    automation,
+    selectedTrackId,
+    bpm: currentProject?.bpm || 128,
+    totalBars: Math.max(4, Math.ceil(transportTotalSteps / 16)),
+  });
+}
+
+function renderSampleBankList() {
+  const box = $('sample-bank-list');
+  const sel = $('sp-aref');
+  if (sel) {
+    const prev = sel.value;
+    sel.replaceChildren();
+    const none = document.createElement('option');
+    none.value = '';
+    none.textContent = '— None —';
+    sel.appendChild(none);
+    for (const ref of audioRefs) {
+      const opt = document.createElement('option');
+      opt.value = ref.id;
+      opt.textContent = `${ref.name || ref.id} [${ref.role || 'other'} · ${ref.bars || '?'}b]`;
+      sel.appendChild(opt);
+    }
+    if (audioRefs.some((r) => r.id === prev)) sel.value = prev;
+  }
+  if (!box) return;
+  box.replaceChildren();
+  for (const ref of audioRefs) {
+    const chip = document.createElement('span');
+    chip.className = 'sample-chip';
+    const role = document.createElement('span');
+    role.className = 'sample-chip-role';
+    role.textContent = ref.role || 'audio';
+    const lbl = document.createElement('span');
+    lbl.textContent = `${ref.name || ref.id} (${ref.bars ? `${ref.bars}b` : `${ref.duration_s || '?'}s`})`;
+    chip.append(role, lbl);
+    box.appendChild(chip);
+  }
+}
+
+async function preloadProjectAudioBuffers(projectId, myGen) {
+  if (!projectId || !audioRefs.length) return { ok: true, failed: [] };
+  const needed = new Set(clips.filter((c) => !c.muted && c.audio_ref_id).map((c) => c.audio_ref_id));
+  const failed = [];
+  for (const ref of audioRefs) {
+    if (myGen !== transportGen || currentProject?.id !== projectId) {
+      return { ok: false, cancelled: true, failed };
+    }
+    if (!needed.has(ref.id)) continue;
+    try {
+      await engine.loadAudioBuffer(
+        ref,
+        (audioRefId, offset) => api('audio_read', { project_id: projectId, audio_ref_id: audioRefId, offset }),
+        needed,
+      );
+    } catch (err) {
+      failed.push(`${ref.name || ref.id}: ${err.message || 'load failed'}`);
+    }
+  }
+  return { ok: failed.length === 0, cancelled: false, failed };
 }
 
 let lastLoad = 0;
 async function loadProject(pid) {
   const load = ++lastLoad;
-  const [metaR, trR, clR, noR] = await Promise.all([
-    api('project_read', { project_id: pid, section: 'meta' }),
-    readSection(pid, 'tracks', 200),
-    readSection(pid, 'clips', 200),
-    readSection(pid, 'notes', 500),
-  ]);
+  let snapshot = null;
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    try {
+      const [metaR, trR, clR, noR, arR, auR] = await Promise.all([
+        api('project_read', { project_id: pid, section: 'meta' }),
+        readSection(pid, 'tracks', 200),
+        readSection(pid, 'clips', 200),
+        readSection(pid, 'notes', 500),
+        readSection(pid, 'audio_refs', 200),
+        readSection(pid, 'automation', 200),
+      ]);
+      const revs = [metaR.revision, trR.revision, clR.revision, noR.revision, arR.revision, auR.revision]
+        .filter((r) => r !== null && r !== undefined);
+      const consistent = revs.every((r) => r === metaR.revision);
+      if (!consistent) continue;
+      snapshot = { metaR, trR: trR.items, clR: clR.items, noR: noR.items, arR: arR.items, auR: auR.items };
+      break;
+    } catch (err) {
+      if (attempt < 2 && err.code === 'daw.revision_skew') continue;
+      throw err;
+    }
+  }
   if (load !== lastLoad) return;
+  if (!snapshot) {
+    throw new Error('Concurrent project edits prevented a consistent snapshot; retry load.');
+  }
 
+  const { metaR, trR, clR, noR, arR, auR } = snapshot;
   const switchedProject = currentProject?.id !== pid;
   if (switchedProject) {
     selectedTrackId = null;
     stopTransport();
     engine.setTrackRacks([]);
+    engine.clearAudioBuffers();
   }
 
   currentProject = { id: pid, name: metaR.name, bpm: metaR.bpm, revision: metaR.revision };
   tracks = trR.sort((a, b) => (a.order ?? 0) - (b.order ?? 0));
   clips = clR;
   notes = noR;
-  totalSteps = computeTotalSteps(clips, notes);
+  audioRefs = arR;
+  automation = auR;
+  transportTotalSteps = computeTotalSteps(clips, notes, true);
+  rollTotalSteps = computeTotalSteps(clips, notes, false);
+  rebuildMidiStepIndex();
 
   engine.setTrackRacks(tracks);
-  engine.bpm = currentProject.bpm;
-  engine.totalSteps = totalSteps;
+  engine.setAutomationLanes(automation);
+  engine.setBpm(currentProject.bpm);
+  engine.totalSteps = transportTotalSteps;
+  if (!switchedProject && engine.playing) {
+    engine.resyncPlayingClips();
+  }
 
   $('bpm-input').value = String(currentProject.bpm);
   $('rev-pill').textContent = `rev ${currentProject.revision}`;
@@ -194,15 +384,23 @@ async function loadProject(pid) {
   }
 
   renderTracks();
-  renderRoll();
+  if (activeView === 'arrange') {
+    syncArrangementView();
+  } else {
+    renderRoll();
+  }
+  renderSampleBankList();
   if (switchedProject) {
-    // Fit 2-bar projects cleanly, or use crisp 20px steps for 4-bar projects
-    if (totalSteps <= 32) pianoRoll.fitWidth();
+    if (rollTotalSteps <= 32) pianoRoll.fitWidth();
     else pianoRoll.setZoom(20);
     requestAnimationFrame(() => {
-      pianoRoll._syncSizes();
-      pianoRoll.draw();
-      pianoRoll.scrollToCenterNotes();
+      if (activeView === 'arrange') {
+        arrangement.fitWidth();
+      } else {
+        pianoRoll._syncSizes();
+        pianoRoll.draw();
+        pianoRoll.scrollToCenterNotes();
+      }
     });
   }
 }
@@ -247,7 +445,7 @@ function ensureClipForTrack(trackId) {
   let clip = clips.find((c) => c.track_id === trackId);
   if (clip) return { clip, extraEdit: null };
   const cid = `c-${trackId}`;
-  clip = { id: cid, track_id: trackId, start_tick: 0, length_ticks: totalSteps * STEP_TICKS, name: 'Pattern' };
+  clip = { id: cid, track_id: trackId, start_tick: 0, length_ticks: rollTotalSteps * STEP_TICKS, name: 'Pattern' };
   return { clip, extraEdit: { op: 'put', section: 'clips', id: cid, record: JSON.stringify(clip) } };
 }
 
@@ -295,6 +493,7 @@ function renderTracks() {
       selectedTrackId = tr.id;
       renderTracks();
       renderRoll();
+      syncArrangementView();
       pianoRoll.scrollToCenterNotes();
     });
 
@@ -494,7 +693,7 @@ function renderRoll() {
     clips,
     notes,
     selectedTrackId,
-    totalSteps,
+    totalSteps: rollTotalSteps,
   });
 }
 
@@ -582,52 +781,56 @@ async function changeNoteVelocity(note, newVelocity) {
 }
 
 function scheduleForStep(step) {
-  const anySolo = tracks.some((t) => t.solo);
-  const trackMap = new Map(tracks.map((t) => [t.id, t]));
-  const clipMap = new Map(clips.map((c) => [c.id, c]));
-  const out = [];
-  for (const n of notes) {
-    if (Math.round((n.start_tick || 0) / STEP_TICKS) !== step) continue;
-    const clip = clipMap.get(n.clip_id);
-    if (!clip) continue;
-    const tr = trackMap.get(clip.track_id);
-    if (!tr || tr.mute) continue;
-    if (anySolo && !tr.solo) continue;
-    out.push({
-      trackId: tr.id,
-      voice: tr.voice || 'synth',
-      pitch: n.pitch,
-      lengthTicks: n.length_ticks || STEP_TICKS,
-      velocity: n.velocity || 90,
-      gain: tr.gain ?? 0.8,
-    });
-  }
-  return out;
+  return midiStepBuckets.get(step) || [];
 }
 
-function startTransport(startStep = 0) {
-  engine.totalSteps = totalSteps;
+async function startTransport(startStep = 0) {
+  if (!currentProject) return;
+  const targetPid = currentProject.id;
+  const myGen = ++transportGen;
+  engine.stop();
+  const hasAudioClips = clips.some((c) => !c.muted && Boolean(c.audio_ref_id));
+  if (hasAudioClips) {
+    showBanner('Loading audio loop buffers…');
+    const pre = await preloadProjectAudioBuffers(targetPid, myGen);
+    if (pre.cancelled || myGen !== transportGen || currentProject?.id !== targetPid) return;
+    if (pre.failed.length) {
+      showBanner(`Some audio samples failed to load: ${pre.failed.slice(0, 2).join('; ')}`, true);
+    } else {
+      showBanner('');
+    }
+  }
+  if (myGen !== transportGen || currentProject?.id !== targetPid) return;
+  transportTotalSteps = computeTotalSteps(clips, notes, true);
+  rebuildMidiStepIndex();
+  engine.totalSteps = transportTotalSteps;
+  engine.setAutomationLanes(automation);
   engine.onStep = (step, events) => {
     if (step < 0) {
       $('btn-play').classList.remove('playing');
       $('lcd-pos').textContent = '01:1.1';
-      pianoRoll.setPlayhead(-1);
+      if (activeView === 'arrange') arrangement.setPlayhead(-1);
+      else pianoRoll.setPlayhead(-1);
       return;
     }
     $('lcd-pos').textContent = formatBarBeat(step);
-    const activeEvents = events.filter((ev) => ev.trackId === selectedTrackId);
-    if (activeEvents.length) pianoRoll.flashPitches(activeEvents);
+    if (activeView === 'roll') {
+      const activeEvents = events.filter((ev) => ev.trackId === selectedTrackId);
+      if (activeEvents.length) pianoRoll.flashPitches(activeEvents);
+    }
   };
-  engine.start(scheduleForStep, startStep);
+  engine.start(scheduleForStep, startStep, () => ({ clips, tracks }));
   $('btn-play').classList.add('playing');
   $('lcd-sr').textContent = engine.getSampleRateKhz();
 }
 
 function stopTransport() {
+  transportGen += 1;
   engine.stop();
   $('btn-play').classList.remove('playing');
   $('lcd-pos').textContent = '01:1.1';
-  pianoRoll.setPlayhead(-1);
+  if (activeView === 'arrange') arrangement.setPlayhead(-1);
+  else pianoRoll.setPlayhead(-1);
 }
 
 async function seedCyberPulseShowcase() {
@@ -693,13 +896,207 @@ function wireEvents() {
   $('project-select').addEventListener('change', (event) =>
     loadProject(event.target.value).catch((err) => showBanner(err.message, true)));
 
-  for (const drawer of ['sfx', 'fx', 'studio-tools', 'engines', 'packs', 'ai']) {
-    $('btn-' + drawer).addEventListener('click', () => {
-      for (const other of ['sfx', 'fx', 'studio-tools', 'engines', 'packs', 'ai']) {
-        if (drawer !== other) $('drawer-' + other).hidden = true;
+  for (const drawer of ['sfx', 'fx', 'arrangement', 'studio-tools', 'engines', 'packs', 'ai']) {
+    $('btn-' + drawer)?.addEventListener('click', () => {
+      for (const other of ['sfx', 'fx', 'arrangement', 'studio-tools', 'engines', 'packs', 'ai']) {
+        if (drawer !== other && $('drawer-' + other)) $('drawer-' + other).hidden = true;
       }
+      if (drawer === 'arrangement') $('drawer-arrangement').hidden = false;
     });
   }
+  $('close-arrangement')?.addEventListener('click', () => { $('drawer-arrangement').hidden = true; });
+  $('btn-view-roll')?.addEventListener('click', () => setEditorView('roll'));
+  $('btn-view-arrange')?.addEventListener('click', () => setEditorView('arrange'));
+  $('arrange-auto-param')?.addEventListener('change', (e) => arrangement.setParam(e.target.value));
+
+  $('sample-prep-form')?.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    if (!currentProject) return;
+    const out = $('sample-prep-result');
+    const preset = $('sp-preset').value;
+    const aref = $('sp-aref').value;
+    const payload = {
+      project_id: currentProject.id,
+      bpm: currentProject.bpm,
+      target_bars: Number($('sp-bars').value) || 2,
+      seamless_loop_ms: Number($('sp-loop-ms').value) || 0,
+      reverse: Boolean($('sp-reverse').checked),
+    };
+    if (preset) payload.synth_preset = preset;
+    else if (aref) payload.audio_ref_id = aref;
+    else {
+      out.textContent = 'Choose a synth preset or an existing project sample.';
+      return;
+    }
+    if ($('sp-hp').value) payload.highpass_hz = Number($('sp-hp').value);
+    if ($('sp-norm').value) payload.normalize_peak_db = Number($('sp-norm').value);
+    $('btn-sample-prep').disabled = true;
+    out.textContent = 'Conditioning sample loop…';
+    try {
+      const r = await api('sample_prep', payload);
+      await loadProject(currentProject.id);
+      out.textContent = `Saved ${r.name} [${r.role}] · ${r.bars} bars @ ${r.bpm} BPM (${r.duration_s}s) · ${r.relative_path}`;
+    } catch (err) {
+      out.textContent = err.message;
+    } finally {
+      $('btn-sample-prep').disabled = false;
+    }
+  });
+
+  async function applyArrangementFromPlan(genre, durationMinutes, root, scale) {
+    if (!currentProject) return;
+    const targetPid = currentProject.id;
+    const out = $('arr-plan-result');
+    out.textContent = `Applying ${durationMinutes} min ${genre} arrangement atomically…`;
+    let res = null;
+    await enqueueEdit(async () => {
+      for (let attempt = 0; attempt < 2; attempt += 1) {
+        if (!currentProject || currentProject.id !== targetPid) {
+          throw new Error('Project changed before arrangement apply completed.');
+        }
+        try {
+          res = await api('arrangement_apply', {
+            project_id: targetPid,
+            expected_revision: currentProject.revision,
+            request_id: reqId('arrapply'),
+            genre,
+            duration_minutes: durationMinutes,
+            bpm: currentProject.bpm,
+            root,
+            scale,
+            replace_generated: true,
+          });
+          await loadProject(targetPid);
+          return;
+        } catch (err) {
+          if (attempt === 0 && (err.code === 'daw.revision_conflict' || /revision/i.test(err.message || ''))) {
+            await loadProject(targetPid);
+            continue;
+          }
+          throw err;
+        }
+      }
+    });
+    if (!res || currentProject?.id !== targetPid) return;
+    setEditorView('arrange');
+    $('lcd-key').textContent = `${root} ${scale.slice(0, 3).toUpperCase()}`;
+    out.textContent = `Arranged ${res.total_bars} bars (${Math.round(res.duration_s)}s) · ${res.tracks_applied} tracks · ${res.clips_applied} loop clips · ${res.automation_lanes_applied} automation lanes (rev ${res.revision}).`;
+  }
+
+  $('btn-seed-techno-kit')?.addEventListener('click', async () => {
+    if (!currentProject) return;
+    const targetPid = currentProject.id;
+    const out = $('arr-plan-result');
+    $('btn-seed-techno-kit').disabled = true;
+    try {
+      const root = $('arr-root').value;
+      const scale = $('arr-scale').value;
+      const specs = [
+        ['techno_kick_4x4', 2],
+        ['sub_rumble', 2],
+        ['minimal_hats', 2],
+        ['industrial_perc', 2],
+        ['phrygian_stab', 4],
+        ['acid_ostinato', 2],
+        ['dark_drone', 4],
+        ['noise_riser', 4],
+        ['sub_impact', 2],
+      ];
+      for (const [preset, bars] of specs) {
+        if (currentProject?.id !== targetPid) throw new Error('Project changed during kit synthesis.');
+        out.textContent = `Synthesizing ${preset} (${bars} bars)…`;
+        await api('sample_prep', {
+          project_id: targetPid,
+          synth_preset: preset,
+          bpm: currentProject.bpm,
+          target_bars: bars,
+          root,
+          scale,
+          seamless_loop_ms: preset === 'noise_riser' || preset === 'sub_impact' ? 0 : 12,
+          normalize_peak_db: -1.5,
+        });
+      }
+      if (currentProject?.id !== targetPid) return;
+      await loadProject(targetPid);
+      await applyArrangementFromPlan($('arr-genre').value, Number($('arr-minutes').value) || 4, root, scale);
+    } catch (err) {
+      out.textContent = err.message;
+    } finally {
+      $('btn-seed-techno-kit').disabled = false;
+    }
+  });
+
+  $('arrangement-plan-form')?.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    if (!currentProject) return;
+    $('btn-apply-arrangement').disabled = true;
+    try {
+      await applyArrangementFromPlan(
+        $('arr-genre').value,
+        Number($('arr-minutes').value) || 4,
+        $('arr-root').value,
+        $('arr-scale').value,
+      );
+    } catch (err) {
+      $('arr-plan-result').textContent = err.message;
+    } finally {
+      $('btn-apply-arrangement').disabled = false;
+    }
+  });
+
+  $('btn-arr-render-cancel')?.addEventListener('click', () => {
+    renderCancelRequested = true;
+    $('arr-render-result').textContent = 'Cancelling render job…';
+  });
+
+  $('arrangement-render-form')?.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    if (!currentProject) return;
+    const targetPid = currentProject.id;
+    const out = $('arr-render-result');
+    const basePayload = {
+      project_id: targetPid,
+      format: $('arr-render-fmt').value,
+      sample_rate: Number($('arr-render-sr').value) || 44100,
+      max_wall_seconds: 8,
+    };
+    if ($('arr-render-start').value !== '') basePayload.start_seconds = Number($('arr-render-start').value);
+    if ($('arr-render-end').value !== '') basePayload.end_seconds = Number($('arr-render-end').value);
+
+    renderCancelRequested = false;
+    activeRenderJobId = null;
+    $('btn-arr-render').disabled = true;
+    if ($('btn-arr-render-cancel')) $('btn-arr-render-cancel').hidden = false;
+    out.textContent = 'Streaming mixdown to disk…';
+    try {
+      let r = await api('arrangement_render', basePayload, { timeoutMs: 360000 });
+      activeRenderJobId = r.job_id || null;
+      while (!r.done && !r.cancelled && activeRenderJobId) {
+        if (renderCancelRequested || currentProject?.id !== targetPid) {
+          await api('arrangement_render', { project_id: targetPid, job_id: activeRenderJobId, cancel: true });
+          out.textContent = 'Render cancelled and temporary files cleaned up.';
+          return;
+        }
+        out.textContent = `Rendering ${r.progress_pct}% · ${Math.round(r.rendered_seconds)}s / ${Math.round(r.total_seconds)}s (${r.backend_accel || 'stream'})…`;
+        r = await api(
+          'arrangement_render',
+          { project_id: targetPid, job_id: activeRenderJobId, max_wall_seconds: 8 },
+          { timeoutMs: 360000 },
+        );
+      }
+      if (r.done) {
+        labs.setLastWav(r.relative_path);
+        out.textContent = `${r.relative_path} (${r.format.toUpperCase()} · ${r.duration_s}s · ${r.chunks_streamed} chunks · Peak ${r.peak_dbfs} dBFS · RMS ${r.rms_dbfs} dBFS · ${r.backend_accel})`;
+      }
+    } catch (err) {
+      out.textContent = err.message;
+    } finally {
+      activeRenderJobId = null;
+      renderCancelRequested = false;
+      $('btn-arr-render').disabled = false;
+      if ($('btn-arr-render-cancel')) $('btn-arr-render-cancel').hidden = true;
+    }
+  });
 
   $('btn-open-fx-inline').addEventListener('click', () => $('btn-fx').click());
 
@@ -715,8 +1112,8 @@ function wireEvents() {
   });
 
   $('bpm-input').addEventListener('change', async () => {
-    const bpm = Math.max(40, Math.min(240, Math.round(Number($('bpm-input').value) || 128)));
-    engine.bpm = bpm;
+    const bpm = Math.max(20, Math.min(320, Math.round(Number($('bpm-input').value) || 128)));
+    engine.setBpm(bpm);
     $('bpm-input').value = String(bpm);
     await enqueueEdit(() =>
       applyProjectEdits('bpm', () => [
@@ -761,9 +1158,18 @@ function wireEvents() {
     $('btn-ghost-toggle').classList.toggle('active', pianoRoll.showGhostNotes);
     pianoRoll.draw();
   });
-  $('btn-zoom-in').addEventListener('click', () => pianoRoll.setZoom(pianoRoll.stepW + 4));
-  $('btn-zoom-out').addEventListener('click', () => pianoRoll.setZoom(pianoRoll.stepW - 4));
-  $('btn-zoom-fit').addEventListener('click', () => pianoRoll.fitWidth());
+  $('btn-zoom-in').addEventListener('click', () => {
+    if (activeView === 'arrange') arrangement.setZoom(arrangement.barWidth + 8);
+    else pianoRoll.setZoom(pianoRoll.stepW + 4);
+  });
+  $('btn-zoom-out').addEventListener('click', () => {
+    if (activeView === 'arrange') arrangement.setZoom(arrangement.barWidth - 8);
+    else pianoRoll.setZoom(pianoRoll.stepW - 4);
+  });
+  $('btn-zoom-fit').addEventListener('click', () => {
+    if (activeView === 'arrange') arrangement.fitWidth();
+    else pianoRoll.fitWidth();
+  });
 
   $('btn-add-track').addEventListener('click', async () => {
     const n = tracks.length + 1;
@@ -792,7 +1198,7 @@ function wireEvents() {
           op: 'put',
           section: 'clips',
           id: cid,
-          record: JSON.stringify({ id: cid, track_id: tid, start_tick: 0, length_ticks: totalSteps * STEP_TICKS, name: 'Pattern' }),
+          record: JSON.stringify({ id: cid, track_id: tid, start_tick: 0, length_ticks: rollTotalSteps * STEP_TICKS, name: 'Pattern' }),
         },
       ]),
     );
@@ -925,11 +1331,16 @@ function wireEvents() {
   });
 
   window.addEventListener('resize', () => {
-    pianoRoll._syncSizes();
-    pianoRoll.draw();
+    if (activeView === 'arrange') {
+      arrangement.draw();
+    } else {
+      pianoRoll._syncSizes();
+      pianoRoll.draw();
+    }
   });
   if (typeof ResizeObserver === 'function' && $('roll-body-scroll')) {
     const ro = new ResizeObserver(() => {
+      if (activeView !== 'roll') return;
       pianoRoll._syncSizes();
       pianoRoll.draw();
     });
@@ -937,7 +1348,7 @@ function wireEvents() {
   }
 }
 
-// 60fps Hardware Visualization & Smooth Playhead Loop
+// 60fps Hardware Visualization & Smooth Playhead Loop (skips hidden editor completely!)
 function startVisualLoop() {
   const frame = (nowMs) => {
     // 1. Live Stereo Oscilloscope + FFT Spectrum Visualizer
@@ -957,11 +1368,12 @@ function startVisualLoop() {
     masterMeterState.update(mSample.l, mSample.r);
     drawStereoLedMeter($('master-vu'), masterMeterState, 28);
 
-    // 4. Smooth interpolated Playhead Laser & flashing piano keys
+    // 4. Smooth interpolated Playhead Laser (ONLY redraws active visible editor!)
     if (engine.playing) {
       const fracStep = engine.getFractionalStep();
-      pianoRoll.setPlayhead(fracStep);
-    } else if (pianoRoll.activePitches.size > 0) {
+      if (activeView === 'arrange') arrangement.setPlayhead(fracStep);
+      else pianoRoll.setPlayhead(fracStep);
+    } else if (activeView === 'roll' && pianoRoll.activePitches.size > 0) {
       const now = performance.now();
       let changed = false;
       for (const [pitch, until] of pianoRoll.activePitches) {
@@ -1029,6 +1441,58 @@ async function insertChordEventsIntoActiveTrack(progression) {
   showBanner(`Inserted ${inserted} chord notes (${progression.root} ${progression.scale}) into active track.`);
   return inserted;
 }
+
+const arrangement = new ArrangementTimeline($('arrange-canvas'), $('arrange-scroll'), {
+  onSeekBar: (bar) => startTransport(bar * 16).catch((err) => showBanner(err.message, true)),
+  onSelectTrack: (trackId) => {
+    selectedTrackId = trackId;
+    renderTracks();
+    renderRoll();
+    syncArrangementView();
+  },
+  onEditAutomation: async ({ trackId, param, tick, value, remove }) => {
+    if (!currentProject) return;
+    const targetPid = currentProject.id;
+    await enqueueEdit(async () => {
+      if (!currentProject || currentProject.id !== targetPid) return;
+      const existing = automation.find((a) => a.track_id === trackId && a.param === param);
+      let pts = existing ? existing.points.map((p) => ({ ...p })) : [];
+      if (remove) {
+        // Remove ONLY the single nearest breakpoint within +-480 ticks
+        let bestIdx = -1;
+        let bestDist = 481;
+        for (let i = 0; i < pts.length; i += 1) {
+          const d = Math.abs(pts[i].tick - tick);
+          if (d < bestDist) {
+            bestDist = d;
+            bestIdx = i;
+          }
+        }
+        if (bestIdx < 0) return;
+        pts.splice(bestIdx, 1);
+      } else {
+        pts = pts.filter((p) => p.tick !== tick);
+        pts.push({ tick, value, curve: 'linear' });
+        pts.sort((a, b) => a.tick - b.tick);
+      }
+      try {
+        const payload = {
+          project_id: targetPid,
+          track_id: trackId,
+          param,
+          expected_revision: currentProject.revision,
+          enabled: existing ? existing.enabled !== false : true,
+          points: pts,
+        };
+        if (existing?.id) payload.lane_id = existing.id;
+        await api('automation_set', payload);
+        await loadProject(targetPid);
+      } catch (err) {
+        showBanner(err.message, true);
+      }
+    });
+  },
+});
 
 const labs = wireLabs({
   getProject: () => currentProject,

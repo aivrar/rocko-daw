@@ -2,8 +2,8 @@
   "schema_version": 1,
   "app_id": "rocko-daw",
   "name": "Rocko DAW",
-  "version": "0.4.5",
-  "description": "Multi-track DAW with Web Audio synths, piano roll, chord progression generator, PCM audio loudness meter, track FX, arcade WAV SFX, MIDI I/O, FluidSynth+SoundFont, Overtone 48 kHz mastering, ACE-Step 1.5, and opt-in GroovaMusic 48 kHz loopback bridge.",
+  "version": "0.5.0",
+  "description": "Multi-track DAW with Web Audio synths & loop-tiled audio-clip playback, piano roll, arrangement & automation timeline, sample bank conditioning, streaming multi-hour WAV/FLAC arrangement renderer, chord progression generator, PCM audio loudness meter, track FX, arcade WAV SFX, MIDI I/O, FluidSynth+SoundFont, Overtone 48 kHz mastering, ACE-Step 1.5, and opt-in GroovaMusic 48 kHz loopback bridge.",
   "tier": 2,
   "uses_rocko_components": [],
   "isolate_from_shared": true,
@@ -160,7 +160,7 @@
     },
     {
       "name": "project_read",
-      "description": "Read a project section (meta, tracks, clips, notes, audio_refs) with bounded pagination.",
+      "description": "Read a project section (meta, tracks, clips, notes, audio_refs, automation) with bounded pagination.",
       "handler": "python",
       "permissions": [
         "data.read"
@@ -179,7 +179,8 @@
               "tracks",
               "clips",
               "notes",
-              "audio_refs"
+              "audio_refs",
+              "automation"
             ]
           },
           "offset": {
@@ -253,7 +254,7 @@
     },
     {
       "name": "project_edit",
-      "description": "Apply atomic, idempotent, revision-checked edits to tracks, clips, notes, audio_refs, or meta.",
+      "description": "Apply atomic, idempotent, revision-checked edits to tracks, clips, notes, audio_refs, automation, or meta.",
       "handler": "python",
       "permissions": [
         "data.read",
@@ -294,16 +295,17 @@
                     "tracks",
                     "clips",
                     "notes",
-                    "audio_refs"
+                    "audio_refs",
+                    "automation"
                   ]
                 },
                 "id": {
                   "type": "string",
-                  "maxLength": 64
+                  "maxLength": 120
                 },
                 "record": {
                   "type": "string",
-                  "maxLength": 4096
+                  "maxLength": 16384
                 }
               },
               "required": [
@@ -2177,6 +2179,495 @@
               "code": { "type": "string" },
               "message": { "type": "string" }
             },
+            "additionalProperties": false
+          }
+        },
+        "required": ["ok"],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "sample_prep",
+      "description": "Condition a project audio sample/WAV (bar-locked trim/pad, overlap-add seamless loop wrap, HP/LP filter, pitch shift, sample-rate conversion, reverse, fades, peak normalize) or synthesize a deterministic BPM-locked dark minimal techno stem loop into project audio_refs. Requires exactly one source: audio_ref_id, relative_path, or synth_preset.",
+      "handler": "python",
+      "permissions": [
+        "data.read",
+        "data.write"
+      ],
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "project_id": { "type": "string", "maxLength": 64 },
+          "audio_ref_id": { "type": "string", "maxLength": 120 },
+          "relative_path": { "type": "string", "maxLength": 260 },
+          "synth_preset": {
+            "type": "string",
+            "enum": [
+              "techno_kick_4x4",
+              "sub_rumble",
+              "minimal_hats",
+              "industrial_perc",
+              "phrygian_stab",
+              "acid_ostinato",
+              "dark_drone",
+              "noise_riser",
+              "sub_impact"
+            ]
+          },
+          "name": { "type": "string", "maxLength": 80 },
+          "role": {
+            "type": "string",
+            "enum": ["kick", "rumble", "hats", "perc", "bass", "synth", "pad", "chord", "riser", "impact", "fx", "other"]
+          },
+          "bpm": { "type": "integer", "minimum": 20, "maximum": 320 },
+          "target_bars": { "type": "number", "minimum": 0.25, "maximum": 64 },
+          "root": { "type": "string", "maxLength": 4 },
+          "scale": { "type": "string", "enum": ["major", "minor", "dorian", "mixolydian", "phrygian", "lydian"] },
+          "seed": { "type": "integer", "minimum": 0, "maximum": 4294967295 },
+          "sample_rate": { "type": "integer", "enum": [44100, 48000] },
+          "trim_start_s": { "type": "number", "minimum": 0 },
+          "trim_end_s": { "type": "number", "exclusiveMinimum": 0 },
+          "pitch_semitones": { "type": "number", "minimum": -24, "maximum": 24 },
+          "reverse": { "type": "boolean" },
+          "highpass_hz": { "type": "number", "minimum": 20, "maximum": 12000 },
+          "lowpass_hz": { "type": "number", "minimum": 20, "maximum": 20000 },
+          "seamless_loop_ms": { "type": "number", "minimum": 0, "maximum": 500 },
+          "fade_in_ms": { "type": "number", "minimum": 0, "maximum": 5000 },
+          "fade_out_ms": { "type": "number", "minimum": 0, "maximum": 5000 },
+          "normalize_peak_db": { "type": "number", "minimum": -24, "maximum": 0 },
+          "place_on_track_id": { "type": "string", "maxLength": 120 }
+        },
+        "required": ["project_id"],
+        "additionalProperties": false
+      },
+      "output_schema": {
+        "type": "object",
+        "properties": {
+          "ok": { "type": "boolean" },
+          "project_id": { "type": "string" },
+          "audio_ref_id": { "type": "string" },
+          "clip_id": { "type": "string" },
+          "track_id": { "type": "string" },
+          "revision": { "type": "integer" },
+          "name": { "type": "string" },
+          "role": { "type": "string" },
+          "bpm": { "type": "integer" },
+          "bars": { "type": "number" },
+          "relative_path": { "type": "string" },
+          "sha256": { "type": "string" },
+          "bytes": { "type": "integer" },
+          "sample_rate": { "type": "integer" },
+          "channels": { "type": "integer" },
+          "duration_s": { "type": "number" },
+          "dsp_applied": { "type": "array", "maxItems": 16, "items": { "type": "string" } },
+          "error": {
+            "type": "object",
+            "properties": { "code": { "type": "string" }, "message": { "type": "string" } },
+            "additionalProperties": false
+          }
+        },
+        "required": ["ok"],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "automation_set",
+      "description": "Create, update, or delete a time-varying per-track automation lane (lowpass_hz, lowpass_q, highpass_hz, gain_db, pan, reverb_wet, delay_wet, sidechain_depth).",
+      "handler": "python",
+      "permissions": [
+        "data.read",
+        "data.write"
+      ],
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "project_id": { "type": "string", "maxLength": 64 },
+          "track_id": { "type": "string", "maxLength": 120 },
+          "param": {
+            "type": "string",
+            "enum": ["lowpass_hz", "lowpass_q", "highpass_hz", "gain_db", "pan", "reverb_wet", "delay_wet", "sidechain_depth"]
+          },
+          "lane_id": { "type": "string", "maxLength": 120 },
+          "expected_revision": { "type": "integer", "minimum": 1 },
+          "enabled": { "type": "boolean" },
+          "delete": { "type": "boolean" },
+          "points": {
+            "type": "array",
+            "maxItems": 500,
+            "items": {
+              "type": "object",
+              "properties": {
+                "tick": { "type": "integer", "minimum": 0, "maximum": 48000000 },
+                "value": { "type": "number" },
+                "curve": { "type": "string", "enum": ["linear", "exp", "step"] }
+              },
+              "required": ["tick", "value"],
+              "additionalProperties": false
+            }
+          }
+        },
+        "required": ["project_id", "track_id", "param", "expected_revision"],
+        "additionalProperties": false
+      },
+      "output_schema": {
+        "type": "object",
+        "properties": {
+          "ok": { "type": "boolean" },
+          "project_id": { "type": "string" },
+          "lane_id": { "type": "string" },
+          "track_id": { "type": "string" },
+          "param": { "type": "string" },
+          "deleted": { "type": "boolean" },
+          "point_count": { "type": "integer" },
+          "revision": { "type": "integer" },
+          "error": {
+            "type": "object",
+            "properties": {
+              "code": { "type": "string" },
+              "message": { "type": "string" },
+              "current_revision": { "type": "integer" }
+            },
+            "additionalProperties": false
+          }
+        },
+        "required": ["ok"],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "arrangement_plan",
+      "description": "Generate a deterministic multi-act arrangement blueprint (loop-tiled clips, build-ups, breakdowns, drops, risers, impacts, and filter/sidechain/dub-delay automation lanes) from a project's sample bank for 0.5 to 240 minutes.",
+      "handler": "python",
+      "permissions": [
+        "data.read"
+      ],
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "project_id": { "type": "string", "maxLength": 64 },
+          "genre": {
+            "type": "string",
+            "enum": ["dark_minimal_techno", "hypnotic_techno", "dub_techno", "industrial_techno", "ambient_electronic", "house"]
+          },
+          "duration_minutes": { "type": "number", "minimum": 0.5, "maximum": 240 },
+          "bpm": { "type": "integer", "minimum": 20, "maximum": 320 },
+          "root": { "type": "string", "maxLength": 4 },
+          "scale": { "type": "string", "enum": ["major", "minor", "dorian", "mixolydian", "phrygian", "lydian"] },
+          "seed": { "type": "integer", "minimum": 0, "maximum": 4294967295 },
+          "section_offset": { "type": "integer", "minimum": 0 },
+          "section_limit": { "type": "integer", "minimum": 1, "maximum": 40 },
+          "sample_bank": {
+            "type": "array",
+            "maxItems": 128,
+            "items": {
+              "type": "object",
+              "properties": {
+                "audio_ref_id": { "type": "string", "maxLength": 120 },
+                "role": { "type": "string", "maxLength": 32 },
+                "bars": { "type": "number", "exclusiveMinimum": 0 },
+                "name": { "type": "string", "maxLength": 80 }
+              },
+              "required": ["audio_ref_id"],
+              "additionalProperties": false
+            }
+          }
+        },
+        "required": ["project_id"],
+        "additionalProperties": false
+      },
+      "output_schema": {
+        "type": "object",
+        "properties": {
+          "ok": { "type": "boolean" },
+          "project_id": { "type": "string" },
+          "genre": { "type": "string" },
+          "bpm": { "type": "integer" },
+          "root": { "type": "string" },
+          "scale": { "type": "string" },
+          "seed": { "type": "integer" },
+          "total_bars": { "type": "integer" },
+          "total_ticks": { "type": "integer" },
+          "duration_s": { "type": "number" },
+          "total_sections": { "type": "integer" },
+          "section_offset": { "type": "integer" },
+          "next_section_offset": { "type": ["integer", "null"] },
+          "sample_roles_available": { "type": "array", "items": { "type": "string" } },
+          "recommended_missing_roles": { "type": "array", "items": { "type": "string" } },
+          "sections": {
+            "type": "array",
+            "maxItems": 40,
+            "items": {
+              "type": "object",
+              "properties": {
+                "index": { "type": "integer" },
+                "act": { "type": "integer" },
+                "kind": { "type": "string" },
+                "label": { "type": "string" },
+                "start_bar": { "type": "integer" },
+                "bars": { "type": "integer" },
+                "start_tick": { "type": "integer" },
+                "length_ticks": { "type": "integer" },
+                "energy": { "type": "number" },
+                "active_roles": { "type": "array", "maxItems": 16, "items": { "type": "string" } }
+              },
+              "additionalProperties": false
+            }
+          },
+          "tracks": {
+            "type": "array",
+            "maxItems": 32,
+            "items": {
+              "type": "object",
+              "properties": {
+                "id": { "type": "string" },
+                "name": { "type": "string" },
+                "kind": { "type": "string" },
+                "voice": { "type": "string" },
+                "role": { "type": "string" },
+                "color": { "type": "string" },
+                "order": { "type": "integer" },
+                "gain": { "type": "number" },
+                "pan": { "type": "number" },
+                "mute": { "type": "boolean" },
+                "solo": { "type": "boolean" }
+              },
+              "additionalProperties": false
+            }
+          },
+          "clips": {
+            "type": "array",
+            "maxItems": 400,
+            "items": {
+              "type": "object",
+              "properties": {
+                "id": { "type": "string" },
+                "track_id": { "type": "string" },
+                "kind": { "type": "string" },
+                "name": { "type": "string" },
+                "audio_ref_id": { "type": "string" },
+                "start_tick": { "type": "integer" },
+                "length_ticks": { "type": "integer" },
+                "loop_enabled": { "type": "boolean" },
+                "loop_length_ticks": { "type": "integer" },
+                "gain_db": { "type": "number" },
+                "fade_in_ticks": { "type": "integer" },
+                "fade_out_ticks": { "type": "integer" }
+              },
+              "additionalProperties": false
+            }
+          },
+          "automation": {
+            "type": "array",
+            "maxItems": 64,
+            "items": {
+              "type": "object",
+              "properties": {
+                "id": { "type": "string" },
+                "track_id": { "type": "string" },
+                "param": { "type": "string" },
+                "enabled": { "type": "boolean" },
+                "generated": { "type": "boolean" },
+                "points": {
+                  "type": "array",
+                  "maxItems": 500,
+                  "items": {
+                    "type": "object",
+                    "properties": {
+                      "tick": { "type": "integer" },
+                      "value": { "type": "number" },
+                      "curve": { "type": "string" }
+                    },
+                    "additionalProperties": false
+                  }
+                }
+              },
+              "additionalProperties": false
+            }
+          },
+          "error": {
+            "type": "object",
+            "properties": { "code": { "type": "string" }, "message": { "type": "string" } },
+            "additionalProperties": false
+          }
+        },
+        "required": ["ok"],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "arrangement_apply",
+      "description": "Atomically plan and apply a complete multi-act arrangement (tracks, loop-tiled clips, and automation lanes) in a single revision-checked idempotent SQLite transaction, pruning obsolete generated records.",
+      "handler": "python",
+      "permissions": [
+        "data.read",
+        "data.write"
+      ],
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "project_id": { "type": "string", "maxLength": 64 },
+          "expected_revision": { "type": "integer", "minimum": 1 },
+          "request_id": { "type": "string", "maxLength": 128 },
+          "genre": {
+            "type": "string",
+            "enum": ["dark_minimal_techno", "hypnotic_techno", "dub_techno", "industrial_techno", "ambient_electronic", "house"]
+          },
+          "duration_minutes": { "type": "number", "minimum": 0.5, "maximum": 240 },
+          "bpm": { "type": "integer", "minimum": 20, "maximum": 320 },
+          "root": { "type": "string", "maxLength": 4 },
+          "scale": { "type": "string", "enum": ["major", "minor", "dorian", "mixolydian", "phrygian", "lydian"] },
+          "seed": { "type": "integer", "minimum": 0, "maximum": 4294967295 },
+          "replace_generated": { "type": "boolean" },
+          "sample_bank": {
+            "type": "array",
+            "maxItems": 128,
+            "items": {
+              "type": "object",
+              "properties": {
+                "audio_ref_id": { "type": "string", "maxLength": 120 },
+                "role": { "type": "string", "maxLength": 32 },
+                "bars": { "type": "number", "exclusiveMinimum": 0 },
+                "name": { "type": "string", "maxLength": 80 }
+              },
+              "required": ["audio_ref_id"],
+              "additionalProperties": false
+            }
+          }
+        },
+        "required": ["project_id", "expected_revision", "request_id"],
+        "additionalProperties": false
+      },
+      "output_schema": {
+        "type": "object",
+        "properties": {
+          "ok": { "type": "boolean" },
+          "project_id": { "type": "string" },
+          "revision": { "type": "integer" },
+          "genre": { "type": "string" },
+          "bpm": { "type": "integer" },
+          "root": { "type": "string" },
+          "scale": { "type": "string" },
+          "seed": { "type": "integer" },
+          "total_bars": { "type": "integer" },
+          "total_ticks": { "type": "integer" },
+          "duration_s": { "type": "number" },
+          "total_sections": { "type": "integer" },
+          "tracks_applied": { "type": "integer" },
+          "clips_applied": { "type": "integer" },
+          "automation_lanes_applied": { "type": "integer" },
+          "removed_stale_clips": { "type": "integer" },
+          "removed_stale_lanes": { "type": "integer" },
+          "error": {
+            "type": "object",
+            "properties": {
+              "code": { "type": "string" },
+              "message": { "type": "string" },
+              "current_revision": { "type": "integer" }
+            },
+            "additionalProperties": false
+          }
+        },
+        "required": ["ok"],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "arrangement_render",
+      "description": "Stream-render a project's loop-tiled audio clips, MIDI tracks, and time-varying automation curves to WAV or lossless FLAC off C: (up to 4 hours, bounded streaming chunk memory plus window-scoped float32 sample cache, optional DSP pre-rolled audition window, and optional resumable multi-step job mode via max_wall_seconds/job_id/cancel).",
+      "handler": "python",
+      "permissions": [
+        "data.read",
+        "data.write"
+      ],
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "project_id": { "type": "string", "maxLength": 64 },
+          "format": { "type": "string", "enum": ["wav", "flac"] },
+          "sample_rate": { "type": "integer", "enum": [44100, 48000] },
+          "start_seconds": { "type": "number", "minimum": 0 },
+          "end_seconds": { "type": "number", "exclusiveMinimum": 0 },
+          "master_gain": { "type": "number", "minimum": 0.05, "maximum": 2.0 },
+          "output_name": { "type": "string", "maxLength": 80 },
+          "max_wall_seconds": { "type": "number", "minimum": 0.2, "maximum": 540 },
+          "job_id": { "type": "string", "maxLength": 64 },
+          "cancel": { "type": "boolean" }
+        },
+        "required": ["project_id"],
+        "additionalProperties": false
+      },
+      "output_schema": {
+        "type": "object",
+        "properties": {
+          "ok": { "type": "boolean" },
+          "project_id": { "type": "string" },
+          "revision": { "type": "integer" },
+          "job_id": { "type": "string" },
+          "done": { "type": "boolean" },
+          "cancelled": { "type": "boolean" },
+          "progress_pct": { "type": "number" },
+          "rendered_seconds": { "type": "number" },
+          "total_seconds": { "type": "number" },
+          "format": { "type": "string" },
+          "relative_path": { "type": "string" },
+          "sha256": { "type": "string" },
+          "bytes": { "type": "integer" },
+          "sample_rate": { "type": "integer" },
+          "channels": { "type": "integer" },
+          "sample_width": { "type": "integer" },
+          "start_seconds": { "type": "number" },
+          "end_seconds": { "type": "number" },
+          "duration_s": { "type": "number" },
+          "chunks_streamed": { "type": "integer" },
+          "active_tracks": { "type": "integer" },
+          "peak_dbfs": { "type": "number" },
+          "rms_dbfs": { "type": "number" },
+          "clipped_samples": { "type": "integer" },
+          "pre_limiter_overload_samples": { "type": "integer" },
+          "backend_accel": { "type": "string" },
+          "error": {
+            "type": "object",
+            "properties": { "code": { "type": "string" }, "message": { "type": "string" } },
+            "additionalProperties": false
+          }
+        },
+        "required": ["ok"],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "audio_read",
+      "description": "Read a project audio sample/WAV under data/ in bounded base64 chunks for browser WebAudio playback under strict CSP. Requires audio_ref_id or relative_path.",
+      "handler": "python",
+      "permissions": [
+        "data.read"
+      ],
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "project_id": { "type": "string", "maxLength": 64 },
+          "audio_ref_id": { "type": "string", "maxLength": 120 },
+          "relative_path": { "type": "string", "maxLength": 260 },
+          "offset": { "type": "integer", "minimum": 0 },
+          "limit": { "type": "integer", "minimum": 1, "maximum": 18000 }
+        },
+        "required": ["project_id"],
+        "additionalProperties": false
+      },
+      "output_schema": {
+        "type": "object",
+        "properties": {
+          "ok": { "type": "boolean" },
+          "project_id": { "type": "string" },
+          "audio_ref_id": { "type": ["string", "null"] },
+          "relative_path": { "type": "string" },
+          "total_bytes": { "type": "integer" },
+          "base64": { "type": "string" },
+          "next_offset": { "type": "integer" },
+          "done": { "type": "boolean" },
+          "error": {
+            "type": "object",
+            "properties": { "code": { "type": "string" }, "message": { "type": "string" } },
             "additionalProperties": false
           }
         },

@@ -77,6 +77,23 @@ def tx(con: sqlite3.Connection):
         raise
 
 
+@contextmanager
+def read_tx(con: sqlite3.Connection):
+    """Consistent read snapshot across multiple SELECT statements."""
+    if con.in_transaction:
+        yield
+        return
+    con.execute("BEGIN DEFERRED")
+    try:
+        yield
+        if con.in_transaction:
+            con.execute("COMMIT")
+    except BaseException:
+        if con.in_transaction:
+            con.execute("ROLLBACK")
+        raise
+
+
 def bump(con: sqlite3.Connection, label: str, now_ns: int | None = None) -> int:
     """Advance host app_state watermark when app_state table exists."""
     ts = now_ns or time.time_ns()

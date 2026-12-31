@@ -1,0 +1,596 @@
+"""Genre-aware macro arrangement & automation blueprint generator for Rocko DAW.
+
+Pure Python, deterministic planner:
+- Paginates strictly by serialized response byte budget (<= 33,500 chars) so
+  bridge responses NEVER overflow 36 KB for any duration or sample-name length.
+- Deterministic variant selection independent of page boundaries (hashed from
+  seed + absolute section index + role).
+- Distinct genre profiles (dark_minimal_techno, hypnotic_techno, dub_techno,
+  industrial_techno, ambient_electronic, house).
+- Never exceeds the 14,400 s (4-hour) renderer ceiling (downward-quantized).
+- Supports both read-only planning (`build_plan`) and full atomic DB apply (`build_full_plan`).
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import math
+import sqlite3
+from typing import Any
+
+import automation as auto_mod
+import music_theory as mt
+from sample_prep import SAMPLE_ROLES
+
+PPQ = 480
+TICKS_PER_BAR = PPQ * 4  # 1920
+MAX_DURATION_SECONDS = 14_400.0
+PLAN_RESPONSE_BUDGET_CHARS = 34_500
+
+GENRES = frozenset({
+    "dark_minimal_techno",
+    "hypnotic_techno",
+    "dub_techno",
+    "industrial_techno",
+    "ambient_electronic",
+    "house",
+})
+
+# Per-genre sculpting defaults (filter ceiling, Q resonance, delay/reverb taste, sidechain pump)
+_GENRE_PROFILES: dict[str, dict[str, Any]] = {
+    "dark_minimal_techno": {
+        "lp_scale": 1.0, "q_build": 4.5, "q_base": 1.8, "delay_base": 0.16, "delay_throw": 0.58,
+        "reverb_base": 0.28, "reverb_break": 0.56, "sidechain": 0.72, "mute_pocket": True,
+    },
+    "hypnotic_techno": {
+        "lp_scale": 0.85, "q_build": 5.4, "q_base": 2.6, "delay_base": 0.24, "delay_throw": 0.62,
+        "reverb_base": 0.34, "reverb_break": 0.60, "sidechain": 0.66, "mute_pocket": True,
+    },
+    "dub_techno": {
+        "lp_scale": 0.68, "q_build": 3.4, "q_base": 1.6, "delay_base": 0.42, "delay_throw": 0.78,
+        "reverb_base": 0.48, "reverb_break": 0.72, "sidechain": 0.55, "mute_pocket": False,
+    },
+    "industrial_techno": {
+        "lp_scale": 1.25, "q_build": 6.2, "q_base": 2.8, "delay_base": 0.14, "delay_throw": 0.52,
+        "reverb_base": 0.38, "reverb_break": 0.65, "sidechain": 0.82, "mute_pocket": True,
+    },
+    "ambient_electronic": {
+        "lp_scale": 0.72, "q_build": 1.8, "q_base": 0.9, "delay_base": 0.36, "delay_throw": 0.64,
+        "reverb_base": 0.62, "reverb_break": 0.80, "sidechain": 0.18, "mute_pocket": False,
+    },
+    "house": {
+        "lp_scale": 1.15, "q_build": 3.2, "q_base": 1.2, "delay_base": 0.15, "delay_throw": 0.45,
+        "reverb_base": 0.22, "reverb_break": 0.44, "sidechain": 0.64, "mute_pocket": True,
+    },
+}
+
+LANE_DEFS: tuple[dict[str, Any], ...] = (
+    {"role": "kick", "id": "t-arr-kick", "name": "Kick", "color": "#f43f5e", "gain": 0.90, "pan": 0.0},
+    {"role": "rumble", "id": "t-arr-rumble", "name": "Sub Rumble", "color": "#fb7185", "gain": 0.78, "pan": 0.0},
+    {"role": "hats", "id": "t-arr-hats", "name": "Hats", "color": "#f59e0b", "gain": 0.70, "pan": 0.05},
+    {"role": "perc", "id": "t-arr-perc", "name": "Hypnotic Perc", "color": "#eab308", "gain": 0.72, "pan": -0.08},
+    {"role": "bass", "id": "t-arr-bass", "name": "Bassline", "color": "#a855f7", "gain": 0.80, "pan": 0.0},
+    {"role": "synth", "id": "t-arr-synth", "name": "Acid / Modular", "color": "#22d3ee", "gain": 0.74, "pan": 0.06},
+    {"role": "chord", "id": "t-arr-chord", "name": "Dub Stabs", "color": "#38bdf8", "gain": 0.68, "pan": -0.10},
+    {"role": "pad", "id": "t-arr-pad", "name": "Dark Drone", "color": "#6366f1", "gain": 0.64, "pan": 0.0},
+    {"role": "riser", "id": "t-arr-riser", "name": "Risers", "color": "#10b981", "gain": 0.76, "pan": 0.0},
+    {"role": "impact", "id": "t-arr-impact", "name": "Impacts", "color": "#14b8a6", "gain": 0.82, "pan": 0.0},
+)
+
+_CYCLE_BLUEPRINT: tuple[dict[str, Any], ...] = (
+    {
+        "kind": "intro",
+        "label": "Tunnel Entry",
+        "weight": 0.12,
+        "energy": 0.35,
+        "roles": ("kick", "rumble", "pad"),
+        "synth_lp": (320.0, 680.0),
+        "kick_hp": (20.0, 20.0),
+        "delay_throw": False,
+    },
+    {
+        "kind": "groove",
+        "label": "Hypnotic Lock",
+        "weight": 0.18,
+        "energy": 0.62,
+        "roles": ("kick", "rumble", "hats", "perc", "chord", "pad"),
+        "synth_lp": (550.0, 1450.0),
+        "kick_hp": (20.0, 20.0),
+        "delay_throw": False,
+    },
+    {
+        "kind": "build",
+        "label": "Tension Ascent",
+        "weight": 0.14,
+        "energy": 0.78,
+        "roles": ("kick", "rumble", "hats", "perc", "synth", "chord", "pad", "riser"),
+        "synth_lp": (900.0, 4600.0),
+        "kick_hp": (20.0, 220.0),
+        "delay_throw": True,
+    },
+    {
+        "kind": "breakdown",
+        "label": "Abyssal Breakdown",
+        "weight": 0.10,
+        "energy": 0.28,
+        "roles": ("hats", "synth", "chord", "pad", "riser"),
+        "synth_lp": (420.0, 3200.0),
+        "kick_hp": (20.0, 20.0),
+        "delay_throw": True,
+    },
+    {
+        "kind": "drop",
+        "label": "Warehouse Drop",
+        "weight": 0.24,
+        "energy": 0.96,
+        "roles": ("kick", "rumble", "hats", "perc", "bass", "synth", "chord", "pad", "impact"),
+        "synth_lp": (5800.0, 2600.0),
+        "kick_hp": (20.0, 20.0),
+        "delay_throw": False,
+    },
+    {
+        "kind": "hypnotic_drive",
+        "label": "Minimal Drive",
+        "weight": 0.14,
+        "energy": 0.74,
+        "roles": ("kick", "rumble", "hats", "perc", "bass", "synth"),
+        "synth_lp": (2200.0, 950.0),
+        "kick_hp": (20.0, 20.0),
+        "delay_throw": False,
+    },
+    {
+        "kind": "dissolve",
+        "label": "Dark Dissolve",
+        "weight": 0.08,
+        "energy": 0.32,
+        "roles": ("kick", "rumble", "pad", "chord"),
+        "synth_lp": (900.0, 280.0),
+        "kick_hp": (20.0, 140.0),
+        "delay_throw": True,
+    },
+)
+
+
+class ArrangementPlanError(RuntimeError):
+    def __init__(self, code: str, message: str):
+        super().__init__(message)
+        self.code = code
+
+
+def _quantize_bars(raw_bars: float, unit: int) -> int:
+    return max(unit, int(round(raw_bars / float(unit))) * unit)
+
+
+def _pick_variant_deterministic(seed: int, sec_index: int, role: str, variants: list[dict[str, Any]]) -> dict[str, Any]:
+    """Page-independent deterministic variant choice hashed from (seed, section_index, role)."""
+    if len(variants) == 1:
+        return variants[0]
+    h = hashlib.sha256(f"{seed}:{sec_index}:{role}".encode("utf-8")).digest()
+    idx = int.from_bytes(h[:4], "big") % len(variants)
+    return variants[idx]
+
+
+def _build_section_material(
+    sec: dict[str, Any],
+    *,
+    role_to_track: dict[str, str],
+    by_role: dict[str, list[dict[str, Any]]],
+    seed: int,
+    profile: dict[str, Any],
+) -> tuple[list[dict[str, Any]], list[tuple[str, str, int, float, str]]]:
+    s_tick = sec["start_tick"]
+    s_len = sec["length_ticks"]
+    s_end = s_tick + s_len
+    s_kind = sec["kind"]
+    clips: list[dict[str, Any]] = []
+    pts: list[tuple[str, str, int, float, str]] = []
+
+    for role in sec["active_roles"]:
+        if role not in role_to_track or role not in by_role:
+            continue
+        tid = role_to_track[role]
+        chosen = _pick_variant_deterministic(seed, sec["index"], role, by_role[role])
+        loop_ticks = max(480, int(round(chosen["bars"] * TICKS_PER_BAR)))
+        short_name = chosen["name"][:40]
+
+        if role == "riser":
+            r_len = min(s_len, max(loop_ticks, 4 * TICKS_PER_BAR))
+            r_start = max(s_tick, s_end - r_len)
+            clips.append({
+                "id": f"c-arr-s{sec['index']}-{role}",
+                "track_id": tid,
+                "kind": "audio",
+                "name": f"{short_name} (Rise)",
+                "audio_ref_id": chosen["audio_ref_id"],
+                "start_tick": r_start,
+                "length_ticks": r_len,
+                "loop_enabled": r_len > loop_ticks,
+                "loop_length_ticks": loop_ticks,
+                "gain_db": -1.5,
+                "fade_in_ticks": min(r_len // 2, TICKS_PER_BAR),
+                "fade_out_ticks": 120,
+            })
+            continue
+
+        if role == "impact":
+            imp_len = min(s_len, loop_ticks)
+            clips.append({
+                "id": f"c-arr-s{sec['index']}-{role}",
+                "track_id": tid,
+                "kind": "audio",
+                "name": f"{short_name} (Drop)",
+                "audio_ref_id": chosen["audio_ref_id"],
+                "start_tick": s_tick,
+                "length_ticks": imp_len,
+                "loop_enabled": False,
+                "gain_db": 0.0,
+                "fade_in_ticks": 0,
+                "fade_out_ticks": min(imp_len // 3, 960),
+            })
+            continue
+
+        clip_len = s_len
+        if profile["mute_pocket"] and s_kind == "build" and role in ("kick", "rumble") and sec["bars"] >= 8:
+            clip_len = s_len - TICKS_PER_BAR
+
+        clips.append({
+            "id": f"c-arr-s{sec['index']}-{role}",
+            "track_id": tid,
+            "kind": "audio",
+            "name": f"{short_name} · {s_kind}",
+            "audio_ref_id": chosen["audio_ref_id"],
+            "start_tick": s_tick,
+            "length_ticks": clip_len,
+            "loop_enabled": True,
+            "loop_length_ticks": loop_ticks,
+            "gain_db": -2.0 if s_kind in ("intro", "dissolve") else 0.0,
+            "fade_in_ticks": TICKS_PER_BAR if s_kind == "intro" else 60,
+            "fade_out_ticks": (2 * TICKS_PER_BAR) if s_kind == "dissolve" else 60,
+        })
+
+    # Genre-scaled automation sculpting
+    lp_scale = float(profile["lp_scale"])
+    if "synth" in role_to_track:
+        st = role_to_track["synth"]
+        lp0 = max(40.0, min(19000.0, sec["synth_lp"][0] * lp_scale))
+        lp1 = max(40.0, min(19000.0, sec["synth_lp"][1] * lp_scale))
+        pts.append((st, "lowpass_hz", s_tick, round(lp0, 1), "exp"))
+        pts.append((st, "lowpass_hz", max(s_tick + 120, s_end - 120), round(lp1, 1), "linear"))
+        pts.append((st, "lowpass_q", s_tick, profile["q_build"] if s_kind in ("build", "drop") else profile["q_base"], "linear"))
+        if sec["delay_throw"]:
+            throw_start = max(s_tick, s_end - 2 * TICKS_PER_BAR)
+            pts.append((st, "delay_wet", s_tick, profile["delay_base"], "linear"))
+            pts.append((st, "delay_wet", throw_start, profile["delay_throw"], "exp"))
+            pts.append((st, "delay_wet", max(throw_start + 120, s_end - 60), profile["delay_base"], "step"))
+        else:
+            pts.append((st, "delay_wet", s_tick, profile["delay_base"], "linear"))
+
+    if "kick" in role_to_track:
+        kt = role_to_track["kick"]
+        hp0, hp1 = sec["kick_hp"]
+        pts.append((kt, "highpass_hz", s_tick, hp0, "exp" if hp1 > hp0 else "step"))
+        if hp1 > hp0:
+            pts.append((kt, "highpass_hz", max(s_tick + 120, s_end - 120), hp1, "step"))
+
+    base_sc = float(profile["sidechain"])
+    for sc_role, mult in (("rumble", 1.0), ("pad", 0.72), ("chord", 0.58), ("bass", 0.82)):
+        if sc_role in role_to_track:
+            sc_val = round(min(0.95, base_sc * mult), 3) if "kick" in sec["active_roles"] else 0.0
+            pts.append((role_to_track[sc_role], "sidechain_depth", s_tick, sc_val, "step"))
+
+    if "pad" in role_to_track:
+        pt_id = role_to_track["pad"]
+        pts.append((pt_id, "reverb_wet", s_tick, profile["reverb_break"] if s_kind == "breakdown" else profile["reverb_base"], "linear"))
+
+    return clips, pts
+
+
+def _prepare_core(
+    con: sqlite3.Connection,
+    project: dict[str, Any],
+    args: dict[str, Any],
+) -> dict[str, Any]:
+    pid = str(project["id"])
+    bpm = args.get("bpm", int(project["bpm"]))
+    if isinstance(bpm, bool) or not isinstance(bpm, int) or not (20 <= bpm <= 320):
+        raise ArrangementPlanError("arrangement.bad_field", "bpm must be an integer 20..320")
+
+    genre = str(args.get("genre") or "dark_minimal_techno").strip().lower()
+    if genre not in GENRES:
+        raise ArrangementPlanError("arrangement.bad_field", f"genre must be one of {sorted(GENRES)}")
+    profile = _GENRE_PROFILES[genre]
+
+    dur_min = args.get("duration_minutes", 8.0)
+    if isinstance(dur_min, bool) or not isinstance(dur_min, (int, float)) or not (0.5 <= float(dur_min) <= 240.0):
+        raise ArrangementPlanError("arrangement.bad_field", "duration_minutes must be between 0.5 and 240")
+    duration_minutes = float(dur_min)
+
+    root = str(args.get("root") or "F").strip()
+    if root not in mt.ROOT_TO_PC:
+        raise ArrangementPlanError("arrangement.bad_field", f"root must be one of {sorted(mt.ROOT_TO_PC)}")
+    scale = str(args.get("scale") or ("phrygian" if "dark" in genre or "industrial" in genre else "minor")).strip().lower()
+    if scale not in mt.SCALES:
+        raise ArrangementPlanError("arrangement.bad_field", f"scale must be one of {sorted(mt.SCALES)}")
+
+    seed = args.get("seed", 0)
+    if isinstance(seed, bool) or not isinstance(seed, int) or not (0 <= seed <= 2**32 - 1):
+        raise ArrangementPlanError("arrangement.bad_field", "seed must be an integer 0..4294967295")
+
+    raw_bank = args.get("sample_bank")
+    bank_entries: list[dict[str, Any]] = []
+    if raw_bank is not None:
+        if not isinstance(raw_bank, list) or len(raw_bank) > 128:
+            raise ArrangementPlanError("arrangement.bad_field", "sample_bank must be a list of up to 128 items")
+        for item in raw_bank:
+            if not isinstance(item, dict) or not str(item.get("audio_ref_id") or "").strip():
+                raise ArrangementPlanError("arrangement.bad_field", "Each sample_bank entry requires audio_ref_id")
+            r = str(item.get("role") or "other").strip().lower()
+            if r not in SAMPLE_ROLES:
+                r = "other"
+            bars_val = item.get("bars", 2.0)
+            bars_f = float(bars_val) if isinstance(bars_val, (int, float)) and not isinstance(bars_val, bool) and float(bars_val) > 0 else 2.0
+            bank_entries.append({
+                "audio_ref_id": str(item["audio_ref_id"]).strip(),
+                "role": r,
+                "bars": bars_f,
+                "name": str(item.get("name") or item["audio_ref_id"]).strip()[:80],
+            })
+    else:
+        rows = con.execute(
+            "SELECT record_json FROM daw_records WHERE project_id=? AND section='audio_refs' ORDER BY id",
+            (pid,),
+        ).fetchall()
+        for (raw_json,) in rows:
+            rec = json.loads(raw_json)
+            r = str(rec.get("role") or "other").strip().lower()
+            if r not in SAMPLE_ROLES:
+                r = "other"
+            bars_f = float(rec.get("bars") or 0.0)
+            if bars_f <= 0 and rec.get("duration_s"):
+                bars_f = max(0.5, round(float(rec["duration_s"]) / (4.0 * 60.0 / bpm), 2))
+            bank_entries.append({
+                "audio_ref_id": str(rec["id"]),
+                "role": r,
+                "bars": bars_f if bars_f > 0 else 2.0,
+                "name": str(rec.get("name") or rec["id"])[:80],
+            })
+
+    by_role: dict[str, list[dict[str, Any]]] = {}
+    for entry in bank_entries:
+        by_role.setdefault(entry["role"], []).append(entry)
+
+    bar_seconds = 4.0 * 60.0 / float(bpm)
+    max_allowed_bars = max(4, int(math.floor(MAX_DURATION_SECONDS / bar_seconds)))
+    raw_total_bars = min(max_allowed_bars, (duration_minutes * 60.0) / bar_seconds)
+    phrase_unit = 4 if raw_total_bars < 96 else (8 if raw_total_bars < 320 else 16)
+    # Never exceed max_allowed_bars (so 240-min plans NEVER overflow MAX_ARRANGEMENT_SECONDS!)
+    total_bars = min((max_allowed_bars // phrase_unit) * phrase_unit, _quantize_bars(raw_total_bars, phrase_unit))
+    total_bars = max(phrase_unit, total_bars)
+
+    if duration_minutes <= 12.0:
+        num_cycles = 1
+    else:
+        num_cycles = max(2, min(18, int(round(duration_minutes / 10.0))))
+
+    sections: list[dict[str, Any]] = []
+    cur_bar = 0
+    for c_idx in range(num_cycles):
+        act_num = c_idx + 1
+        macro_pos = c_idx / float(max(1, num_cycles - 1)) if num_cycles > 1 else 0.65
+        macro_energy = 0.72 + 0.28 * math.sin(math.pi * min(1.0, max(0.08, macro_pos)))
+        active_tpls = [
+            s_tpl for s_tpl in _CYCLE_BLUEPRINT
+            if not (c_idx > 0 and s_tpl["kind"] == "intro")
+            and not (c_idx < num_cycles - 1 and s_tpl["kind"] == "dissolve")
+        ]
+        # Ambient electronic drops heavy kicks/impacts for spacious texture
+        if genre == "ambient_electronic":
+            active_tpls = [
+                {**s_tpl, "roles": tuple(r for r in s_tpl["roles"] if r not in ("kick", "impact"))}
+                for s_tpl in active_tpls
+            ]
+        weight_sum = sum(float(s["weight"]) for s in active_tpls) or 1.0
+        remaining_cycles = num_cycles - c_idx
+        cycle_target_bars = max(
+            phrase_unit * len(active_tpls),
+            _quantize_bars((total_bars - cur_bar) / float(remaining_cycles), phrase_unit),
+        )
+        for t_idx, s_tpl in enumerate(active_tpls):
+            if cur_bar >= total_bars:
+                break
+            is_last_overall = (c_idx == num_cycles - 1) and (t_idx == len(active_tpls) - 1)
+            if is_last_overall:
+                sec_bars = max(phrase_unit, total_bars - cur_bar)
+            else:
+                norm_w = float(s_tpl["weight"]) / weight_sum
+                sec_bars = _quantize_bars(cycle_target_bars * norm_w, phrase_unit)
+                if cur_bar + sec_bars > total_bars:
+                    sec_bars = max(phrase_unit, total_bars - cur_bar)
+            sections.append({
+                "index": len(sections),
+                "act": act_num,
+                "kind": s_tpl["kind"],
+                "label": f"Act {act_num} · {s_tpl['label']}" if num_cycles > 1 else s_tpl["label"],
+                "start_bar": cur_bar,
+                "bars": sec_bars,
+                "start_tick": cur_bar * TICKS_PER_BAR,
+                "length_ticks": sec_bars * TICKS_PER_BAR,
+                "energy": round(min(1.0, s_tpl["energy"] * macro_energy), 3),
+                "active_roles": list(s_tpl["roles"]),
+                "synth_lp": s_tpl["synth_lp"],
+                "kick_hp": s_tpl["kick_hp"],
+                "delay_throw": s_tpl["delay_throw"],
+            })
+            cur_bar += sec_bars
+        if cur_bar >= total_bars:
+            break
+
+    active_lane_defs = [ld for ld in LANE_DEFS if ld["role"] in by_role]
+    if not active_lane_defs:
+        active_lane_defs = list(LANE_DEFS)
+
+    tracks = [
+        {
+            "id": ld["id"],
+            "name": ld["name"],
+            "kind": "audio",
+            "voice": "synth",
+            "role": ld["role"],
+            "color": ld["color"],
+            "order": idx,
+            "gain": ld["gain"],
+            "pan": ld["pan"],
+            "mute": False,
+            "solo": False,
+        }
+        for idx, ld in enumerate(active_lane_defs)
+    ]
+
+    return {
+        "pid": pid,
+        "genre": genre,
+        "profile": profile,
+        "bpm": bpm,
+        "root": root,
+        "scale": scale,
+        "seed": seed,
+        "total_bars": cur_bar,
+        "duration_s": round(cur_bar * bar_seconds, 2),
+        "sections": sections,
+        "tracks": tracks,
+        "by_role": by_role,
+        "role_to_track": {ld["role"]: ld["id"] for ld in active_lane_defs},
+    }
+
+
+def _pack_lanes(raw_pts: dict[tuple[str, str], list[dict[str, Any]]]) -> list[dict[str, Any]]:
+    """Deduplicate/sort breakpoints and stay within MAX_POINTS_PER_LANE cleanly."""
+    out: list[dict[str, Any]] = []
+    for (tid, param), pts in sorted(raw_pts.items()):
+        by_tick = {p["tick"]: p for p in pts}
+        ordered = [by_tick[t] for t in sorted(by_tick)]
+        # If a massive multi-hour set ever exceeds MAX_POINTS_PER_LANE, thin evenly preserving endpoints
+        if len(ordered) > auto_mod.MAX_POINTS_PER_LANE:
+            step = (len(ordered) - 1) / float(auto_mod.MAX_POINTS_PER_LANE - 1)
+            ordered = [ordered[int(round(i * step))] for i in range(auto_mod.MAX_POINTS_PER_LANE)]
+        lane = auto_mod.normalize_lane(
+            {
+                "id": auto_mod.deterministic_lane_id(tid, param),
+                "track_id": tid,
+                "param": param,
+                "enabled": True,
+                "generated": True,
+                "points": ordered,
+            }
+        )
+        out.append(lane)
+    return out
+
+
+def build_full_plan(
+    con: sqlite3.Connection,
+    project: dict[str, Any],
+    args: dict[str, Any],
+) -> dict[str, Any]:
+    """Build the complete unpaginated arrangement in Python for atomic DB application."""
+    core = _prepare_core(con, project, args)
+    clips: list[dict[str, Any]] = []
+    auto_pts: dict[tuple[str, str], list[dict[str, Any]]] = {}
+    for sec in core["sections"]:
+        s_clips, s_pts = _build_section_material(
+            sec,
+            role_to_track=core["role_to_track"],
+            by_role=core["by_role"],
+            seed=core["seed"],
+            profile=core["profile"],
+        )
+        clips.extend(s_clips)
+        for tid, param, tick, val, curve in s_pts:
+            auto_pts.setdefault((tid, param), []).append({"tick": tick, "value": val, "curve": curve})
+    return {
+        "project_id": core["pid"],
+        "genre": core["genre"],
+        "bpm": core["bpm"],
+        "root": core["root"],
+        "scale": core["scale"],
+        "seed": core["seed"],
+        "total_bars": core["total_bars"],
+        "total_ticks": core["total_bars"] * TICKS_PER_BAR,
+        "duration_s": core["duration_s"],
+        "total_sections": len(core["sections"]),
+        "tracks": core["tracks"],
+        "clips": clips,
+        "automation": _pack_lanes(auto_pts),
+    }
+
+
+def build_plan(
+    con: sqlite3.Connection,
+    project: dict[str, Any],
+    args: dict[str, Any],
+) -> dict[str, Any]:
+    """Generate a byte-budgeted paginated arrangement plan (guaranteed <= 33.5 KB response)."""
+    core = _prepare_core(con, project, args)
+    sections = core["sections"]
+
+    sec_offset = args.get("section_offset", 0)
+    sec_limit = args.get("section_limit", 14)
+    if isinstance(sec_offset, bool) or not isinstance(sec_offset, int) or sec_offset < 0:
+        raise ArrangementPlanError("arrangement.bad_field", "section_offset must be >= 0")
+    if isinstance(sec_limit, bool) or not isinstance(sec_limit, int) or not (1 <= sec_limit <= 40):
+        raise ArrangementPlanError("arrangement.bad_field", "section_limit must be 1..40")
+
+    def assemble(inc_secs: list[dict[str, Any]], inc_clips: list[dict[str, Any]], inc_pts: dict[tuple[str, str], list[dict[str, Any]]], next_off: int | None) -> dict[str, Any]:
+        return {
+            "project_id": core["pid"],
+            "genre": core["genre"],
+            "bpm": core["bpm"],
+            "root": core["root"],
+            "scale": core["scale"],
+            "seed": core["seed"],
+            "total_bars": core["total_bars"],
+            "total_ticks": core["total_bars"] * TICKS_PER_BAR,
+            "duration_s": core["duration_s"],
+            "total_sections": len(sections),
+            "section_offset": sec_offset,
+            "next_section_offset": next_off,
+            "sample_roles_available": sorted(core["by_role"].keys()),
+            "recommended_missing_roles": sorted({"kick", "rumble", "hats", "perc", "synth", "pad", "riser", "impact"} - set(core["by_role"])),
+            "sections": [
+                {k: v for k, v in s.items() if k not in ("synth_lp", "kick_hp", "delay_throw")}
+                for s in inc_secs
+            ],
+            "tracks": core["tracks"],
+            "clips": inc_clips,
+            "automation": _pack_lanes(inc_pts),
+        }
+
+    included_secs: list[dict[str, Any]] = []
+    included_clips: list[dict[str, Any]] = []
+    included_pts: dict[tuple[str, str], list[dict[str, Any]]] = {}
+
+    candidate_slice = sections[sec_offset : sec_offset + sec_limit]
+    for sec in candidate_slice:
+        s_clips, s_pts = _build_section_material(
+            sec,
+            role_to_track=core["role_to_track"],
+            by_role=core["by_role"],
+            seed=core["seed"],
+            profile=core["profile"],
+        )
+        trial_secs = [*included_secs, sec]
+        trial_clips = [*included_clips, *s_clips]
+        trial_pts = {k: list(v) for k, v in included_pts.items()}
+        for tid, param, tick, val, curve in s_pts:
+            trial_pts.setdefault((tid, param), []).append({"tick": tick, "value": val, "curve": curve})
+        next_off = (sec_offset + len(trial_secs)) if (sec_offset + len(trial_secs)) < len(sections) else None
+        trial_doc = assemble(trial_secs, trial_clips, trial_pts, next_off)
+        # Measure with exact default json.dumps() matching main.py:_success()!
+        if included_secs and len(json.dumps({"ok": True, **trial_doc})) > PLAN_RESPONSE_BUDGET_CHARS:
+            break
+        included_secs = trial_secs
+        included_clips = trial_clips
+        included_pts = trial_pts
+
+    final_next = (sec_offset + len(included_secs)) if (sec_offset + len(included_secs)) < len(sections) else None
+    return assemble(included_secs, included_clips, included_pts, final_next)

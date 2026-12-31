@@ -70,7 +70,7 @@ def build(project: dict[str, Any]) -> bytes:
     notes_by_track: dict[str, list[dict[str, Any]]] = {t["id"]: [] for t in tracks_in}
     for n in project.get("notes", []):
         clip = clips_by_id.get(n.get("clip_id"))
-        if clip and clip.get("track_id") in notes_by_track:
+        if clip and not clip.get("muted") and clip.get("track_id") in notes_by_track:
             notes_by_track[clip["track_id"]].append((clip, n))
 
     smf_tracks: list[bytes] = []
@@ -98,13 +98,51 @@ def build(project: dict[str, Any]) -> bytes:
         evs: list[tuple[int, bytes]] = []
         name_bytes = str(tr.get("name") or f"Track {idx + 1}").encode("utf-8")[:64]
         evs.append((0, b"\xff\x03" + _vlq_encode(len(name_bytes)) + name_bytes))
+        # Group notes by clip so looped MIDI clips expand consistently with arrangement_render
+        notes_by_clip: dict[str, list[dict[str, Any]]] = {}
+        clip_objs: dict[str, dict[str, Any]] = {}
         for clip, n in notes_by_track.get(tr["id"], []):
-            start = max(0, int(clip.get("start_tick", 0)) + int(n.get("start_tick", 0)))
-            length = max(1, int(n.get("length_ticks", 480)))
-            pitch = max(0, min(127, int(n.get("pitch", 60))))
-            vel = max(1, min(127, int(n.get("velocity", 90))))
-            evs.append((start, bytes([0x90 | chan, pitch, vel])))
-            evs.append((start + length, bytes([0x80 | chan, pitch, 0])))
+            cid = str(clip["id"])
+            clip_objs[cid] = clip
+            notes_by_clip.setdefault(cid, []).append(n)
+        max_export_notes = 20_000
+        emitted_notes = 0
+        for cid, c_notes in notes_by_clip.items():
+            clip = clip_objs[cid]
+            c_start = max(0, int(clip.get("start_tick", 0)))
+            c_len = int(clip.get("length_ticks") or 0)
+            c_end = (c_start + c_len) if c_len > 0 else None
+            loop_on = bool(clip.get("loop_enabled", False)) and c_len > 0
+            if loop_on:
+                raw_lt = clip.get("loop_length_ticks")
+                if raw_lt and int(raw_lt) > 0:
+                    loop_ticks = int(raw_lt)
+                else:
+                    max_n_end = max((int(x.get("start_tick", 0)) + max(1, int(x.get("length_ticks", 480))) for x in c_notes), default=PPQ * 4)
+                    loop_ticks = max(PPQ * 4, ((max_n_end + PPQ * 4 - 1) // (PPQ * 4)) * (PPQ * 4))
+                num_iters = max(1, (c_len + loop_ticks - 1) // loop_ticks)
+            else:
+                loop_ticks = 0
+                num_iters = 1
+            # Guard memory BEFORE expanding extreme tiny-period loops (e.g., 1-tick loop over 48M ticks)!
+            if num_iters * len(c_notes) + emitted_notes > max_export_notes:
+                raise ValueError(f"MIDI loop expansion exceeds {max_export_notes} note export limit")
+            for k in range(num_iters):
+                origin = c_start + k * loop_ticks
+                if c_end is not None and origin >= c_end:
+                    break
+                for n in c_notes:
+                    start = origin + max(0, int(n.get("start_tick", 0)))
+                    if c_end is not None and start >= c_end:
+                        continue
+                    length = max(1, int(n.get("length_ticks", 480)))
+                    if c_end is not None:
+                        length = max(1, min(length, c_end - start))
+                    pitch = max(0, min(127, int(n.get("pitch", 60))))
+                    vel = max(1, min(127, int(n.get("velocity", 90))))
+                    evs.append((start, bytes([0x90 | chan, pitch, vel])))
+                    evs.append((start + length, bytes([0x80 | chan, pitch, 0])))
+                    emitted_notes += 1
         smf_tracks.append(_make_track(evs))
 
     header = b"MThd" + struct.pack(">IHHH", 6, 1, len(smf_tracks), PPQ)

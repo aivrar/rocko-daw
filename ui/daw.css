@@ -1373,3 +1373,83 @@ body[data-mode="compact"] .roll-wrap {
 .row-end { justify-content: flex-end; }
 #packs-list { display: flex; flex-direction: column; gap: 8px; }
 #ai-brief-out { white-space: pre-wrap; margin: 0; }
+
+/* Arrangement Timeline & Sample Loop Controls (v0.5.0) */
+.view-tabs {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px;
+  border-radius: 5px;
+  background: var(--chassis-deep);
+  border: 1px solid var(--seam);
+}
+
+.view-tabs .mini-btn.active {
+  background: rgba(34, 211, 238, 0.16);
+  border-color: rgba(34, 211, 238, 0.5);
+  color: var(--ink-primary);
+}
+
+.arrange-param-select {
+  height: 22px;
+  min-height: 22px;
+  font-size: 10.5px;
+  padding: 0 18px 0 6px;
+  background: var(--chassis-deep);
+  border-color: var(--seam-mid);
+  color: var(--oled-cyan);
+}
+
+/* Guarantee HTML [hidden] always wins over display:grid/flex inside editors & drawers */
+.roll-wrap [hidden],
+.drawer [hidden] {
+  display: none !important;
+}
+
+.arrange-scroll {
+  flex: 1 1 auto;
+  overflow: auto;
+  background: #0b0e16;
+  min-height: 240px;
+  position: relative;
+}
+
+.arrange-spacer {
+  position: relative;
+  min-width: 100%;
+  min-height: 100%;
+}
+
+.arrange-canvas {
+  display: block;
+  position: sticky;
+  top: 0;
+  left: 0;
+  cursor: crosshair;
+}
+
+.sample-bank-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  margin-top: 6px;
+}
+
+.sample-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 7px;
+  border-radius: 4px;
+  background: var(--chassis-deep);
+  border: 1px solid var(--seam-mid);
+  color: var(--ink-secondary);
+  font: 500 10px/1.2 var(--font-mono);
+}
+
+.sample-chip-role {
+  color: var(--oled-cyan);
+  text-transform: uppercase;
+  font-weight: 700;
+}

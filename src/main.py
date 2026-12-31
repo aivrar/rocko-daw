@@ -12,21 +12,27 @@ import uuid
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import db  # noqa: E402
 import ace_flash  # noqa: E402
+import arrangement_plan as arr_plan  # noqa: E402
+import arrangement_render as arr_render  # noqa: E402
 import audio_meter as am  # noqa: E402
+import automation as auto_mod  # noqa: E402
 import backends  # noqa: E402
 import midi_io  # noqa: E402
 import midi_render as mr  # noqa: E402
 import music_theory as mt  # noqa: E402
 import fx  # noqa: E402
+import sample_prep as sp  # noqa: E402
 import sfx  # noqa: E402
 
-SECTIONS = ("meta", "tracks", "clips", "notes", "audio_refs")
+SECTIONS = ("meta", "tracks", "clips", "notes", "audio_refs", "automation")
 MAX_IMPORT_NOTES = 4000
 MAX_EDITS_PER_CALL = 250
+AUDIO_READ_MAX_CHUNK = 18000
 WRITES = frozenset({
     "project_create", "project_edit", "midi_import", "midi_render", "pack_set",
     "sfx_generate", "fx_chain_set",
     "backend_install", "backend_remove", "overtone_enhance", "ace_flash_render", "groova_render",
+    "sample_prep", "automation_set", "arrangement_apply", "arrangement_render",
 })
 
 
@@ -49,15 +55,16 @@ def _proj(con: sqlite3.Connection, pid: str):
 
 
 def _load(con: sqlite3.Connection, pid: str) -> dict:
-    row, rev = _proj(con, pid)
-    out = {"id": row["id"], "name": row["name"], "bpm": int(row["bpm"]), "revision": rev}
-    for sec in ("tracks", "clips", "notes", "audio_refs"):
-        rows = con.execute(
-            "SELECT record_json FROM daw_records WHERE project_id=? AND section=? ORDER BY id",
-            (pid, sec),
-        ).fetchall()
-        out[sec] = [json.loads(r[0]) for r in rows]
-    return out
+    with db.read_tx(con):
+        row, rev = _proj(con, pid)
+        out = {"id": row["id"], "name": row["name"], "bpm": int(row["bpm"]), "revision": rev}
+        for sec in ("tracks", "clips", "notes", "audio_refs", "automation"):
+            rows = con.execute(
+                "SELECT record_json FROM daw_records WHERE project_id=? AND section=? ORDER BY id",
+                (pid, sec),
+            ).fetchall()
+            out[sec] = [json.loads(r[0]) for r in rows]
+        return out
 
 
 def _fill_page(result, key, records):
@@ -104,43 +111,67 @@ def project_create(con: sqlite3.Connection, a: dict) -> dict:
     return {"project_id": pid, "revision": 1, "bpm": bpm}
 
 
+def _safe_automation_readback(raw_json: str) -> str:
+    """Recover legacy oversized automation lanes safely so projects never become unloadable."""
+    if len(json.dumps({"ok": True, "records": [raw_json]})) <= auto_mod.MAX_SERIALIZED_LANE_CHARS:
+        return raw_json
+    try:
+        lane = json.loads(raw_json)
+        pts = lane.get("points") or []
+        if isinstance(pts, list) and len(pts) > 2:
+            target = min(len(pts), auto_mod.MAX_POINTS_PER_LANE)
+            while target >= 2:
+                step = (len(pts) - 1) / float(target - 1)
+                sampled = [pts[int(round(i * step))] for i in range(target)]
+                trial = {**lane, "points": sampled, "truncated_legacy": True}
+                encoded = json.dumps(trial, separators=(",", ":"))
+                if len(json.dumps({"ok": True, "records": [encoded]})) <= auto_mod.MAX_SERIALIZED_LANE_CHARS:
+                    return encoded
+                target = max(2, int(target * 0.75)) if target > 2 else 0
+    except Exception:
+        pass
+    return raw_json
+
+
 def project_read(con: sqlite3.Connection, a: dict) -> dict:
     pid = a.get("project_id")
-    row, rev = _proj(con, pid)
     sec = a.get("section")
     if sec not in SECTIONS:
         raise DawError("daw.bad_field", f"section must be one of {SECTIONS}")
-    if sec == "meta":
-        meta = {"id": row["id"], "name": row["name"], "bpm": int(row["bpm"]), "revision": rev}
-        return {
+    with db.read_tx(con):
+        row, rev = _proj(con, pid)
+        if sec == "meta":
+            meta = {"id": row["id"], "name": row["name"], "bpm": int(row["bpm"]), "revision": rev}
+            return {
+                "project_id": pid,
+                "section": sec,
+                "revision": rev,
+                "bpm": int(row["bpm"]),
+                "name": row["name"],
+                "records": [json.dumps(meta)],
+                "total": 1,
+            }
+        off = int(a.get("offset") or 0)
+        lim = max(1, min(500, int(a.get("limit") or 200)))
+        total = con.execute(
+            "SELECT COUNT(*) FROM daw_records WHERE project_id=? AND section=?", (pid, sec)
+        ).fetchone()[0]
+        rows = con.execute(
+            "SELECT record_json FROM daw_records WHERE project_id=? AND section=? ORDER BY id LIMIT ? OFFSET ?",
+            (pid, sec, lim, off),
+        ).fetchall()
+        result = {
             "project_id": pid,
             "section": sec,
             "revision": rev,
             "bpm": int(row["bpm"]),
             "name": row["name"],
-            "records": [json.dumps(meta)],
-            "total": 1,
+            "records": [],
+            "total": int(total),
         }
-    off = int(a.get("offset") or 0)
-    lim = max(1, min(500, int(a.get("limit") or 200)))
-    total = con.execute(
-        "SELECT COUNT(*) FROM daw_records WHERE project_id=? AND section=?", (pid, sec)
-    ).fetchone()[0]
-    rows = con.execute(
-        "SELECT record_json FROM daw_records WHERE project_id=? AND section=? ORDER BY id LIMIT ? OFFSET ?",
-        (pid, sec, lim, off),
-    ).fetchall()
-    result = {
-        "project_id": pid,
-        "section": sec,
-        "revision": rev,
-        "bpm": int(row["bpm"]),
-        "name": row["name"],
-        "records": [],
-        "total": int(total),
-    }
-    _fill_page(result, "records", (r[0] for r in rows))
-    return result
+        items = (_safe_automation_readback(r[0]) if sec == "automation" else r[0] for r in rows)
+        _fill_page(result, "records", items)
+        return result
 
 
 def _validate_integrity(con: sqlite3.Connection, pid: str) -> None:
@@ -148,6 +179,12 @@ def _validate_integrity(con: sqlite3.Connection, pid: str) -> None:
         r[0]
         for r in con.execute(
             "SELECT id FROM daw_records WHERE project_id=? AND section='tracks'", (pid,)
+        )
+    }
+    audio_ref_ids = {
+        r[0]
+        for r in con.execute(
+            "SELECT id FROM daw_records WHERE project_id=? AND section='audio_refs'", (pid,)
         )
     }
     clip_ids = set()
@@ -160,6 +197,12 @@ def _validate_integrity(con: sqlite3.Connection, pid: str) -> None:
                 "daw.dangling_reference",
                 f"Clip {cid!r} references missing track {clip.get('track_id')!r}",
             )
+        aref_id = clip.get("audio_ref_id")
+        if aref_id is not None and aref_id not in audio_ref_ids:
+            raise DawError(
+                "daw.dangling_reference",
+                f"Clip {cid!r} references missing audio_ref {aref_id!r}",
+            )
         clip_ids.add(cid)
     for nid, raw in con.execute(
         "SELECT id, record_json FROM daw_records WHERE project_id=? AND section='notes'", (pid,)
@@ -169,6 +212,15 @@ def _validate_integrity(con: sqlite3.Connection, pid: str) -> None:
             raise DawError(
                 "daw.dangling_reference",
                 f"Note {nid!r} references missing clip {note.get('clip_id')!r}",
+            )
+    for aid, raw in con.execute(
+        "SELECT id, record_json FROM daw_records WHERE project_id=? AND section='automation'", (pid,)
+    ):
+        lane = json.loads(raw)
+        if lane.get("track_id") not in track_ids:
+            raise DawError(
+                "daw.dangling_reference",
+                f"Automation lane {aid!r} references missing track {lane.get('track_id')!r}",
             )
 
 
@@ -259,6 +311,29 @@ def project_edit(con: sqlite3.Connection, a: dict) -> dict:
                             old_rack = json.loads(previous[0]).get("fx_chain")
                             if old_rack is not None:
                                 rec["fx_chain"] = old_rack
+                elif sec == "clips":
+                    try:
+                        rec = auto_mod.validate_clip_record(rec)
+                    except ValueError as exc:
+                        raise DawError("daw.bad_field", str(exc)) from None
+                elif sec == "automation":
+                    try:
+                        rec = auto_mod.normalize_lane(rec, lane_id=rid)
+                    except ValueError as exc:
+                        raise DawError("daw.bad_field", str(exc)) from None
+                    # Enforce unique (track_id, param) lane per project
+                    for ex_id, ex_raw in con.execute(
+                        "SELECT id, record_json FROM daw_records WHERE project_id=? AND section='automation'",
+                        (pid,),
+                    ).fetchall():
+                        if ex_id == rid:
+                            continue
+                        ex_lane = json.loads(ex_raw)
+                        if ex_lane.get("track_id") == rec["track_id"] and ex_lane.get("param") == rec["param"]:
+                            con.execute(
+                                "DELETE FROM daw_records WHERE project_id=? AND section='automation' AND id=?",
+                                (pid, ex_id),
+                            )
                 con.execute(
                     "INSERT OR REPLACE INTO daw_records (project_id, section, id, record_json) VALUES (?,?,?,?)",
                     (pid, sec, rid, json.dumps(rec, separators=(",", ":"))),
@@ -448,7 +523,10 @@ def midi_export(con: sqlite3.Connection, a: dict) -> dict:
     off = a.get("offset", 0)
     if type(off) is not int or off < 0:
         raise DawError("daw.bad_field", "offset must be a non-negative integer")
-    data = midi_io.build(_load(con, pid))
+    try:
+        data = midi_io.build(_load(con, pid))
+    except ValueError as exc:
+        raise DawError("daw.too_large", str(exc)) from None
     chunk = data[off : off + 12000]
     end = off + len(chunk)
     return {
@@ -548,6 +626,328 @@ def groova_render(con: sqlite3.Connection, a: dict, folder: Path) -> dict:
         raise DawError(exc.code, str(exc), **exc.extra) from None
 
 
+def sample_prep(con: sqlite3.Connection, a: dict, folder: Path) -> dict:
+    pid = a.get("project_id")
+    row, rev = _proj(con, pid)
+    proj = {"id": row["id"], "name": row["name"], "bpm": int(row["bpm"]), "revision": rev}
+    try:
+        return sp.prepare_sample(con, proj, a, folder)
+    except sp.SamplePrepError as exc:
+        raise DawError(exc.code, str(exc)) from None
+
+
+def automation_set(con: sqlite3.Connection, a: dict) -> dict:
+    pid = a.get("project_id")
+    tid = str(a.get("track_id") or "").strip()
+    param = str(a.get("param") or "").strip()
+    expected = a.get("expected_revision")
+    if not (1 <= len(tid) <= 120):
+        raise DawError("daw.bad_field", "track_id must be 1..120 characters")
+    if param not in auto_mod.AUTOMATION_PARAMS:
+        raise DawError("daw.bad_field", f"param must be one of {sorted(auto_mod.AUTOMATION_PARAMS)}")
+    if isinstance(expected, bool) or not isinstance(expected, int) or expected < 1:
+        raise DawError("daw.bad_field", "expected_revision must be >= 1")
+    lane_id = str(a.get("lane_id") or auto_mod.deterministic_lane_id(tid, param)).strip()
+    delete_lane = bool(a.get("delete", False))
+    try:
+        lane = None if delete_lane else auto_mod.normalize_lane(
+            {
+                "id": lane_id,
+                "track_id": tid,
+                "param": param,
+                "enabled": a.get("enabled", True),
+                "points": a.get("points", []),
+            },
+            lane_id=lane_id,
+        )
+    except ValueError as exc:
+        raise DawError("daw.bad_field", str(exc)) from None
+
+    with db.tx(con):
+        _, rev = _proj(con, pid)
+        if expected != rev:
+            raise DawError(
+                "daw.revision_conflict",
+                f"Revision conflict: expected {expected}, current is {rev}",
+                current_revision=rev,
+            )
+        has_tr = con.execute(
+            "SELECT 1 FROM daw_records WHERE project_id=? AND section='tracks' AND id=?",
+            (pid, tid),
+        ).fetchone()
+        if not has_tr:
+            raise DawError("daw.dangling_reference", f"Track {tid!r} not found")
+        # Remove any existing duplicate lanes for (track_id, param)
+        for ex_id, ex_raw in con.execute(
+            "SELECT id, record_json FROM daw_records WHERE project_id=? AND section='automation'",
+            (pid,),
+        ).fetchall():
+            ex_lane = json.loads(ex_raw)
+            if ex_lane.get("track_id") == tid and ex_lane.get("param") == param:
+                if delete_lane or ex_id != lane_id:
+                    con.execute(
+                        "DELETE FROM daw_records WHERE project_id=? AND section='automation' AND id=?",
+                        (pid, ex_id),
+                    )
+        if delete_lane:
+            con.execute(
+                "DELETE FROM daw_records WHERE project_id=? AND section='automation' AND id=?",
+                (pid, lane_id),
+            )
+        else:
+            con.execute(
+                "INSERT OR REPLACE INTO daw_records (project_id, section, id, record_json) VALUES (?,?,?,?)",
+                (pid, "automation", lane_id, json.dumps(lane, separators=(",", ":"))),
+            )
+        now = time.time_ns()
+        new_rev = rev + 1
+        con.execute("UPDATE daw_projects SET revision=?, updated_at_ns=? WHERE id=?", (new_rev, now, pid))
+        db.bump(con, "automation_set", now)
+    return {
+        "project_id": pid,
+        "lane_id": lane_id,
+        "track_id": tid,
+        "param": param,
+        "deleted": delete_lane,
+        "point_count": 0 if lane is None else len(lane["points"]),
+        "revision": new_rev,
+    }
+
+
+def arrangement_plan(con: sqlite3.Connection, a: dict) -> dict:
+    pid = a.get("project_id")
+    with db.read_tx(con):
+        row, rev = _proj(con, pid)
+        proj = {"id": row["id"], "name": row["name"], "bpm": int(row["bpm"]), "revision": rev}
+        try:
+            return arr_plan.build_plan(con, proj, a)
+        except arr_plan.ArrangementPlanError as exc:
+            raise DawError(exc.code, str(exc)) from None
+
+
+def arrangement_apply(con: sqlite3.Connection, a: dict) -> dict:
+    """Atomically plan & apply a complete arrangement in one revision-checked transaction."""
+    pid = a.get("project_id")
+    req_id = str(a.get("request_id") or "").strip()
+    if not req_id:
+        raise DawError("daw.bad_field", "request_id is required")
+    exp = a.get("expected_revision")
+    if isinstance(exp, bool) or not isinstance(exp, int) or exp < 1:
+        raise DawError("daw.bad_field", "expected_revision must be >= 1")
+    replace_generated = bool(a.get("replace_generated", True))
+
+    with db.tx(con):
+        replay = con.execute(
+            "SELECT response_json FROM daw_requests WHERE project_id=? AND request_id=?",
+            (pid, req_id),
+        ).fetchone()
+        if replay is not None:
+            return json.loads(replay[0])
+        row, rev = _proj(con, pid)
+        if rev != exp:
+            raise DawError(
+                "daw.revision_conflict",
+                f"Revision conflict: expected {exp}, current is {rev}",
+                current_revision=rev,
+            )
+        proj = {"id": row["id"], "name": row["name"], "bpm": int(row["bpm"]), "revision": rev}
+        try:
+            plan = arr_plan.build_full_plan(con, proj, a)
+        except arr_plan.ArrangementPlanError as exc:
+            raise DawError(exc.code, str(exc)) from None
+
+        if not plan["clips"]:
+            raise DawError(
+                "arrangement.empty_bank",
+                "No samples available to arrange; add samples to the project or omit empty sample_bank",
+            )
+
+        new_bpm = int(plan["bpm"])
+        if new_bpm != int(row["bpm"]):
+            con.execute("UPDATE daw_projects SET bpm=? WHERE id=?", (new_bpm, pid))
+
+        removed_clips = 0
+        removed_lanes = 0
+        if replace_generated:
+            cur_c = con.execute(
+                "DELETE FROM daw_records WHERE project_id=? AND section='clips' AND id LIKE 'c-arr-%'",
+                (pid,),
+            )
+            removed_clips = int(cur_c.rowcount or 0)
+            # Delete ONLY planner-generated automation lanes — preserve ALL user-created automation!
+            for ex_id, ex_raw in con.execute(
+                "SELECT id, record_json FROM daw_records WHERE project_id=? AND section='automation'",
+                (pid,),
+            ).fetchall():
+                try:
+                    ex_lane = json.loads(ex_raw)
+                except Exception:
+                    continue
+                if ex_lane.get("generated") is True:
+                    con.execute(
+                        "DELETE FROM daw_records WHERE project_id=? AND section='automation' AND id=?",
+                        (pid, ex_id),
+                    )
+                    removed_lanes += 1
+
+        new_track_ids = {t["id"] for t in plan["tracks"]}
+        for tr in plan["tracks"]:
+            prev = con.execute(
+                "SELECT record_json FROM daw_records WHERE project_id=? AND section='tracks' AND id=?",
+                (pid, tr["id"]),
+            ).fetchone()
+            rec = dict(tr)
+            if prev:
+                old_rack = json.loads(prev[0]).get("fx_chain")
+                if old_rack is not None:
+                    rec["fx_chain"] = old_rack
+            con.execute(
+                "INSERT OR REPLACE INTO daw_records (project_id, section, id, record_json) VALUES (?,?,?,?)",
+                (pid, "tracks", rec["id"], json.dumps(rec, separators=(",", ":"))),
+            )
+
+        if replace_generated:
+            # Prune obsolete generated tracks ONLY when they have no remaining clips AND no user automation
+            referenced_tids = {
+                json.loads(r[0]).get("track_id")
+                for r in con.execute(
+                    "SELECT record_json FROM daw_records WHERE project_id=? AND section IN ('clips', 'automation')",
+                    (pid,),
+                ).fetchall()
+            }
+            for (tid,) in con.execute(
+                "SELECT id FROM daw_records WHERE project_id=? AND section='tracks' AND id LIKE 't-arr-%'",
+                (pid,),
+            ).fetchall():
+                if tid not in new_track_ids and tid not in referenced_tids:
+                    con.execute(
+                        "DELETE FROM daw_records WHERE project_id=? AND section='tracks' AND id=?",
+                        (pid, tid),
+                    )
+
+        for clip in plan["clips"]:
+            try:
+                valid_clip = auto_mod.validate_clip_record(clip)
+            except ValueError as exc:
+                raise DawError("daw.bad_field", str(exc)) from None
+            con.execute(
+                "INSERT OR REPLACE INTO daw_records (project_id, section, id, record_json) VALUES (?,?,?,?)",
+                (pid, "clips", valid_clip["id"], json.dumps(valid_clip, separators=(",", ":"))),
+            )
+
+        applied_lanes = 0
+        for lane in plan["automation"]:
+            try:
+                valid_lane = auto_mod.normalize_lane(lane, lane_id=lane["id"])
+            except ValueError as exc:
+                raise DawError("daw.bad_field", str(exc)) from None
+            # Preserve any manual user-created automation on (track_id, param)!
+            has_manual = False
+            for ex_id, ex_raw in con.execute(
+                "SELECT id, record_json FROM daw_records WHERE project_id=? AND section='automation'",
+                (pid,),
+            ).fetchall():
+                ex_lane = json.loads(ex_raw)
+                if ex_lane.get("track_id") == valid_lane["track_id"] and ex_lane.get("param") == valid_lane["param"]:
+                    if ex_lane.get("generated") is not True:
+                        has_manual = True
+                        break
+                    if ex_id != valid_lane["id"]:
+                        con.execute(
+                            "DELETE FROM daw_records WHERE project_id=? AND section='automation' AND id=?",
+                            (pid, ex_id),
+                        )
+            if has_manual:
+                continue
+            con.execute(
+                "INSERT OR REPLACE INTO daw_records (project_id, section, id, record_json) VALUES (?,?,?,?)",
+                (pid, "automation", valid_lane["id"], json.dumps(valid_lane, separators=(",", ":"))),
+            )
+            applied_lanes += 1
+
+        _validate_integrity(con, pid)
+        new_rev = rev + 1
+        now = time.time_ns()
+        con.execute("UPDATE daw_projects SET revision=?, updated_at_ns=? WHERE id=?", (new_rev, now, pid))
+        db.bump(con, "arrangement_apply", now)
+        res = {
+            "project_id": pid,
+            "revision": new_rev,
+            "genre": plan["genre"],
+            "bpm": new_bpm,
+            "root": plan["root"],
+            "scale": plan["scale"],
+            "seed": plan["seed"],
+            "total_bars": plan["total_bars"],
+            "total_ticks": plan["total_ticks"],
+            "duration_s": plan["duration_s"],
+            "total_sections": plan["total_sections"],
+            "tracks_applied": len(plan["tracks"]),
+            "clips_applied": len(plan["clips"]),
+            "automation_lanes_applied": applied_lanes,
+            "removed_stale_clips": removed_clips,
+            "removed_stale_lanes": removed_lanes,
+        }
+        con.execute(
+            "INSERT INTO daw_requests (project_id, request_id, response_json, created_at_ns) VALUES (?,?,?,?)",
+            (pid, req_id, json.dumps(res, separators=(",", ":")), now),
+        )
+        return res
+
+
+def arrangement_render(con: sqlite3.Connection, a: dict, folder: Path) -> dict:
+    pid = a.get("project_id")
+    proj = _load(con, pid)
+    try:
+        return arr_render.render_arrangement(folder, proj, a)
+    except arr_render.ArrangementRenderError as exc:
+        raise DawError(exc.code, str(exc)) from None
+
+
+def audio_read(con: sqlite3.Connection, a: dict, folder: Path) -> dict:
+    pid = a.get("project_id")
+    _proj(con, pid)
+    aref_id = str(a.get("audio_ref_id") or "").strip() or None
+    rel = str(a.get("relative_path") or "").strip() or None
+    if not aref_id and not rel:
+        raise DawError("daw.bad_field", "audio_ref_id or relative_path is required")
+    if aref_id:
+        row = con.execute(
+            "SELECT record_json FROM daw_records WHERE project_id=? AND section='audio_refs' AND id=?",
+            (pid, aref_id),
+        ).fetchone()
+        if row is None:
+            raise DawError("daw.not_found", f"audio_ref {aref_id!r} not found")
+        aref = json.loads(row[0])
+        rel = str(aref.get("relative_path") or "").strip()
+    off = a.get("offset", 0)
+    lim = a.get("limit", AUDIO_READ_MAX_CHUNK)
+    if isinstance(off, bool) or not isinstance(off, int) or off < 0:
+        raise DawError("daw.bad_field", "offset must be a non-negative integer")
+    if isinstance(lim, bool) or not isinstance(lim, int) or not (1 <= lim <= AUDIO_READ_MAX_CHUNK):
+        raise DawError("daw.bad_field", f"limit must be an integer 1..{AUDIO_READ_MAX_CHUNK}")
+    try:
+        path = sp._checked_data_file(folder, rel or "")
+    except sp.SamplePrepError as exc:
+        raise DawError(exc.code, str(exc)) from None
+    total = path.stat().st_size
+    if off > total:
+        raise DawError("daw.bad_offset", f"offset {off} exceeds file size {total}")
+    with path.open("rb") as fh:
+        fh.seek(off)
+        chunk = fh.read(lim)
+    end = off + len(chunk)
+    return {
+        "project_id": pid,
+        "audio_ref_id": aref_id,
+        "relative_path": path.relative_to(folder.resolve()).as_posix(),
+        "total_bytes": total,
+        "base64": base64.b64encode(chunk).decode("ascii"),
+        "next_offset": end,
+        "done": end >= total,
+    }
+
+
 def chord_progression_generate(a: dict) -> dict:
     try:
         return mt.generate_progression(a)
@@ -612,7 +1012,8 @@ def invoke(tool: str, arguments: dict, context: dict) -> dict:
             elif tool == "backend_status":
                 res = backend_status(a, folder)
             elif tool in ("midi_render", "sfx_generate", "backend_install", "backend_remove",
-                          "overtone_enhance", "ace_flash_render", "groova_render"):
+                          "overtone_enhance", "ace_flash_render", "groova_render",
+                          "sample_prep", "arrangement_render", "audio_read"):
                 res = globals()[tool](con, a, folder)
             elif tool == "ace_flash_plan":
                 res = ace_flash_plan(con, a, folder)
@@ -624,6 +1025,9 @@ def invoke(tool: str, arguments: dict, context: dict) -> dict:
                 "midi_import",
                 "midi_export",
                 "fx_chain_set",
+                "automation_set",
+                "arrangement_plan",
+                "arrangement_apply",
             ):
                 res = globals()[tool](con, a)
             else:

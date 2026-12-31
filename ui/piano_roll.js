@@ -129,7 +129,8 @@ export class ProPianoRoll {
     this.clips = clips;
     this.notes = notes;
     this.selectedTrackId = selectedTrackId;
-    this.totalSteps = totalSteps || 32;
+    // Cap Piano Roll pattern canvas to 16 bars (256 steps) so backing width stays well under browser limits
+    this.totalSteps = Math.max(16, Math.min(256, Number(totalSteps) || 32));
 
     // Expand pitch bounds cleanly if notes fall outside C3..C5
     let lo = 48;
@@ -156,6 +157,7 @@ export class ProPianoRoll {
 
   setPlayhead(fractionalStep) {
     this.playheadStep = fractionalStep;
+    if (this.bodyScroll?.hidden || this.gridCanvas?.offsetParent === null) return;
     this.draw();
   }
 
@@ -190,7 +192,7 @@ export class ProPianoRoll {
     this.rowH = availH >= 480 ? 20 : availH >= 320 ? 16 : 13;
 
     const minGridW = Math.max(200, (this.bodyScroll?.clientWidth || 720) - this.keysW);
-    const gridW = Math.max(minGridW, this.totalSteps * this.stepW);
+    const gridW = Math.min(16000, Math.max(minGridW, this.totalSteps * this.stepW));
     const gridH = numRows * this.rowH;
     const rulerH = this.rulerScroll?.clientHeight || 22;
     const velH = this.velocityScroll?.clientHeight || 78;

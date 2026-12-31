@@ -50,7 +50,7 @@
         <div class="oled-bay" aria-label="Session telemetry">
           <div class="oled-cell">
             <span class="oled-lbl">BPM</span>
-            <input id="bpm-input" class="oled-bpm-input" type="number" min="40" max="240" value="128" aria-label="Tempo BPM">
+            <input id="bpm-input" class="oled-bpm-input" type="number" min="20" max="320" value="128" aria-label="Tempo BPM">
           </div>
           <div class="oled-cell oled-position">
             <span class="oled-lbl">BAR:BEAT</span>
@@ -81,6 +81,7 @@
         <span class="tool-sep" aria-hidden="true"></span>
         <button id="btn-fx" class="tool-btn" type="button">Synth / FX Rack</button>
         <button id="btn-sfx" class="tool-btn" type="button">Game SFX</button>
+        <button id="btn-arrangement" class="tool-btn studio-tools-btn" type="button" title="Sample Bank Conditioning, Loop Arrangement &amp; Streaming WAV/FLAC Mixdown">Loops &amp; Mix</button>
         <button id="btn-studio-tools" class="tool-btn studio-tools-btn" type="button" title="Chord Progression Generator &amp; PCM Audio Loudness Meter">Chords &amp; Meter</button>
         <button id="btn-engines" class="tool-btn engines-btn" type="button" title="Audio Engines &amp; Mastering (1-Click Install)">
           <span id="engines-led" class="engine-led" aria-hidden="true"></span>
@@ -146,6 +147,20 @@
             <span id="roll-status-readout" class="roll-meta-readout">16th Grid · Click to draw · Drag edge to resize</span>
           </div>
           <div class="roll-controls">
+            <div class="view-tabs" role="tablist" aria-label="Editor view">
+              <button id="btn-view-roll" class="mini-btn active" type="button" role="tab" aria-selected="true">Piano Roll</button>
+              <button id="btn-view-arrange" class="mini-btn" type="button" role="tab" aria-selected="false">Arrangement</button>
+            </div>
+            <select id="arrange-auto-param" class="field arrange-param-select" aria-label="Automation parameter" hidden>
+              <option value="lowpass_hz">Auto: Lowpass Hz</option>
+              <option value="lowpass_q">Auto: Lowpass Q</option>
+              <option value="highpass_hz">Auto: Highpass Hz</option>
+              <option value="sidechain_depth">Auto: Sidechain Pump</option>
+              <option value="delay_wet">Auto: Dub Delay</option>
+              <option value="reverb_wet">Auto: Reverb Wet</option>
+              <option value="gain_db">Auto: Gain dB</option>
+              <option value="pan">Auto: Pan</option>
+            </select>
             <button id="btn-ghost-toggle" class="mini-btn active" type="button" title="Show notes from other tracks">Ghost Tracks</button>
             <button id="btn-zoom-out" class="mini-btn" type="button" title="Zoom out">−</button>
             <button id="btn-zoom-fit" class="mini-btn" type="button" title="Fit all bars">Fit</button>
@@ -154,7 +169,13 @@
           </div>
         </div>
 
-        <div class="roll-ruler-row">
+        <div id="arrange-scroll" class="arrange-scroll" hidden>
+          <div id="arrange-spacer" class="arrange-spacer">
+            <canvas id="arrange-canvas" class="arrange-canvas" aria-label="Multi-track audio loop and automation timeline"></canvas>
+          </div>
+        </div>
+
+        <div id="roll-ruler-row" class="roll-ruler-row">
           <div class="roll-corner">KEYS</div>
           <div id="roll-ruler-scroll" class="roll-ruler-scroll">
             <canvas id="roll-ruler-canvas"></canvas>
@@ -172,7 +193,7 @@
           </div>
         </div>
 
-        <div class="velocity-lane" aria-label="Velocity Stem Lane">
+        <div id="velocity-lane" class="velocity-lane" aria-label="Velocity Stem Lane">
           <div class="velocity-gutter">
             <span class="velocity-gutter-title">VELOCITY</span>
             <div class="velocity-scale">
@@ -187,6 +208,138 @@
         </div>
       </section>
     </main>
+
+    <aside id="drawer-arrangement" class="drawer drawer-wide" aria-labelledby="arrangement-title" hidden>
+      <div class="row row-between">
+        <strong id="arrangement-title">Sample Loops, Arrangement &amp; Streaming Mixdown</strong>
+        <button id="close-arrangement" class="mini-btn" type="button">Close</button>
+      </div>
+
+      <form id="sample-prep-form" class="engine-panel">
+        <div class="engine-panel-hdr">
+          <strong>1. Sample Bank &amp; Loop Conditioning</strong>
+          <span class="pill">BPM-Locked · Zero-Click</span>
+        </div>
+        <div class="lab-fields">
+          <label>Synth Loop Preset (or pick existing Sample below)
+            <select id="sp-preset" class="field">
+              <option value="techno_kick_4x4">techno_kick_4x4 (Kick)</option>
+              <option value="sub_rumble">sub_rumble (Sub Rumble)</option>
+              <option value="minimal_hats">minimal_hats (Hats)</option>
+              <option value="industrial_perc">industrial_perc (7/16 Perc)</option>
+              <option value="phrygian_stab">phrygian_stab (Dub Chords)</option>
+              <option value="acid_ostinato">acid_ostinato (Acid / Modular)</option>
+              <option value="dark_drone">dark_drone (Warehouse Drone)</option>
+              <option value="noise_riser">noise_riser (Tension Riser)</option>
+              <option value="sub_impact">sub_impact (Drop Impact)</option>
+              <option value="">Condition Existing Project Sample</option>
+            </select>
+          </label>
+          <label>Existing Project Sample (when conditioning)
+            <select id="sp-aref" class="field">
+              <option value="">— None —</option>
+            </select>
+          </label>
+          <label>Bars
+            <input id="sp-bars" class="field" type="number" min="0.25" max="64" step="0.25" value="2">
+          </label>
+          <label>Seamless Loop Wrap (ms)
+            <input id="sp-loop-ms" class="field" type="number" min="0" max="500" step="5" value="15">
+          </label>
+          <label>Highpass Cleanup (Hz)
+            <input id="sp-hp" class="field" type="number" min="20" max="12000" step="10" placeholder="Optional">
+          </label>
+          <label>Peak Normalize (dBFS)
+            <input id="sp-norm" class="field" type="number" min="-24" max="0" step="0.5" value="-1.5">
+          </label>
+        </div>
+        <div class="row row-between">
+          <label class="inline-check">
+            <input id="sp-reverse" type="checkbox">
+            <span>Reverse sample</span>
+          </label>
+          <button id="btn-sample-prep" class="btn btn-primary" type="submit">Generate / Prep Loop</button>
+        </div>
+        <div id="sample-bank-list" class="sample-bank-list"></div>
+        <output id="sample-prep-result" class="receipt mono" aria-live="polite"></output>
+      </form>
+
+      <form id="arrangement-plan-form" class="engine-panel">
+        <div class="engine-panel-hdr">
+          <strong>2. Macro Arrangement Blueprint (0.5 min to 4 Hours)</strong>
+          <span class="pill">Loops + Filter Sweeps + Drops</span>
+        </div>
+        <div class="lab-fields">
+          <label>Genre
+            <select id="arr-genre" class="field">
+              <option value="dark_minimal_techno">Dark Minimal Techno</option>
+              <option value="hypnotic_techno">Hypnotic Techno</option>
+              <option value="dub_techno">Dub Techno</option>
+              <option value="industrial_techno">Industrial Techno</option>
+              <option value="ambient_electronic">Ambient Electronic</option>
+              <option value="house">House</option>
+            </select>
+          </label>
+          <label>Duration (minutes)
+            <input id="arr-minutes" class="field" type="number" min="0.5" max="240" step="0.5" value="4">
+          </label>
+          <label>Key Root
+            <select id="arr-root" class="field">
+              <option value="F" selected>F</option>
+              <option value="D">D</option>
+              <option value="C">C</option>
+              <option value="G">G</option>
+              <option value="A">A</option>
+              <option value="E">E</option>
+            </select>
+          </label>
+          <label>Scale
+            <select id="arr-scale" class="field">
+              <option value="phrygian" selected>Phrygian (Dark)</option>
+              <option value="minor">Natural Minor</option>
+              <option value="dorian">Dorian</option>
+            </select>
+          </label>
+        </div>
+        <div class="row row-between">
+          <button id="btn-seed-techno-kit" class="btn" type="button">1-Click Seed Dark Techno Kit &amp; Arrange</button>
+          <button id="btn-apply-arrangement" class="btn btn-primary" type="submit">Arrange Current Sample Bank</button>
+        </div>
+        <output id="arr-plan-result" class="receipt mono" aria-live="polite"></output>
+      </form>
+
+      <form id="arrangement-render-form" class="engine-panel">
+        <div class="engine-panel-hdr">
+          <strong>3. Streaming Multi-Hour Mixdown</strong>
+          <span class="pill">Chunked Stream · Off C:</span>
+        </div>
+        <div class="lab-fields">
+          <label>Format
+            <select id="arr-render-fmt" class="field">
+              <option value="wav">WAV (PCM 16-bit Stereo)</option>
+              <option value="flac">FLAC (Lossless via FFmpeg)</option>
+            </select>
+          </label>
+          <label>Sample Rate
+            <select id="arr-render-sr" class="field">
+              <option value="44100">44.1 kHz</option>
+              <option value="48000">48 kHz</option>
+            </select>
+          </label>
+          <label>Audition Start (s, optional)
+            <input id="arr-render-start" class="field" type="number" min="0" step="1" placeholder="0">
+          </label>
+          <label>Audition End (s, optional)
+            <input id="arr-render-end" class="field" type="number" min="1" step="1" placeholder="Full length">
+          </label>
+        </div>
+        <div class="row row-end">
+          <button id="btn-arr-render-cancel" class="btn" type="button" hidden>Cancel</button>
+          <button id="btn-arr-render" class="btn btn-primary" type="submit">Stream Render Arrangement</button>
+        </div>
+        <output id="arr-render-result" class="receipt mono" aria-live="polite"></output>
+      </form>
+    </aside>
 
     <!-- Slide-over Drawers (100% compatible with labs.js & backend tools) -->
     <aside id="drawer-sfx" class="drawer" aria-labelledby="sfx-title" hidden>
