@@ -2,7 +2,7 @@
   "schema_version": 1,
   "app_id": "rocko-daw",
   "name": "Rocko DAW",
-  "version": "0.4.3",
+  "version": "0.4.4",
   "description": "Multi-track DAW with Web Audio synths, piano roll, chord progression generator, PCM audio loudness meter, track FX, arcade WAV SFX, MIDI I/O, FluidSynth+SoundFont, Overtone 48 kHz mastering, and ACE-Step 1.5.",
   "tier": 2,
   "uses_rocko_components": [],

@@ -303,6 +303,26 @@ def _runtime_dir(app_dir: Path) -> Path:
     return rt
 
 
+def _resolve_shared_hf_home() -> tuple[Path | None, Path | None]:
+    """Derive shared off-C: HF_HOME (and optional TORCH_HOME) from AR_MODEL_ROOT or existing HF_HOME."""
+    ar_model_root = os.environ.get("AR_MODEL_ROOT", "").strip()
+    if ar_model_root and not is_c_drive_path(ar_model_root) and ".." not in ar_model_root.replace("\\", "/").split("/"):
+        root_path = Path(ar_model_root)
+        if root_path.is_absolute() and not root_path.is_symlink():
+            hf_dir = root_path / "hub"
+            torch_dir = root_path / "torch"
+            if not hf_dir.is_symlink() and not is_c_drive_path(hf_dir):
+                safe_torch = torch_dir if (not torch_dir.is_symlink() and not is_c_drive_path(torch_dir)) else None
+                return hf_dir, safe_torch
+
+    existing_hf = os.environ.get("HF_HOME", "").strip()
+    if existing_hf and not is_c_drive_path(existing_hf) and ".." not in existing_hf.replace("\\", "/").split("/"):
+        hf_path = Path(existing_hf)
+        if hf_path.is_absolute() and not hf_path.is_symlink():
+            return hf_path, None
+    return None, None
+
+
 def runtime_tmp_env(app_dir: Path, *, extra_cache_dir: Path | None = None) -> tuple[dict[str, str], Path]:
     """Return a clean subprocess env with TMP/TEMP/TMPDIR/PIP_CACHE_DIR strictly inside data/runtime/.tmp."""
     rt = _runtime_dir(app_dir)
@@ -320,17 +340,39 @@ def runtime_tmp_env(app_dir: Path, *, extra_cache_dir: Path | None = None) -> tu
     env["PIP_CACHE_DIR"] = str(pip_cache)
     env["PIP_DISABLE_PIP_VERSION_CHECK"] = "1"
     env["PYTHONNOUSERSITE"] = "1"
+    shared_hf, shared_torch = _resolve_shared_hf_home()
     if extra_cache_dir is not None:
         extra_cache_dir.mkdir(parents=True, exist_ok=True)
         _assert_no_symlinks(rt, extra_cache_dir, "backend cache dir")
-        env["HF_HOME"] = str(extra_cache_dir)
-        env["HUGGINGFACE_HUB_CACHE"] = str(extra_cache_dir / "hub")
+        hf_home = extra_cache_dir
+        if shared_hf is not None:
+            try:
+                shared_hf.mkdir(parents=True, exist_ok=True)
+                hf_home = shared_hf
+            except OSError:
+                hf_home = extra_cache_dir
+        env["HF_HOME"] = str(hf_home)
+        env["HUGGINGFACE_HUB_CACHE"] = str(hf_home / "hub")
         env["XDG_CACHE_HOME"] = str(extra_cache_dir)
-        env["TORCH_HOME"] = str(extra_cache_dir / "torch")
+        torch_home = extra_cache_dir / "torch"
+        if shared_torch is not None:
+            try:
+                shared_torch.mkdir(parents=True, exist_ok=True)
+                torch_home = shared_torch
+            except OSError:
+                torch_home = extra_cache_dir / "torch"
+        env["TORCH_HOME"] = str(torch_home)
     else:
         xdg = tmp_dir / "xdg-cache"
         xdg.mkdir(parents=True, exist_ok=True)
         env["XDG_CACHE_HOME"] = str(xdg)
+        if shared_hf is not None:
+            try:
+                shared_hf.mkdir(parents=True, exist_ok=True)
+                env["HF_HOME"] = str(shared_hf)
+                env["HUGGINGFACE_HUB_CACHE"] = str(shared_hf / "hub")
+            except OSError:
+                pass
     return env, tmp_dir
 
 
@@ -574,7 +616,7 @@ def _probe_ace_http(base_url: str, timeout: float = 1.2) -> tuple[bool, str]:
         req = urllib.request.Request(
             f"{clean}{path}",
             method="GET",
-            headers={"User-Agent": "rocko-daw/0.4.2", "Accept": "application/json"},
+            headers={"User-Agent": "rocko-daw/0.4.4", "Accept": "application/json"},
         )
         try:
             with _LOOPBACK_OPENER.open(req, timeout=min(timeout, remaining)) as resp:
@@ -950,7 +992,7 @@ def backend_status(app_dir: Path, backend: str | None = None) -> dict:
 
 def _download_file(url: str, dest: Path, *, max_bytes: int, timeout_seconds: int) -> None:
     clean_url = _validate_https_download_url(url)
-    req = urllib.request.Request(clean_url, headers={"User-Agent": "rocko-daw/0.4.2"})
+    req = urllib.request.Request(clean_url, headers={"User-Agent": "rocko-daw/0.4.4"})
     total = 0
     try:
         with _SOUNDFONT_OPENER.open(req, timeout=timeout_seconds) as resp:
@@ -1584,7 +1626,7 @@ def _try_ace_http_render(
             headers={
                 "Content-Type": "application/json",
                 "Accept": "application/json, audio/wav",
-                "User-Agent": "rocko-daw/0.4.2",
+                "User-Agent": "rocko-daw/0.4.4",
             },
         )
         try:

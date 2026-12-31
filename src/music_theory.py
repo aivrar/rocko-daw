@@ -165,9 +165,10 @@ def _parse_roman(
         intervals.extend([10, 14])
         quality_suffix = f"{quality_suffix}9"
 
-    # Apply optional voicing adjustments.
+    # Apply optional voicing adjustments using actual diatonic 7th (6 scale steps above chord root).
     if voicing == "seventh" and len(intervals) == 3:
-        seventh = 11 if (not is_lower and degree in (0, 3) and ext not in ("dim", "o")) else 10
+        seventh_offset = (scale_intervals[(degree + 6) % 7] - semitone_offset) % 12
+        seventh = 11 if (seventh_offset == 11 and ext not in ("dim", "o")) else 10
         intervals.append(seventh)
         if not ext:
             quality_suffix = f"{quality_suffix}{'maj7' if seventh == 11 else '7'}"
