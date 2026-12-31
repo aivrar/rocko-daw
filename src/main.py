@@ -26,7 +26,7 @@ MAX_EDITS_PER_CALL = 250
 WRITES = frozenset({
     "project_create", "project_edit", "midi_import", "midi_render", "pack_set",
     "sfx_generate", "fx_chain_set",
-    "backend_install", "backend_remove", "overtone_enhance", "ace_flash_render",
+    "backend_install", "backend_remove", "overtone_enhance", "ace_flash_render", "groova_render",
 })
 
 
@@ -538,6 +538,16 @@ def ace_flash_render(con: sqlite3.Connection, a: dict, folder: Path) -> dict:
         raise DawError(exc.code, str(exc), **exc.extra) from None
 
 
+def groova_render(con: sqlite3.Connection, a: dict, folder: Path) -> dict:
+    pid = a.get("project_id")
+    row, rev = _proj(con, pid)
+    proj = {"id": row["id"], "name": row["name"], "bpm": int(row["bpm"]), "revision": rev}
+    try:
+        return backends.groova_render(con, proj, a, folder)
+    except backends.BackendError as exc:
+        raise DawError(exc.code, str(exc), **exc.extra) from None
+
+
 def chord_progression_generate(a: dict) -> dict:
     try:
         return mt.generate_progression(a)
@@ -602,7 +612,7 @@ def invoke(tool: str, arguments: dict, context: dict) -> dict:
             elif tool == "backend_status":
                 res = backend_status(a, folder)
             elif tool in ("midi_render", "sfx_generate", "backend_install", "backend_remove",
-                          "overtone_enhance", "ace_flash_render"):
+                          "overtone_enhance", "ace_flash_render", "groova_render"):
                 res = globals()[tool](con, a, folder)
             elif tool == "ace_flash_plan":
                 res = ace_flash_plan(con, a, folder)

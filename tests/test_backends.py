@@ -62,6 +62,7 @@ class BackendsV04Tests(unittest.TestCase):
                 {
                     "ROCKO_STATE_ROOT": str(self.tmp),
                     "ROCKO_ACE_URL": f"http://127.0.0.1:{self.closed_port}",
+                    "ROCKO_GROOVA_URL": f"http://127.0.0.1:{self.closed_port}",
                     "ROCKO_OMNI_URL": "",
                     "ROCKO_DAW_SOUNDFONT": "",
                 },
@@ -74,7 +75,7 @@ class BackendsV04Tests(unittest.TestCase):
         res = call(ro_ctx, "backend_status")
         self.assertTrue(res["ok"], res)
         names = [b["backend"] for b in res["backends"]]
-        self.assertEqual(names, ["fluidsynth", "overtone", "ace_step"])
+        self.assertEqual(names, ["fluidsynth", "overtone", "ace_step", "groova_music"])
         for item in res["backends"]:
             self.assertIn("license", item)
             self.assertIn("installed", item)
@@ -658,6 +659,149 @@ class BackendsV04Tests(unittest.TestCase):
         self.assertIn("MIT License", lic)
         self.assertNotIn("```", lic)
         self.assertNotIn("UNVERIFIED", lic)
+
+    def test_groova_music_loopback_bridge_license_gate_ssrf_and_wav_import(self):
+        # 1. Read-only blocks groova_render
+        ro_ctx = {**self.ctx, "read_only": True}
+        ro = call(ro_ctx, "groova_render", project_id=self.pid, prompt="Neon synthwave")
+        self.assertFalse(ro["ok"])
+        self.assertEqual(ro["error"]["code"], "daw.read_only")
+
+        # 2. Without academic license acceptance, groova_render is refused
+        unlic = call(self.ctx, "groova_render", project_id=self.pid, prompt="Neon synthwave")
+        self.assertFalse(unlic["ok"])
+        self.assertEqual(unlic["error"]["code"], "backend.license_required")
+
+        # 3. Non-loopback ROCKO_GROOVA_URL is refused (SSRF protection)
+        with patch.dict(os.environ, {"ROCKO_GROOVA_URL": "http://example.com:18420"}):
+            ssrf = call(
+                self.ctx,
+                "groova_render",
+                project_id=self.pid,
+                prompt="Neon synthwave",
+                accept_non_commercial_license=True,
+            )
+        self.assertFalse(ssrf["ok"])
+        self.assertEqual(ssrf["error"]["code"], "ace_step.unsafe_url")
+
+        # 4. Live local loopback server enforces strict /health identity, 48 kHz stereo contract, and bridge protocol
+        wav48 = _make_wav_bytes(sample_rate=48000, channels=2, frames=4800)
+        wav44_mono = _make_wav_bytes(sample_rate=44100, channels=1, frames=2204)
+        seen_payloads: list[dict] = []
+        mode = {"health": "ok", "render": "wav48"}
+
+        class _GroovaHandler(BaseHTTPRequestHandler):
+            def log_message(self, *_args):
+                return
+
+            def do_GET(self):
+                if self.path == "/health":
+                    if mode["health"] == "wrong_model":
+                        doc = {"model": "ace_step", "status": "ok", "loaded": True}
+                    elif mode["health"] == "unloaded":
+                        doc = {"model": "groova_music", "status": "ok", "loaded": False}
+                    else:
+                        doc = {"model": "groova_music", "status": "ok", "loaded": True}
+                    body = json.dumps(doc).encode()
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+                self.send_response(404)
+                self.end_headers()
+
+            def do_POST(self):
+                if self.path == "/infer/groova_music":
+                    n = int(self.headers.get("Content-Length", "0"))
+                    seen_payloads.append(json.loads(self.rfile.read(n)))
+                    if mode["render"] == "receipt_only":
+                        body = json.dumps({"audio_file_receipt": {"size_bytes": 128, "sha256": "a" * 64}}).encode()
+                    elif mode["render"] == "bad_rate":
+                        body = json.dumps({"audio_base64": base64.b64encode(wav44_mono).decode("ascii")}).encode()
+                    elif mode["render"] == "truncated_wav":
+                        body = json.dumps({"audio_base64": base64.b64encode(wav48[:45]).decode("ascii")}).encode()
+                    else:
+                        body = json.dumps({"audio_base64": base64.b64encode(wav48).decode("ascii")}).encode()
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+                self.send_response(404)
+                self.end_headers()
+
+        srv = HTTPServer(("127.0.0.1", 0), _GroovaHandler)
+        port = srv.server_address[1]
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            with patch.dict(os.environ, {"ROCKO_GROOVA_URL": f"http://127.0.0.1:{port}"}):
+                # Unrelated model or unloaded worker on /health must NOT mark ready=True
+                mode["health"] = "wrong_model"
+                st_wrong = call(self.ctx, "backend_status", backend="groova_music")["backends"][0]
+                self.assertFalse(st_wrong["ready"])
+                mode["health"] = "unloaded"
+                st_unloaded = call(self.ctx, "backend_status", backend="groova_music")["backends"][0]
+                self.assertFalse(st_unloaded["ready"])
+
+                mode["health"] = "ok"
+                inst = call(self.ctx, "backend_install", backend="groova_music", accept_license=True)
+                self.assertTrue(inst["ok"], inst)
+                self.assertTrue(inst["ready"])
+                self.assertIn("Non-Commercial", inst["license"])
+
+                # Receipt-only private worker response surfaces explicit bridge mismatch error
+                mode["render"] = "receipt_only"
+                bad_proto = call(self.ctx, "groova_render", project_id=self.pid, prompt="Dreamy 48k ambient synth")
+                self.assertFalse(bad_proto["ok"])
+                self.assertEqual(bad_proto["error"]["code"], "groova_music.bridge_protocol_mismatch")
+
+                # Non-48kHz / mono WAV is rejected cleanly
+                mode["render"] = "bad_rate"
+                bad_fmt = call(self.ctx, "groova_render", project_id=self.pid, prompt="Dreamy 48k ambient synth")
+                self.assertFalse(bad_fmt["ok"])
+                self.assertEqual(bad_fmt["error"]["code"], "groova_music.invalid_audio_format")
+
+                # Truncated 45-byte 48 kHz stereo WAV header is rejected cleanly (N6)
+                mode["render"] = "truncated_wav"
+                trunc = call(self.ctx, "groova_render", project_id=self.pid, prompt="Dreamy 48k ambient synth")
+                self.assertFalse(trunc["ok"])
+                self.assertEqual(trunc["error"]["code"], "audio.invalid_wav")
+
+                # Valid 48 kHz stereo WAV imports cleanly into project
+                mode["render"] = "wav48"
+                rendered = call(
+                    self.ctx,
+                    "groova_render",
+                    project_id=self.pid,
+                    prompt="Dreamy 48k ambient synth",
+                    lyrics="[Chorus]\nFloating lights",
+                    cot=True,
+                )
+                self.assertTrue(rendered["ok"], rendered)
+                self.assertEqual(rendered["sample_rate"], 48000)
+                self.assertEqual(rendered["channels"], 2)
+                self.assertEqual(rendered["track_id"], "t-groova-music")
+                self.assertTrue((self.app / rendered["relative_path"]).is_file())
+                self.assertEqual(
+                    seen_payloads[-1],
+                    {
+                        "style_prompt": "Dreamy 48k ambient synth",
+                        "lyrics": "[Chorus]\nFloating lights",
+                        "cot": True,
+                    },
+                )
+
+                rem = call(self.ctx, "backend_remove", backend="groova_music")
+                self.assertTrue(rem["ok"], rem)
+                self.assertTrue(rem["removed"])
+        finally:
+            srv.shutdown()
+            srv.server_close()
+            t.join(timeout=2)
 
 
 if __name__ == "__main__":

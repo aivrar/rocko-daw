@@ -2,8 +2,8 @@
   "schema_version": 1,
   "app_id": "rocko-daw",
   "name": "Rocko DAW",
-  "version": "0.4.4",
-  "description": "Multi-track DAW with Web Audio synths, piano roll, chord progression generator, PCM audio loudness meter, track FX, arcade WAV SFX, MIDI I/O, FluidSynth+SoundFont, Overtone 48 kHz mastering, and ACE-Step 1.5.",
+  "version": "0.4.5",
+  "description": "Multi-track DAW with Web Audio synths, piano roll, chord progression generator, PCM audio loudness meter, track FX, arcade WAV SFX, MIDI I/O, FluidSynth+SoundFont, Overtone 48 kHz mastering, ACE-Step 1.5, and opt-in GroovaMusic 48 kHz loopback bridge.",
   "tier": 2,
   "uses_rocko_components": [],
   "isolate_from_shared": true,
@@ -1367,7 +1367,8 @@
             "enum": [
               "fluidsynth",
               "overtone",
-              "ace_step"
+              "ace_step",
+              "groova_music"
             ]
           }
         },
@@ -1476,7 +1477,8 @@
             "enum": [
               "fluidsynth",
               "overtone",
-              "ace_step"
+              "ace_step",
+              "groova_music"
             ]
           },
           "accept_license": {
@@ -1587,7 +1589,8 @@
             "enum": [
               "fluidsynth",
               "overtone",
-              "ace_step"
+              "ace_step",
+              "groova_music"
             ]
           }
         },
@@ -1855,6 +1858,118 @@
             "type": "string"
           },
           "endpoint": {
+            "type": "string"
+          },
+          "error": {
+            "type": "object",
+            "properties": {
+              "code": {
+                "type": "string"
+              },
+              "message": {
+                "type": "string"
+              }
+            },
+            "additionalProperties": false
+          }
+        },
+        "required": [
+          "ok"
+        ],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "groova_render",
+      "description": "Submit a 48 kHz stereo song render to an external local loopback GroovaMusic HTTP bridge (ROCKO_GROOVA_URL returning 48 kHz stereo WAV or audio_base64; non-commercial academic research license) and import the WAV into the DAW project.",
+      "handler": "python",
+      "permissions": [
+        "data.read",
+        "data.write",
+        "network"
+      ],
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "project_id": {
+            "type": "string",
+            "maxLength": 64
+          },
+          "prompt": {
+            "type": "string",
+            "maxLength": 8192
+          },
+          "lyrics": {
+            "type": "string",
+            "maxLength": 24000
+          },
+          "cot": {
+            "type": "boolean"
+          },
+          "accept_non_commercial_license": {
+            "type": "boolean"
+          },
+          "timeout_seconds": {
+            "type": "integer",
+            "minimum": 10,
+            "maximum": 600
+          }
+        },
+        "required": [
+          "project_id",
+          "prompt"
+        ],
+        "additionalProperties": false
+      },
+      "output_schema": {
+        "type": "object",
+        "properties": {
+          "ok": {
+            "type": "boolean"
+          },
+          "project_id": {
+            "type": "string"
+          },
+          "audio_ref_id": {
+            "type": "string"
+          },
+          "track_id": {
+            "type": "string"
+          },
+          "clip_id": {
+            "type": "string"
+          },
+          "revision": {
+            "type": "integer"
+          },
+          "relative_path": {
+            "type": "string"
+          },
+          "sha256": {
+            "type": "string"
+          },
+          "bytes": {
+            "type": "integer"
+          },
+          "sample_rate": {
+            "type": "integer"
+          },
+          "channels": {
+            "type": "integer"
+          },
+          "sample_width": {
+            "type": "integer"
+          },
+          "duration_s": {
+            "type": "number"
+          },
+          "source": {
+            "type": "string"
+          },
+          "endpoint": {
+            "type": "string"
+          },
+          "license": {
             "type": "string"
           },
           "error": {

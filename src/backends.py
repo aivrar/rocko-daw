@@ -35,9 +35,12 @@ import ace_flash
 import db
 import midi_render
 
-BACKEND_IDS = ("fluidsynth", "overtone", "ace_step")
+BACKEND_IDS = ("fluidsynth", "overtone", "ace_step", "groova_music")
 LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 DEFAULT_ACE_URL = ace_flash.DEFAULT_API_URL
+DEFAULT_GROOVA_URL = "http://127.0.0.1:18420"
+GROOVA_REPO_URL = "https://huggingface.co/inclusionAI/GroovaMusic"
+GROOVA_LICENSE = "GroovaMusic Academic Research License (Non-Commercial Only)"
 OVERTONE_REPO_URL = "https://github.com/fakerybakery/overtone.git"
 
 MAX_SOUNDFONT_BYTES = 300 * 1024 * 1024
@@ -489,11 +492,26 @@ def inspect_wav_file(path: Path) -> dict:
             channels = int(wf.getnchannels())
             sample_width = int(wf.getsampwidth())
             nframes = int(wf.getnframes())
+            if sample_rate <= 0 or channels <= 0 or sample_width <= 0 or nframes <= 0:
+                raise BackendError("audio.invalid_wav", "WAV file contains zero audio frames")
+            expected_frame_bytes = channels * sample_width
+            remaining = nframes
+            while remaining > 0:
+                chunk_frames = min(remaining, 65536)
+                pcm = wf.readframes(chunk_frames)
+                if len(pcm) != chunk_frames * expected_frame_bytes:
+                    raise BackendError("audio.invalid_wav", "WAV file PCM payload is truncated")
+                remaining -= chunk_frames
+    except BackendError:
+        raise
     except wave.Error as exc:
         parsed = _parse_wav_fmt_fallback(path)
         if parsed is None:
             raise BackendError("audio.invalid_wav", f"Invalid WAV container: {exc}") from None
         sample_rate, channels, sample_width, nframes = parsed
+        expected_min = 44 + nframes * channels * sample_width
+        if size < expected_min:
+            raise BackendError("audio.invalid_wav", "WAV file PCM payload is truncated")
     if sample_rate <= 0 or channels <= 0 or nframes <= 0:
         raise BackendError("audio.invalid_wav", "WAV file contains zero audio frames")
     h = hashlib.sha256()
@@ -980,6 +998,7 @@ def backend_status(app_dir: Path, backend: str | None = None) -> dict:
         "fluidsynth": detect_fluidsynth,
         "overtone": detect_overtone,
         "ace_step": detect_ace_step,
+        "groova_music": detect_groova_music,
     }
     items = [_public_status_entry(detectors[name](app_root)) for name in targets]
     return {
@@ -1300,6 +1319,172 @@ def _install_overtone(app_dir: Path, *, force: bool = False, timeout_seconds: in
     }
 
 
+def _groova_candidate_urls(app_dir: Path) -> list[str]:
+    urls: list[str] = []
+    env_groova = os.environ.get("ROCKO_GROOVA_URL", "").strip()
+    if env_groova:
+        urls.append(env_groova)
+    receipt = _read_json_receipt(app_dir.resolve() / "data" / "runtime" / "groova_music" / "install.json")
+    if receipt and isinstance(receipt.get("service_url"), str) and receipt["service_url"].strip():
+        urls.append(receipt["service_url"].strip())
+    urls.append(DEFAULT_GROOVA_URL)
+    deduped: list[str] = []
+    for u in urls:
+        clean = u.rstrip("/")
+        if clean not in deduped:
+            deduped.append(clean)
+    return deduped
+
+
+def _groova_headers(*, json_body: bool = False) -> dict[str, str]:
+    headers = {
+        "User-Agent": "rocko-daw/0.4.5",
+        "Accept": "application/json, audio/wav" if json_body else "application/json",
+    }
+    if json_body:
+        headers["Content-Type"] = "application/json"
+    return headers
+
+
+def _probe_groova_http(base_url: str, timeout: float = 1.2) -> tuple[bool, str]:
+    try:
+        clean = validate_loopback_url(base_url)
+    except BackendError as exc:
+        return False, str(exc)
+    req = urllib.request.Request(
+        f"{clean}/health",
+        method="GET",
+        headers=_groova_headers(json_body=False),
+    )
+    try:
+        with _LOOPBACK_OPENER.open(req, timeout=max(0.3, float(timeout))) as resp:
+            if not (200 <= resp.status < 300):
+                return False, f"HTTP {resp.status} at {clean}/health"
+            raw = resp.read(64 * 1024)
+            try:
+                doc = json.loads(raw.decode("utf-8"))
+            except (UnicodeDecodeError, ValueError):
+                return False, f"Non-JSON health response at {clean}/health"
+            if not isinstance(doc, dict):
+                return False, f"Unexpected health payload at {clean}/health"
+            identity = doc.get("model") or doc.get("engine_id")
+            if identity != "groova_music":
+                return False, f"Service at {clean}/health is {identity!r}, not 'groova_music'"
+            if doc.get("status") not in ("ok", "ready", "idle"):
+                return False, f"GroovaMusic service status is {doc.get('status')!r}"
+            if doc.get("loaded") is not True:
+                return False, f"GroovaMusic service at {clean}/health is running but weights are not loaded"
+            return True, f"HTTP {resp.status} groova_music loaded at {clean}/health"
+    except BackendError as exc:
+        return False, str(exc)
+    except urllib.error.HTTPError as exc:
+        return False, f"HTTP {exc.code} at {clean}/health"
+    except (urllib.error.URLError, TimeoutError, OSError):
+        return False, f"Unreachable at {clean}"
+
+
+def detect_groova_music(app_dir: Path, *, probe_network: bool = True) -> dict:
+    app_root = app_dir.resolve()
+    gm_dir = app_root / "data" / "runtime" / "groova_music"
+    receipt = _read_json_receipt(gm_dir / "install.json")
+    candidates = _groova_candidate_urls(app_root)
+    primary_url = candidates[0] if candidates else DEFAULT_GROOVA_URL
+
+    live_url = ""
+    probe_note = ""
+    if probe_network:
+        for cand in candidates:
+            ok, msg = _probe_groova_http(cand, timeout=0.8)
+            if ok:
+                live_url = cand.rstrip("/")
+                probe_note = msg
+                break
+            if not probe_note:
+                probe_note = msg
+
+    managed = receipt is not None
+    if live_url:
+        source = "local_service"
+    elif managed:
+        source = "app_runtime"
+    else:
+        source = "none"
+
+    ready = bool(live_url)
+    installed = bool(ready or managed)
+    if live_url:
+        details = f"External GroovaMusic 48 kHz HTTP bridge live ({probe_note}). Non-commercial academic research license."
+    elif managed:
+        details = (
+            f"External GroovaMusic HTTP bridge configured for {primary_url}, but no compatible bridge is listening ({probe_note}). "
+            "Start a local GroovaMusic HTTP bridge returning 48 kHz stereo WAV/audio_base64 and set ROCKO_GROOVA_URL "
+            "(Agent Rocko's private omni.groova-music worker is invoked through Core omni.generate)."
+        )
+    else:
+        details = (
+            f"Opt-in external GroovaMusic 48 kHz HTTP bridge ({GROOVA_LICENSE}). "
+            "No weights are bundled; run backend_install(backend='groova_music', accept_license=True) to register ROCKO_GROOVA_URL."
+        )
+
+    return {
+        "backend": "groova_music",
+        "name": "GroovaMusic 48 kHz Bridge (Non-Commercial)",
+        "license": GROOVA_LICENSE,
+        "upstream_url": GROOVA_REPO_URL,
+        "installed": installed,
+        "ready": ready,
+        "source": source,
+        "managed": managed,
+        "install_dir": str(gm_dir),
+        "binary_path": "",
+        "soundfont_path": "",
+        "service_url": live_url or primary_url,
+        "version": "producer-48k" if ready else "",
+        "details": details,
+    }
+
+
+def _install_groova_music(app_dir: Path, *, force: bool = False) -> dict:
+    rt = _runtime_dir(app_dir)
+    gm_dir = rt / "groova_music"
+    gm_dir.mkdir(parents=True, exist_ok=True)
+    _assert_no_symlinks(rt, gm_dir, "groova_music dir")
+
+    raw_url = os.environ.get("ROCKO_GROOVA_URL", "").strip() or DEFAULT_GROOVA_URL
+    service_url = validate_loopback_url(raw_url)
+    st_before = detect_groova_music(app_dir, probe_network=True)
+    already = bool(st_before["managed"] and not force)
+
+    receipt = {
+        "schema_version": 1,
+        "backend": "groova_music",
+        "license": GROOVA_LICENSE,
+        "license_accepted": True,
+        "non_commercial_only": True,
+        "service_url": service_url,
+        "bridge_configured": True,
+        "installed_at": _utc_now(),
+    }
+    _write_json_atomic(gm_dir / "install.json", receipt)
+    st = detect_groova_music(app_dir, probe_network=True)
+    return {
+        "backend": "groova_music",
+        "installed": True,
+        "already_installed": already,
+        "reused": bool(st["ready"]),
+        "ready": st["ready"],
+        "managed": True,
+        "source": st["source"],
+        "install_dir": str(gm_dir),
+        "binary_path": "",
+        "soundfont_path": "",
+        "sha256": "",
+        "bytes": 0,
+        "license": GROOVA_LICENSE,
+        "details": st["details"],
+    }
+
+
 def _install_ace_step(app_dir: Path, *, force: bool = False) -> dict:
     rt = _runtime_dir(app_dir)
     ace_dir = rt / "ace_step"
@@ -1369,6 +1554,8 @@ def backend_install(
             )
         if backend == "overtone":
             return _install_overtone(app_dir, force=force, timeout_seconds=timeout_seconds)
+        if backend == "groova_music":
+            return _install_groova_music(app_dir, force=force)
         return _install_ace_step(app_dir, force=force)
 
 
@@ -1380,6 +1567,7 @@ def backend_remove(app_dir: Path, backend: str) -> dict:
         "fluidsynth": "soundfonts",
         "overtone": "overtone",
         "ace_step": "ace_step",
+        "groova_music": "groova_music",
     }
     with _backend_lock(app_dir, backend):
         target = rt / sub_map[backend]
@@ -1884,4 +2072,245 @@ def ace_flash_render(con: sqlite3.Connection, project: dict, args: dict, app_dir
         "bpm": bpm,
         "source": source_used,
         "endpoint": endpoint_used,
+    }
+
+
+def _try_groova_http_render(
+    base_url: str,
+    payload: dict,
+    *,
+    timeout_seconds: int,
+    deadline: float | None = None,
+) -> tuple[bytes | None, str]:
+    clean = validate_loopback_url(base_url)
+    body = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+    end_time = deadline if deadline is not None else (time.monotonic() + timeout_seconds)
+    for route in ("/infer/groova_music", "/generate"):
+        remaining = end_time - time.monotonic()
+        if remaining <= 0:
+            raise BackendError("groova_music.timeout", f"GroovaMusic render timed out after {timeout_seconds}s")
+        endpoint = f"{clean}{route}"
+        req = urllib.request.Request(
+            endpoint,
+            data=body,
+            method="POST",
+            headers=_groova_headers(json_body=True),
+        )
+        try:
+            with _LOOPBACK_OPENER.open(req, timeout=max(0.5, remaining)) as resp:
+                raw = resp.read(MAX_ACE_RESPONSE_BYTES + 1)
+                if len(raw) > MAX_ACE_RESPONSE_BYTES:
+                    raise BackendError("groova_music.render_failed", "GroovaMusic audio response exceeds 128 MiB limit")
+                if raw[:4] != b"RIFF":
+                    try:
+                        parsed_doc = json.loads(raw.decode("utf-8"))
+                    except (UnicodeDecodeError, ValueError):
+                        parsed_doc = None
+                    if isinstance(parsed_doc, dict) and "audio_file_receipt" in parsed_doc and not parsed_doc.get("audio_base64"):
+                        raise BackendError(
+                            "groova_music.bridge_protocol_mismatch",
+                            "Endpoint returned a private worker audio_file_receipt instead of inline WAV/audio_base64; "
+                            "point ROCKO_GROOVA_URL to a GroovaMusic HTTP bridge or invoke via Agent Rocko omni.generate.",
+                        )
+                return _extract_audio_bytes_from_http(resp, raw), endpoint
+        except BackendError:
+            raise
+        except urllib.error.HTTPError as exc:
+            if exc.code == 404:
+                continue
+            detail = ""
+            try:
+                detail = exc.read(512).decode("utf-8", errors="replace").strip()
+            except OSError:
+                pass
+            if exc.code in (502, 503):
+                raise BackendError(
+                    "runtime_unavailable",
+                    f"GroovaMusic service at {endpoint} is not loaded (HTTP {exc.code}): {detail[:180]}",
+                ) from None
+            raise BackendError(
+                "groova_music.render_failed",
+                f"GroovaMusic service returned HTTP {exc.code} at {endpoint}: {detail[:180]}",
+            ) from None
+        except (TimeoutError, urllib.error.URLError, OSError):
+            if time.monotonic() >= end_time:
+                raise BackendError("groova_music.timeout", f"GroovaMusic render timed out after {timeout_seconds}s") from None
+            return None, endpoint
+    return None, f"{clean}/infer/groova_music"
+
+
+def groova_render(con: sqlite3.Connection, project: dict, args: dict, app_dir: Path) -> dict:
+    """Submit a 48 kHz stereo song render to a local loopback GroovaMusic bridge and import WAV."""
+    pid = str(project["id"])
+    app_root = app_dir.resolve()
+    assert_off_c_drive(app_root, "app_dir")
+
+    prompt = str(args.get("prompt") or "").strip()
+    if not 1 <= len(prompt) <= 8192:
+        raise BackendError("backend.bad_field", "prompt must be 1..8192 characters")
+    lyrics = str(args.get("lyrics") or "").strip()
+    if len(lyrics) > 24000:
+        raise BackendError("backend.bad_field", "lyrics exceeds 24000 characters")
+    cot = args.get("cot", True)
+    if type(cot) is not bool:
+        raise BackendError("backend.bad_field", "cot must be a boolean")
+    timeout_s = args.get("timeout_seconds", 240)
+    if type(timeout_s) is not int or not (10 <= timeout_s <= 600):
+        raise BackendError("backend.bad_field", "timeout_seconds must be an integer 10..600")
+
+    receipt = _read_json_receipt(app_root / "data" / "runtime" / "groova_music" / "install.json")
+    accepted_via_arg = args.get("accept_non_commercial_license") is True
+    accepted_via_receipt = bool(receipt and receipt.get("license_accepted") is True)
+    if not (accepted_via_arg or accepted_via_receipt):
+        raise BackendError(
+            "backend.license_required",
+            "GroovaMusic is licensed for non-commercial academic research only; "
+            "run backend_install(backend='groova_music', accept_license=True) or pass accept_non_commercial_license=true.",
+        )
+
+    env_groova = os.environ.get("ROCKO_GROOVA_URL", "").strip()
+    if env_groova:
+        validate_loopback_url(env_groova)
+
+    _, tmp_dir = runtime_tmp_env(app_root)
+    staging = tmp_dir / f"groova-{os.getpid()}-{time.time_ns()}.wav"
+    endpoint_used = ""
+    payload: dict = {
+        "style_prompt": prompt,
+        "lyrics": lyrics,
+        "cot": cot,
+    }
+
+    deadline = time.monotonic() + timeout_s
+    try:
+        audio_bytes: bytes | None = None
+        for cand_url in _groova_candidate_urls(app_root):
+            if time.monotonic() >= deadline:
+                raise BackendError("groova_music.timeout", f"GroovaMusic render timed out after {timeout_s}s")
+            audio_bytes, ep = _try_groova_http_render(
+                cand_url, payload, timeout_seconds=timeout_s, deadline=deadline
+            )
+            if audio_bytes is not None:
+                endpoint_used = ep
+                break
+        if audio_bytes is None:
+            raise BackendError(
+                "runtime_unavailable",
+                "External GroovaMusic HTTP bridge is not listening on loopback. "
+                "Start a local GroovaMusic HTTP bridge returning 48 kHz stereo WAV/audio_base64 and set ROCKO_GROOVA_URL "
+                "(or invoke Agent Rocko's private omni.groova-music worker via Core omni.generate).",
+            )
+        staging.write_bytes(audio_bytes)
+        wav_info = inspect_wav_file(staging)
+        if wav_info["sample_rate"] != 48000 or wav_info["channels"] != 2:
+            raise BackendError(
+                "groova_music.invalid_audio_format",
+                f"GroovaMusic output must be 48000 Hz stereo WAV (got {wav_info['sample_rate']} Hz, {wav_info['channels']} ch)",
+            )
+        project_key = hashlib.sha256(pid.encode("utf-8")).hexdigest()[:16]
+        out_dir = app_root / "data" / "outputs" / "groova_music" / project_key
+        out_dir.mkdir(parents=True, exist_ok=True)
+        _assert_no_symlinks(app_root / "data", out_dir, "groova_music output dir")
+        safe_slug = re.sub(r"[^A-Za-z0-9_-]+", "_", prompt)[:36].strip("_") or "song"
+        out_path = out_dir / f"groova-{safe_slug}-{wav_info['sha256'][:10]}.wav"
+        if out_path.is_symlink():
+            raise BackendError("backend.symlink_forbidden", "Output WAV path must not be a symlink")
+        staging.replace(out_path)
+    finally:
+        staging.unlink(missing_ok=True)
+
+    rel_out = out_path.relative_to(app_root).as_posix()
+    tag = wav_info["sha256"][:10]
+    aref_id = f"aref-gm-{tag}"
+    track_id = "t-groova-music"
+    clip_id = f"clip-gm-{tag}"
+    bpm = int(project.get("bpm") or 120)
+    clip_ticks = max(1920, int(round(wav_info["duration_s"] * (bpm / 60.0) * 480.0)))
+    now = time.time_ns()
+
+    with db.tx(con):
+        row = con.execute("SELECT revision FROM daw_projects WHERE id=?", (pid,)).fetchone()
+        if row is None:
+            raise BackendError("daw.not_found", f"Project {pid!r} not found")
+        new_rev = int(row["revision"]) + 1
+        has_track = con.execute(
+            "SELECT 1 FROM daw_records WHERE project_id=? AND section='tracks' AND id=?",
+            (pid, track_id),
+        ).fetchone()
+        if has_track is None:
+            tr_count = con.execute(
+                "SELECT COUNT(*) FROM daw_records WHERE project_id=? AND section='tracks'",
+                (pid,),
+            ).fetchone()[0]
+            tr_rec = {
+                "id": track_id,
+                "name": "GroovaMusic 48 kHz",
+                "kind": "audio",
+                "voice": "audio",
+                "color": "#06b6d4",
+                "order": int(tr_count),
+                "gain": 0.9,
+                "pan": 0,
+                "mute": False,
+                "solo": False,
+            }
+            con.execute(
+                "INSERT INTO daw_records (project_id, section, id, record_json) VALUES (?,?,?,?)",
+                (pid, "tracks", track_id, json.dumps(tr_rec, separators=(",", ":"))),
+            )
+        clip_rec = {
+            "id": clip_id,
+            "track_id": track_id,
+            "start_tick": 0,
+            "length_ticks": clip_ticks,
+            "name": f"GroovaMusic ({wav_info['sample_rate']} Hz)",
+            "audio_ref_id": aref_id,
+            "relative_path": rel_out,
+        }
+        aref_rec = {
+            "id": aref_id,
+            "name": out_path.name,
+            "relative_path": rel_out,
+            "sha256": wav_info["sha256"],
+            "bytes": wav_info["bytes"],
+            "sample_rate": wav_info["sample_rate"],
+            "channels": wav_info["channels"],
+            "sample_width": wav_info["sample_width"],
+            "duration_s": wav_info["duration_s"],
+            "prompt": prompt,
+            "cot": cot,
+            "source": "local_service",
+            "endpoint": endpoint_used,
+            "license": GROOVA_LICENSE,
+        }
+        con.execute(
+            "INSERT OR REPLACE INTO daw_records (project_id, section, id, record_json) VALUES (?,?,?,?)",
+            (pid, "clips", clip_id, json.dumps(clip_rec, separators=(",", ":"))),
+        )
+        con.execute(
+            "INSERT OR REPLACE INTO daw_records (project_id, section, id, record_json) VALUES (?,?,?,?)",
+            (pid, "audio_refs", aref_id, json.dumps(aref_rec, separators=(",", ":"))),
+        )
+        con.execute(
+            "UPDATE daw_projects SET revision=?, updated_at_ns=? WHERE id=?",
+            (new_rev, now, pid),
+        )
+        db.bump(con, "groova_render", now)
+
+    return {
+        "project_id": pid,
+        "audio_ref_id": aref_id,
+        "track_id": track_id,
+        "clip_id": clip_id,
+        "revision": new_rev,
+        "relative_path": rel_out,
+        "sha256": wav_info["sha256"],
+        "bytes": wav_info["bytes"],
+        "sample_rate": wav_info["sample_rate"],
+        "channels": wav_info["channels"],
+        "sample_width": wav_info["sample_width"],
+        "duration_s": wav_info["duration_s"],
+        "source": "local_service",
+        "endpoint": endpoint_used,
+        "license": GROOVA_LICENSE,
     }
