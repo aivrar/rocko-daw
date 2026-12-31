@@ -1223,3 +1223,153 @@ body[data-mode="compact"] .roll-wrap {
   justify-content: space-between;
   gap: 8px;
 }
+
+/* --- Chord Generator & PCM Audio Loudness Meter Drawer --- */
+.drawer-hdr-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.tabular {
+  font-variant-numeric: tabular-nums;
+}
+
+.tool-btn.studio-tools-btn {
+  border-color: rgba(16, 185, 129, 0.42);
+  background: linear-gradient(180deg, rgba(6, 95, 70, 0.28) 0%, rgba(15, 23, 42, 0.5) 100%);
+  color: #a7f3d0;
+  font-weight: 600;
+}
+
+.tool-btn.studio-tools-btn:hover {
+  border-color: rgba(52, 211, 153, 0.8);
+  color: #ecfdf5;
+}
+
+.chord-cards {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(96px, 1fr));
+  gap: 6px;
+}
+
+.chord-card {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 7px 8px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--seam-mid);
+  background: var(--chassis-deep);
+}
+
+.chord-card-top {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 4px;
+}
+
+.chord-label {
+  font: 700 13px/1.1 var(--font-mono);
+  color: var(--oled-cyan);
+}
+
+.chord-roman {
+  font: 600 10px/1 var(--font-mono);
+  color: var(--ink-tertiary);
+}
+
+.chord-notes {
+  font: 500 10px/1.3 var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  color: var(--ink-secondary);
+}
+
+.chord-beat {
+  font: 500 9.5px/1.2 var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  color: var(--ink-muted);
+}
+
+.meter-bar-canvas {
+  width: 100%;
+  height: 26px;
+  display: block;
+  border-radius: var(--radius-sm);
+  background: #060910;
+  border: 1px solid rgba(56, 189, 248, 0.2);
+}
+
+.meter-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 6px;
+}
+
+.meter-cell {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding: 6px 8px;
+  border-radius: var(--radius-sm);
+  background: var(--chassis-deep);
+  border: 1px solid var(--seam);
+}
+
+.meter-cell-lbl {
+  font: 700 8.5px/1 var(--font-mono);
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--ink-muted);
+}
+
+.meter-cell-val {
+  font: 700 11.5px/1.2 var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  color: #67e8f9;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.meter-cell-val.warn {
+  color: #fcd34d;
+}
+
+.meter-cell-val.danger {
+  color: #f87171;
+}
+
+.meter-cell-val.ok {
+  color: #4ade80;
+}
+
+.engine-badge.danger {
+  border-color: rgba(239, 68, 68, 0.65);
+  background: rgba(127, 29, 29, 0.45);
+  color: #fca5a5;
+}
+
+.engine-badge.quiet {
+  border-color: rgba(96, 165, 250, 0.45);
+  background: rgba(30, 58, 138, 0.35);
+  color: #bfdbfe;
+}
+
+/* Shell layout under strict style-src. */
+#btn-new-proj { padding: 0 8px; min-width: 28px; }
+.oled-position { min-width: 86px; }
+.oled-key { min-width: 74px; }
+.oled-clock { min-width: 68px; }
+#banner { margin: 6px 10px 0; }
+#fx-strip-track { color: var(--ink-secondary); }
+#btn-open-fx-inline { height: 19px; font-size: 10px; padding: 0 6px; }
+.row-between { justify-content: space-between; }
+.sfx-fields { margin-top: 8px; }
+#fx-track { align-self: flex-start; }
+.engine-actions { gap: 5px; }
+.row-end { justify-content: flex-end; }
+#packs-list { display: flex; flex-direction: column; gap: 8px; }
+#ai-brief-out { white-space: pre-wrap; margin: 0; }

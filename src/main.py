@@ -12,9 +12,11 @@ import uuid
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import db  # noqa: E402
 import ace_flash  # noqa: E402
+import audio_meter as am  # noqa: E402
 import backends  # noqa: E402
 import midi_io  # noqa: E402
 import midi_render as mr  # noqa: E402
+import music_theory as mt  # noqa: E402
 import fx  # noqa: E402
 import sfx  # noqa: E402
 
@@ -536,6 +538,21 @@ def ace_flash_render(con: sqlite3.Connection, a: dict, folder: Path) -> dict:
         raise DawError(exc.code, str(exc), **exc.extra) from None
 
 
+def chord_progression_generate(a: dict) -> dict:
+    try:
+        return mt.generate_progression(a)
+    except mt.MusicTheoryError as exc:
+        raise DawError(exc.code, str(exc)) from None
+
+
+def audio_meter(a: dict, folder: Path, ctx: dict) -> dict:
+    ws_dir = ctx.get("workspace_dir") or ctx.get("workspace_root") if isinstance(ctx, dict) else None
+    try:
+        return am.analyze_wav(folder, a, workspace_dir=ws_dir)
+    except am.AudioMeterError as exc:
+        raise DawError(exc.code, str(exc)) from None
+
+
 def _packs(tool: str, a: dict, ctx: dict, con: sqlite3.Connection) -> dict:
     try:
         import packs
@@ -556,12 +573,24 @@ def _packs(tool: str, a: dict, ctx: dict, con: sqlite3.Connection) -> dict:
     return {k: v for k, v in res.items() if k != "ok"} if isinstance(res, dict) else {}
 
 
+def _success(res: dict) -> dict:
+    result = {"ok": True, **res}
+    if len(json.dumps(result)) >= 36000:
+        raise DawError("daw.response_too_large", "Response exceeds the size limit")
+    return result
+
+
 def invoke(tool: str, arguments: dict, context: dict) -> dict:
     try:
         a = arguments if isinstance(arguments, dict) else {}
         ro = bool(context.get("read_only"))
         if tool in WRITES and ro:
             raise DawError("daw.read_only", "this call is read-only")
+        # Preserve the lexical data directory for link checks. Neither tool uses SQLite.
+        if tool == "audio_meter":
+            return _success(audio_meter(a, Path(context["db_path"]).parent.parent, context))
+        if tool == "chord_progression_generate":
+            return _success(chord_progression_generate(a))
         db_path = Path(context["db_path"]).resolve()
         if tool in WRITES and backends.is_c_drive_path(db_path):
             raise DawError("daw.output_failed", "Writes require an app workspace off the system drive")
@@ -591,10 +620,7 @@ def invoke(tool: str, arguments: dict, context: dict) -> dict:
                 raise DawError("daw.unknown_tool", "unknown tool")
         finally:
             con.close()
-        result = {"ok": True, **res}
-        if len(json.dumps(result)) >= 36000:
-            raise DawError("daw.response_too_large", "Response exceeds the size limit")
-        return result
+        return _success(res)
     except DawError as e:
         return {"ok": False, "error": {"code": e.code, "message": str(e)[:300], **e.extra}}
     except sqlite3.OperationalError as e:

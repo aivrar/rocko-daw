@@ -17,7 +17,8 @@ ALLOWED = {"schema_version", "app_id", "name", "version", "description", "tier",
            "isolate_from_shared", "python", "resources", "ui", "tools", "permissions", "source"}
 TOOLS = {"project_list", "project_create", "project_read", "project_edit", "midi_import", "midi_export",
          "midi_render", "pack_list", "pack_set", "pack_update_plan", "ace_flash_plan", "sfx_generate", "fx_chain_set",
-         "backend_status", "backend_install", "backend_remove", "overtone_enhance", "ace_flash_render"}
+         "backend_status", "backend_install", "backend_remove", "overtone_enhance", "ace_flash_render",
+         "chord_progression_generate", "audio_meter"}
 
 
 def make_context(tmp_path):

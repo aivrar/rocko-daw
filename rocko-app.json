@@ -2,8 +2,8 @@
   "schema_version": 1,
   "app_id": "rocko-daw",
   "name": "Rocko DAW",
-  "version": "0.4.2",
-  "description": "Multi-track DAW with Web Audio synths, piano roll, track FX, arcade WAV SFX, MIDI I/O, 1-click FluidSynth+SoundFont, Overtone 48 kHz mastering, and ACE-Step 1.5 live rendering.",
+  "version": "0.4.3",
+  "description": "Multi-track DAW with Web Audio synths, piano roll, chord progression generator, PCM audio loudness meter, track FX, arcade WAV SFX, MIDI I/O, FluidSynth+SoundFont, Overtone 48 kHz mastering, and ACE-Step 1.5.",
   "tier": 2,
   "uses_rocko_components": [],
   "isolate_from_shared": true,
@@ -23,6 +23,7 @@
   "permissions": [
     "data.read",
     "data.write",
+    "workspace.read",
     "network"
   ],
   "tools": [
@@ -1872,6 +1873,199 @@
         "required": [
           "ok"
         ],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "chord_progression_generate",
+      "description": "Generate playable MIDI chord progressions across 12 keys, 6 modes, classic presets, or custom Roman numerals.",
+      "handler": "python",
+      "permissions": [
+        "data.read"
+      ],
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "root": {
+            "type": "string",
+            "enum": ["C", "C#", "Db", "D", "D#", "Eb", "E", "F", "F#", "Gb", "G", "G#", "Ab", "A", "A#", "Bb", "B"]
+          },
+          "scale": {
+            "type": "string",
+            "enum": ["major", "minor", "dorian", "mixolydian", "phrygian", "lydian"]
+          },
+          "preset": {
+            "type": "string",
+            "enum": ["pop_I_V_vi_IV", "jazz_ii_V_I", "cinematic_i_VI_III_VII", "techno_i_bVII_bVI_V", "ambient_I_iii_vi_IV", "custom"]
+          },
+          "numerals": {
+            "type": "array",
+            "maxItems": 16,
+            "items": {
+              "type": "string",
+              "maxLength": 12
+            }
+          },
+          "octave": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 6
+          },
+          "voicing": {
+            "type": "string",
+            "enum": ["close", "open", "seventh", "bass_and_triad"]
+          },
+          "beats_per_chord": {
+            "type": "number",
+            "minimum": 0.5,
+            "maximum": 16
+          },
+          "velocity": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 127
+          },
+          "ppq": {
+            "type": "integer",
+            "minimum": 96,
+            "maximum": 960
+          }
+        },
+        "additionalProperties": false
+      },
+      "output_schema": {
+        "type": "object",
+        "properties": {
+          "ok": { "type": "boolean" },
+          "root": { "type": "string" },
+          "scale": { "type": "string" },
+          "preset": { "type": "string" },
+          "voicing": { "type": "string" },
+          "octave": { "type": "integer" },
+          "beats_per_chord": { "type": "number" },
+          "total_beats": { "type": "number" },
+          "ppq": { "type": "integer" },
+          "scale_notes": {
+            "type": "array",
+            "maxItems": 12,
+            "items": { "type": "integer" }
+          },
+          "chords": {
+            "type": "array",
+            "maxItems": 16,
+            "items": {
+              "type": "object",
+              "properties": {
+                "index": { "type": "integer" },
+                "roman": { "type": "string" },
+                "label": { "type": "string" },
+                "root_midi": { "type": "integer" },
+                "midi_notes": {
+                  "type": "array",
+                  "maxItems": 12,
+                  "items": { "type": "integer" }
+                },
+                "note_names": {
+                  "type": "array",
+                  "maxItems": 12,
+                  "items": { "type": "string" }
+                },
+                "start_beat": { "type": "number" },
+                "duration_beats": { "type": "number" },
+                "start_tick": { "type": "integer" },
+                "length_ticks": { "type": "integer" }
+              },
+              "additionalProperties": false
+            }
+          },
+          "events": {
+            "type": "array",
+            "maxItems": 160,
+            "items": {
+              "type": "object",
+              "properties": {
+                "pitch": { "type": "integer" },
+                "note_name": { "type": "string" },
+                "chord_label": { "type": "string" },
+                "start_beat": { "type": "number" },
+                "duration_beats": { "type": "number" },
+                "start_tick": { "type": "integer" },
+                "length_ticks": { "type": "integer" },
+                "velocity": { "type": "integer" }
+              },
+              "additionalProperties": false
+            }
+          },
+          "error": {
+            "type": "object",
+            "properties": {
+              "code": { "type": "string" },
+              "message": { "type": "string" }
+            },
+            "additionalProperties": false
+          }
+        },
+        "required": ["ok"],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "audio_meter",
+      "description": "Analyze a PCM WAV file for peak dBFS, RMS dBFS, crest factor, clipping sample count, and mastering headroom verdict.",
+      "handler": "python",
+      "permissions": [
+        "data.read",
+        "workspace.read"
+      ],
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "wav_path": {
+            "type": "string",
+            "maxLength": 260
+          },
+          "clip_threshold_dbfs": {
+            "type": "number",
+            "minimum": -6,
+            "maximum": 0
+          }
+        },
+        "required": ["wav_path"],
+        "additionalProperties": false
+      },
+      "output_schema": {
+        "type": "object",
+        "properties": {
+          "ok": { "type": "boolean" },
+          "path": { "type": "string" },
+          "bytes": { "type": "integer" },
+          "sample_rate": { "type": "integer" },
+          "channels": { "type": "integer" },
+          "sample_width": { "type": "integer" },
+          "bit_depth": { "type": "integer" },
+          "frames": { "type": "integer" },
+          "duration_s": { "type": "number" },
+          "peak_linear": { "type": "number" },
+          "peak_dbfs": { "type": "number" },
+          "rms_dbfs": { "type": "number" },
+          "crest_factor_db": { "type": "number" },
+          "headroom_db": { "type": "number" },
+          "clipping_sample_count": { "type": "integer" },
+          "verdict": {
+            "type": "string",
+            "enum": ["silent", "quiet", "healthy_headroom", "hot_master", "clipping"]
+          },
+          "verdict_detail": { "type": "string" },
+          "error": {
+            "type": "object",
+            "properties": {
+              "code": { "type": "string" },
+              "message": { "type": "string" }
+            },
+            "additionalProperties": false
+          }
+        },
+        "required": ["ok"],
         "additionalProperties": false
       }
     }

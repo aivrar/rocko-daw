@@ -693,9 +693,9 @@ function wireEvents() {
   $('project-select').addEventListener('change', (event) =>
     loadProject(event.target.value).catch((err) => showBanner(err.message, true)));
 
-  for (const drawer of ['sfx', 'fx', 'engines', 'packs', 'ai']) {
+  for (const drawer of ['sfx', 'fx', 'studio-tools', 'engines', 'packs', 'ai']) {
     $('btn-' + drawer).addEventListener('click', () => {
-      for (const other of ['sfx', 'fx', 'engines', 'packs', 'ai']) {
+      for (const other of ['sfx', 'fx', 'studio-tools', 'engines', 'packs', 'ai']) {
         if (drawer !== other) $('drawer-' + other).hidden = true;
       }
     });
@@ -978,11 +978,70 @@ function startVisualLoop() {
   requestAnimationFrame(frame);
 }
 
+async function insertChordEventsIntoActiveTrack(progression) {
+  if (!currentProject) throw new Error('Select a project first.');
+  if (!selectedTrackId) throw new Error('Select a MIDI track first.');
+  const events = Array.isArray(progression?.events) ? progression.events : [];
+  if (!events.length) throw new Error('No chord note events to insert.');
+  const trackId = selectedTrackId;
+  const tag = Date.now().toString(36).slice(-5);
+  let inserted = 0;
+
+  await enqueueEdit(async () => {
+    const ok = await applyProjectEdits('chords', () => {
+      const { clip, extraEdit } = ensureClipForTrack(trackId);
+      const edits = [];
+      const maxEndTick = events.reduce((m, ev) => Math.max(m, (ev.start_tick || 0) + (ev.length_ticks || STEP_TICKS)), clip.length_ticks || 3840);
+      if (extraEdit || maxEndTick > (clip.length_ticks || 0)) {
+        edits.push({
+          op: 'put',
+          section: 'clips',
+          id: clip.id,
+          record: JSON.stringify({ ...clip, length_ticks: maxEndTick }),
+        });
+      }
+      const batch = events.slice(0, 200);
+      inserted = batch.length;
+      batch.forEach((ev, idx) => {
+        const nid = `n-ch-${tag}-${idx}`;
+        edits.push({
+          op: 'put',
+          section: 'notes',
+          id: nid,
+          record: JSON.stringify({
+            id: nid,
+            clip_id: clip.id,
+            pitch: ev.pitch,
+            start_tick: ev.start_tick,
+            length_ticks: ev.length_ticks,
+            velocity: ev.velocity || 92,
+          }),
+        });
+      });
+      return edits;
+    });
+    if (!ok) throw new Error('Failed to write chord events to track.');
+  });
+
+  if (progression?.root && progression?.scale) {
+    $('lcd-key').textContent = `${progression.root} ${progression.scale.slice(0, 3).toUpperCase()}`;
+  }
+  showBanner(`Inserted ${inserted} chord notes (${progression.root} ${progression.scale}) into active track.`);
+  return inserted;
+}
+
 const labs = wireLabs({
   getProject: () => currentProject,
   getTrack: () => tracks.find((track) => track.id === selectedTrackId),
   api,
   reload: loadProject,
+  insertChordEvents: insertChordEventsIntoActiveTrack,
+  auditionNotes: (midiNotes) => {
+    const activeTrack = tracks.find((t) => t.id === selectedTrackId);
+    for (const pitch of (midiNotes || []).slice(0, 6)) {
+      engine.playNote(activeTrack?.voice || 'synth', pitch, 0.45, 92, (activeTrack?.gain ?? 0.8) * 0.65, activeTrack?.id);
+    }
+  },
 });
 const updateRack = labs.updateRack;
 

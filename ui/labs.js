@@ -21,18 +21,21 @@ function badgeInfo(b) {
   return { cls: 'absent', text: 'NOT INSTALLED' };
 }
 
-export function wireLabs({ getProject, getTrack, api, reload }) {
+export function wireLabs({ getProject, getTrack, api, reload, insertChordEvents, auditionNotes }) {
   const $ = (id) => document.getElementById(id);
   let target;
   let chain = [];
   let selectedSoundfontPreset = 'generaluser_gs';
+  let lastProgression = null;
 
   function setLastWav(relPath) {
     const input = $('ot-input-wav');
     if (input && relPath) input.value = relPath;
+    const meterInput = $('meter-wav-path');
+    if (meterInput && relPath) meterInput.value = relPath;
   }
 
-  for (const id of ['sfx', 'fx', 'engines']) {
+  for (const id of ['sfx', 'fx', 'engines', 'studio-tools']) {
     const closeBtn = $('close-' + id);
     if (closeBtn) {
       closeBtn.addEventListener('click', () => {
@@ -415,6 +418,198 @@ export function wireLabs({ getProject, getTrack, api, reload }) {
       out.textContent = err.code ? `[${err.code}] ${err.message}` : err.message;
     } finally {
       $('btn-ace-render').disabled = false;
+    }
+  });
+
+  // --- Chord Generator & PCM Audio Loudness Meter ---
+  function drawMeterBar(peakDbfs, rmsDbfs, clipping) {
+    const canvas = $('meter-peak-bar');
+    if (!canvas) return;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
+    const w = canvas.width;
+    const h = canvas.height;
+    ctx.clearRect(0, 0, w, h);
+    ctx.fillStyle = '#060910';
+    ctx.fillRect(0, 0, w, h);
+
+    const clampNorm = (db) => Math.max(0, Math.min(1, (Number(db) + 60) / 60));
+    const peakFrac = Number.isFinite(peakDbfs) ? clampNorm(peakDbfs) : 0;
+    const rmsFrac = Number.isFinite(rmsDbfs) ? clampNorm(rmsDbfs) : 0;
+
+    // Background scale ticks (-48, -24, -12, -6, -1 dBFS)
+    ctx.fillStyle = 'rgba(148, 163, 184, 0.22)';
+    for (const mark of [-48, -24, -12, -6, -1]) {
+      const x = Math.round(clampNorm(mark) * w);
+      ctx.fillRect(x, 0, 1, h);
+    }
+
+    // RMS bar (bottom half)
+    const rmsW = Math.round(rmsFrac * w);
+    ctx.fillStyle = '#0ea5e9';
+    ctx.fillRect(0, Math.floor(h * 0.54), rmsW, Math.floor(h * 0.36));
+
+    // Peak bar (top half, color-coded by headroom)
+    const peakW = Math.round(peakFrac * w);
+    ctx.fillStyle = clipping ? '#ef4444' : peakDbfs > -1.0 ? '#f59e0b' : '#22c55e';
+    ctx.fillRect(0, Math.floor(h * 0.12), peakW, Math.floor(h * 0.34));
+  }
+
+  function renderChordCards(prog) {
+    const box = $('chord-cards');
+    if (!box) return;
+    box.replaceChildren();
+    for (const ch of prog.chords || []) {
+      const card = document.createElement('div');
+      card.className = 'chord-card';
+      const top = document.createElement('div');
+      top.className = 'chord-card-top';
+      const lbl = document.createElement('span');
+      lbl.className = 'chord-label';
+      lbl.textContent = ch.label;
+      const rom = document.createElement('span');
+      rom.className = 'chord-roman';
+      rom.textContent = ch.roman;
+      top.append(lbl, rom);
+
+      const notesEl = document.createElement('div');
+      notesEl.className = 'chord-notes';
+      notesEl.textContent = (ch.note_names || []).join(' ');
+
+      const beatEl = document.createElement('div');
+      beatEl.className = 'chord-beat';
+      beatEl.textContent = `B${ch.start_beat} · ${ch.duration_beats}b · MIDI ${(ch.midi_notes || []).join(',')}`;
+
+      card.append(top, notesEl, beatEl);
+      box.append(card);
+    }
+  }
+
+  drawMeterBar(-60, -60, false);
+  $('btn-studio-tools')?.addEventListener('click', () => {
+    $('drawer-studio-tools').hidden = false;
+    $('chord-root')?.focus();
+  });
+
+  $('chord-form')?.addEventListener('submit', async (event) => {
+    event.preventDefault();
+    const out = $('chord-status');
+    const pill = $('chord-summary-pill');
+    const dropBtn = $('btn-chord-drop');
+    const customRaw = ($('chord-numerals')?.value || '').trim();
+    const payload = {
+      root: $('chord-root').value,
+      scale: $('chord-scale').value,
+      voicing: $('chord-voicing').value,
+      octave: $('chord-octave').valueAsNumber || 4,
+      beats_per_chord: $('chord-beats').valueAsNumber || 4,
+    };
+    if (customRaw) {
+      payload.numerals = customRaw.split(/[,\s-]+/).map((s) => s.trim()).filter(Boolean);
+      payload.preset = 'custom';
+    } else {
+      payload.preset = $('chord-preset').value;
+    }
+
+    $('btn-chord-gen').disabled = true;
+    dropBtn.disabled = true;
+    out.textContent = 'Generating progression…';
+    try {
+      const prog = await api('chord_progression_generate', payload);
+      lastProgression = prog;
+      renderChordCards(prog);
+      if (pill) {
+        pill.textContent = `${prog.root} ${prog.scale} · ${prog.chords.length} chords · ${prog.total_beats}b`;
+      }
+      if (dropBtn) dropBtn.disabled = !(Array.isArray(prog.events) && prog.events.length > 0);
+      out.textContent = `Generated ${prog.chords.map((c) => c.label).join(' → ')} (${prog.events.length} MIDI note events).`;
+      if (typeof auditionNotes === 'function' && prog.chords?.[0]?.midi_notes?.length) {
+        auditionNotes(prog.chords[0].midi_notes);
+      }
+    } catch (err) {
+      lastProgression = null;
+      if (dropBtn) dropBtn.disabled = true;
+      out.textContent = err.message;
+    } finally {
+      $('btn-chord-gen').disabled = false;
+    }
+  });
+
+  $('btn-chord-drop')?.addEventListener('click', async () => {
+    const out = $('chord-status');
+    if (!lastProgression || !Array.isArray(lastProgression.events) || !lastProgression.events.length) {
+      out.textContent = 'Generate a chord progression first.';
+      return;
+    }
+    if (typeof insertChordEvents !== 'function') {
+      out.textContent = 'Piano roll insertion is unavailable.';
+      return;
+    }
+    $('btn-chord-drop').disabled = true;
+    $('btn-chord-gen').disabled = true;
+    out.textContent = 'Writing chord notes to active track…';
+    try {
+      const count = await insertChordEvents(lastProgression);
+      out.textContent = `Inserted ${count} note events (${lastProgression.chords.map((c) => c.label).join(' → ')}) into active track.`;
+    } catch (err) {
+      out.textContent = err.message;
+    } finally {
+      $('btn-chord-drop').disabled = false;
+      $('btn-chord-gen').disabled = false;
+    }
+  });
+
+  $('meter-form')?.addEventListener('submit', async (event) => {
+    event.preventDefault();
+    const out = $('meter-detail');
+    const wavPath = ($('meter-wav-path')?.value || '').trim();
+    if (!wavPath) {
+      out.textContent = 'Provide a WAV path (e.g. from Render WAV or Game SFX).';
+      return;
+    }
+    $('btn-meter-analyze').disabled = true;
+    out.textContent = 'Analyzing PCM WAV samples…';
+    try {
+      const res = await api('audio_meter', { wav_path: wavPath });
+      const peakEl = $('meter-peak');
+      const rmsEl = $('meter-rms');
+      const crestEl = $('meter-crest');
+      const headEl = $('meter-headroom');
+      const clipsEl = $('meter-clips');
+      const fmtEl = $('meter-format');
+      const verdictPill = $('meter-verdict-pill');
+
+      if (peakEl) {
+        peakEl.textContent = `${res.peak_dbfs.toFixed(2)} dBFS`;
+        peakEl.className = `meter-cell-val ${res.verdict === 'clipping' ? 'danger' : res.verdict === 'hot_master' ? 'warn' : 'ok'}`;
+      }
+      if (rmsEl) rmsEl.textContent = `${res.rms_dbfs.toFixed(2)} dBFS`;
+      if (crestEl) crestEl.textContent = `${res.crest_factor_db.toFixed(2)} dB`;
+      if (headEl) headEl.textContent = `${res.headroom_db.toFixed(2)} dB`;
+      if (clipsEl) {
+        clipsEl.textContent = String(res.clipping_sample_count);
+        clipsEl.className = `meter-cell-val ${res.clipping_sample_count > 0 ? 'danger' : 'ok'}`;
+      }
+      if (fmtEl) {
+        fmtEl.textContent = `${(res.sample_rate / 1000).toFixed(1)}k · ${res.channels}ch · ${res.duration_s}s`;
+      }
+      if (verdictPill) {
+        const clsMap = {
+          healthy_headroom: 'ready',
+          hot_master: 'partial',
+          clipping: 'danger',
+          quiet: 'quiet',
+          silent: 'quiet',
+        };
+        verdictPill.className = `engine-badge ${clsMap[res.verdict] || ''}`;
+        verdictPill.textContent = String(res.verdict || '').replace(/_/g, ' ').toUpperCase();
+      }
+      drawMeterBar(res.peak_dbfs, res.rms_dbfs, res.clipping_sample_count > 0 || res.verdict === 'clipping');
+      out.textContent = `${res.path}\n${res.verdict_detail}`;
+    } catch (err) {
+      out.textContent = err.message;
+    } finally {
+      $('btn-meter-analyze').disabled = false;
     }
   });
 

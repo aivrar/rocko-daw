@@ -23,7 +23,7 @@
         </div>
         <div class="project-picker">
           <select id="project-select" class="field" aria-label="Project"></select>
-          <button id="btn-new-proj" class="btn" type="button" title="Create new session" aria-label="Create new session" style="padding:0 8px;min-width:28px">+</button>
+          <button id="btn-new-proj" class="btn" type="button" title="Create new session" aria-label="Create new session">+</button>
         </div>
       </div>
 
@@ -51,15 +51,15 @@
             <span class="oled-lbl">BPM</span>
             <input id="bpm-input" class="oled-bpm-input" type="number" min="40" max="240" value="128" aria-label="Tempo BPM">
           </div>
-          <div class="oled-cell" style="min-width:86px">
+          <div class="oled-cell oled-position">
             <span class="oled-lbl">BAR:BEAT</span>
             <span id="lcd-pos" class="oled-val">01:1.1</span>
           </div>
-          <div class="oled-cell" style="min-width:74px">
+          <div class="oled-cell oled-key">
             <span class="oled-lbl">KEY</span>
             <span id="lcd-key" class="oled-val emerald">D MIN</span>
           </div>
-          <div class="oled-cell" style="min-width:68px">
+          <div class="oled-cell oled-clock">
             <span class="oled-lbl">CLOCK</span>
             <span id="lcd-sr" class="oled-val subtle">48 kHz</span>
           </div>
@@ -80,6 +80,7 @@
         <span class="tool-sep" aria-hidden="true"></span>
         <button id="btn-fx" class="tool-btn" type="button">Synth / FX Rack</button>
         <button id="btn-sfx" class="tool-btn" type="button">Game SFX</button>
+        <button id="btn-studio-tools" class="tool-btn studio-tools-btn" type="button" title="Chord Progression Generator &amp; PCM Audio Loudness Meter">Chords &amp; Meter</button>
         <button id="btn-engines" class="tool-btn engines-btn" type="button" title="Audio Engines &amp; Mastering (1-Click Install)">
           <span id="engines-led" class="engine-led" aria-hidden="true"></span>
           <span>Audio Engines</span>
@@ -94,7 +95,7 @@
       </div>
     </div>
 
-    <div id="banner" class="notice" style="margin:6px 10px 0" hidden></div>
+    <div id="banner" class="notice" hidden></div>
 
     <!-- Main Studio Workstation -->
     <main class="daw-main">
@@ -111,8 +112,8 @@
         <div class="master-console">
           <div class="fx-strip">
             <div class="fx-strip-hdr">
-              <span>FX<span class="fx-track-name-wrap"> Chain · <span id="fx-strip-track" style="color:var(--ink-secondary)">—</span></span></span>
-              <button id="btn-open-fx-inline" class="mini-btn" type="button" style="height:19px;font-size:10px;padding:0 6px">Edit FX</button>
+              <span>FX<span class="fx-track-name-wrap"> Chain · <span id="fx-strip-track">—</span></span></span>
+              <button id="btn-open-fx-inline" class="mini-btn" type="button">Edit FX</button>
             </div>
             <div id="fx-strip-slots" class="fx-slots"></div>
           </div>
@@ -188,7 +189,7 @@
 
     <!-- Slide-over Drawers (100% compatible with labs.js & backend tools) -->
     <aside id="drawer-sfx" class="drawer" aria-labelledby="sfx-title" hidden>
-      <div class="row" style="justify-content:space-between">
+      <div class="row row-between">
         <strong id="sfx-title">Game SFX · jsfxr</strong>
         <button id="close-sfx" class="mini-btn" type="button">Close</button>
       </div>
@@ -204,7 +205,7 @@
         </div>
         <details>
           <summary>Oscillator and envelope overrides</summary>
-          <div class="lab-fields" style="margin-top:8px">
+          <div class="lab-fields sfx-fields">
             <label>Waveform
               <select id="sfx-waveform" class="field">
                 <option value="">Preset</option><option>square</option><option>sawtooth</option>
@@ -224,11 +225,11 @@
     </aside>
 
     <aside id="drawer-fx" class="drawer" aria-labelledby="fx-title" hidden>
-      <div class="row" style="justify-content:space-between">
+      <div class="row row-between">
         <strong id="fx-title">Synth / FX · Track Rack</strong>
         <button id="close-fx" class="mini-btn" type="button">Close</button>
       </div>
-      <div id="fx-track" class="pill" style="align-self:flex-start"></div>
+      <div id="fx-track" class="pill"></div>
       <form id="fx-form">
         <div id="fx-chain"></div>
         <div class="row">
@@ -240,10 +241,131 @@
       <p id="fx-status" class="receipt" role="status"></p>
     </aside>
 
+    <aside id="drawer-studio-tools" class="drawer drawer-wide" aria-labelledby="studio-tools-title" hidden>
+      <div class="drawer-hdr-row">
+        <strong id="studio-tools-title">Chord Generator &amp; Loudness Meter</strong>
+        <button id="close-studio-tools" class="mini-btn" type="button">Close</button>
+      </div>
+
+      <form id="chord-form" class="engine-panel">
+        <div class="engine-panel-hdr">
+          <strong>Chord Progression Generator</strong>
+          <span id="chord-summary-pill" class="pill tabular">12 Keys · 6 Modes</span>
+        </div>
+        <div class="lab-fields">
+          <label>Root Key
+            <select id="chord-root" class="field">
+              <option value="C">C</option>
+              <option value="C#">C#</option>
+              <option value="Db">Db</option>
+              <option value="D" selected>D</option>
+              <option value="D#">D#</option>
+              <option value="Eb">Eb</option>
+              <option value="E">E</option>
+              <option value="F">F</option>
+              <option value="F#">F#</option>
+              <option value="Gb">Gb</option>
+              <option value="G">G</option>
+              <option value="G#">G#</option>
+              <option value="Ab">Ab</option>
+              <option value="A">A</option>
+              <option value="A#">A#</option>
+              <option value="Bb">Bb</option>
+              <option value="B">B</option>
+            </select>
+          </label>
+          <label>Scale / Mode
+            <select id="chord-scale" class="field">
+              <option value="major">Major (Ionian)</option>
+              <option value="minor" selected>Minor (Aeolian)</option>
+              <option value="dorian">Dorian</option>
+              <option value="mixolydian">Mixolydian</option>
+              <option value="phrygian">Phrygian</option>
+              <option value="lydian">Lydian</option>
+            </select>
+          </label>
+          <label>Preset
+            <select id="chord-preset" class="field">
+              <option value="pop_I_V_vi_IV">Pop (I–V–vi–IV)</option>
+              <option value="jazz_ii_V_I">Jazz (ii7–V7–Imaj7)</option>
+              <option value="cinematic_i_VI_III_VII">Cinematic (i–VI–III–VII)</option>
+              <option value="techno_i_bVII_bVI_V" selected>Techno (i–bVII–bVI–V)</option>
+              <option value="ambient_I_iii_vi_IV">Ambient (I–iii–vi–IV)</option>
+              <option value="custom">Custom Roman Numerals</option>
+            </select>
+          </label>
+          <label>Voicing
+            <select id="chord-voicing" class="field">
+              <option value="close">Close Triad</option>
+              <option value="open">Open Spread</option>
+              <option value="seventh">7th Extensions</option>
+              <option value="bass_and_triad">Bass + Triad</option>
+            </select>
+          </label>
+          <label>Octave
+            <input id="chord-octave" class="field tabular" type="number" min="1" max="6" value="4" required>
+          </label>
+          <label>Beats / Chord
+            <input id="chord-beats" class="field tabular" type="number" min="0.5" max="16" step="0.5" value="4" required>
+          </label>
+        </div>
+        <label class="field">Custom Roman Numerals (comma-separated, overrides preset)
+          <input id="chord-numerals" class="field mono" type="text" placeholder="e.g. i, bVII, bVI, V7">
+        </label>
+        <div class="row">
+          <button id="btn-chord-gen" class="btn btn-primary" type="submit">Generate Chords</button>
+          <button id="btn-chord-drop" class="btn" type="button" disabled>Drop into Active Track</button>
+        </div>
+        <div id="chord-cards" class="chord-cards" aria-live="polite"></div>
+        <output id="chord-status" class="receipt mono" aria-live="polite"></output>
+      </form>
+
+      <form id="meter-form" class="engine-panel">
+        <div class="engine-panel-hdr">
+          <strong>Audio Loudness &amp; Headroom Meter</strong>
+          <span id="meter-verdict-pill" class="engine-badge">IDLE</span>
+        </div>
+        <label class="field">Project WAV Path
+          <input id="meter-wav-path" class="field mono" type="text" placeholder="data/renders/proj-...wav" required>
+        </label>
+        <div class="row">
+          <button id="btn-meter-analyze" class="btn btn-primary" type="submit">Analyze WAV</button>
+        </div>
+        <canvas id="meter-peak-bar" class="meter-bar-canvas" width="400" height="26" aria-label="Peak and RMS loudness bar"></canvas>
+        <div class="meter-grid">
+          <div class="meter-cell">
+            <span class="meter-cell-lbl">PEAK</span>
+            <span id="meter-peak" class="meter-cell-val">— dBFS</span>
+          </div>
+          <div class="meter-cell">
+            <span class="meter-cell-lbl">RMS</span>
+            <span id="meter-rms" class="meter-cell-val">— dBFS</span>
+          </div>
+          <div class="meter-cell">
+            <span class="meter-cell-lbl">CREST</span>
+            <span id="meter-crest" class="meter-cell-val">— dB</span>
+          </div>
+          <div class="meter-cell">
+            <span class="meter-cell-lbl">HEADROOM</span>
+            <span id="meter-headroom" class="meter-cell-val">— dB</span>
+          </div>
+          <div class="meter-cell">
+            <span class="meter-cell-lbl">CLIPS</span>
+            <span id="meter-clips" class="meter-cell-val">0</span>
+          </div>
+          <div class="meter-cell">
+            <span class="meter-cell-lbl">FORMAT</span>
+            <span id="meter-format" class="meter-cell-val">—</span>
+          </div>
+        </div>
+        <output id="meter-detail" class="receipt mono" aria-live="polite"></output>
+      </form>
+    </aside>
+
     <aside id="drawer-engines" class="drawer drawer-wide" aria-labelledby="engines-title" hidden>
-      <div class="row" style="justify-content:space-between">
+      <div class="row row-between">
         <strong id="engines-title">Audio Engines &amp; Mastering (1-Click Install)</strong>
-        <div class="row" style="gap:5px">
+        <div class="row engine-actions">
           <button id="btn-engines-refresh" class="mini-btn" type="button">Refresh</button>
           <button id="close-engines" class="mini-btn" type="button">Close</button>
         </div>
@@ -279,7 +401,7 @@
             <input id="ot-steps" class="field" type="number" min="1" max="16" value="2">
           </label>
         </div>
-        <div class="row" style="justify-content:space-between">
+        <div class="row row-between">
           <label class="inline-check">
             <input id="ot-fp16" type="checkbox" checked>
             <span>FP16 / BF16 autocast</span>
@@ -311,7 +433,7 @@
             <input id="ace-render-seed" class="field" type="number" min="0" max="4294967295" placeholder="Random">
           </label>
         </div>
-        <div class="row" style="justify-content:flex-end">
+        <div class="row row-end">
           <button id="btn-ace-render" class="btn btn-primary" type="submit">Render ACE-Step Clip</button>
         </div>
         <output id="ace-render-result" class="receipt mono" aria-live="polite"></output>
@@ -319,16 +441,16 @@
     </aside>
 
     <aside id="drawer-packs" class="drawer" hidden>
-      <div class="row" style="justify-content:space-between">
+      <div class="row row-between">
         <strong>Optional DAW Sub-Packs</strong>
         <button id="close-packs" class="mini-btn" type="button">Close</button>
       </div>
       <div class="notice">Optional companion apps keep core Rocko DAW MIT-clean and lightweight. Toggle or view side-by-side update plans below.</div>
-      <div id="packs-list" style="display:flex;flex-direction:column;gap:8px"></div>
+      <div id="packs-list"></div>
     </aside>
 
     <aside id="drawer-ai" class="drawer" hidden>
-      <div class="row" style="justify-content:space-between">
+      <div class="row row-between">
         <strong>AI Track &amp; Sound Generator Brief</strong>
         <button id="close-ai" class="mini-btn" type="button">Close</button>
       </div>
@@ -353,7 +475,7 @@
         <button id="btn-flash-plan" class="btn btn-primary" type="button">Generate ACE Flash Plan JSON</button>
         <button id="btn-copy-brief" class="btn" type="button">Copy Rocko Chat Brief</button>
       </div>
-      <pre id="ai-brief-out" class="panel mono" style="white-space:pre-wrap;margin:0" hidden></pre>
+      <pre id="ai-brief-out" class="panel mono" hidden></pre>
     </aside>
   </div>
   <script type="module" src="app.js"></script>

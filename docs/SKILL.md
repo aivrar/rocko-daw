@@ -1,9 +1,39 @@
 ---
 name: rocko-daw
-description: "Edit revisioned DAW projects, exchange MIDI, render WAVs, design arcade effects, configure playback racks, install audio engines (FluidSynth, Overtone, ACE-Step), master to 48 kHz, and run live ACE-Step renders."
+description: "Edit revisioned DAW projects, generate music-theory chord progressions, meter PCM WAV loudness and headroom, exchange MIDI, render WAVs, design arcade effects, configure playback racks, install audio engines (FluidSynth, Overtone, ACE-Step), master to 48 kHz, and run live ACE-Step renders."
 ---
 
 # Rocko DAW
+
+## Tool Side-Effect Matrix
+
+| Tool | Read-Only | Disk Effect | SQLite / Project State | Bumps `revision` | Network |
+| --- | --- | --- | --- | --- | --- |
+| `project_list` | **Yes** | None | Reads projects | No | No |
+| `project_read` | **Yes** | None | Reads project sections | No | No |
+| `midi_export` | **Yes** | None | Reads MIDI data | No | No |
+| `pack_list` | **Yes** | None | Reads pack config | No | No |
+| `pack_update_plan` | **Yes** | None | Reads pack plan | No | No |
+| `ace_flash_plan` | **Yes** | None | Reads project BPM | No | No |
+| `backend_status` | **Yes** | None | Probes runtime paths | No | Loopback only |
+| `chord_progression_generate` | **Yes** | None | None | No | No |
+| `audio_meter` | **Yes** | Reads WAV under `data/` or workspace off `C:` | None | No | No |
+| `project_create` | No | None | Creates project | **Yes** | No |
+| `project_edit` | No | None | Edits tracks/clips/notes/refs/meta | **Yes** | No |
+| `midi_import` | No | None | Imports MIDI clip & notes | **Yes** | No |
+| `midi_render` | No | Writes `data/renders/*.wav` | None | No | No |
+| `sfx_generate` | No | Writes `data/outputs/sfx/*.wav` | None | No | No |
+| `fx_chain_set` | No | None | Updates track `fx_chain` | **Yes** | No |
+| `pack_set` | No | None | Updates pack status/toggle | **Yes** (watermark) | No |
+| `backend_install` | No | Installs under `data/runtime/` | Bumps watermark | No | **Yes** (explicit) |
+| `backend_remove` | No | Removes `data/runtime/<backend>` | Bumps watermark | No | No |
+| `overtone_enhance` | No | Writes 48 kHz WAV under `data/` | Registers `audio_refs` | **Yes** | Optional |
+| `ace_flash_render` | No | Writes WAV under `data/` | Creates track/clip/`audio_refs` | **Yes** | Loopback only |
+
+## Generate chord progressions and meter WAV loudness
+
+- **Chord progressions (`chord_progression_generate`):** Pure-Python music-theory generator (read-only) supporting all 12 root keys (`C..B`, including sharp/flat spellings), 6 scales/modes (`major`, `minor`, `dorian`, `mixolydian`, `phrygian`, `lydian`), 5 presets (`pop_I_V_vi_IV`, `jazz_ii_V_I`, `cinematic_i_VI_III_VII`, `techno_i_bVII_bVI_V`, `ambient_I_iii_vi_IV`), or a custom `numerals` list (`1..16` Roman numerals such as `i`, `bVII`, `ii7`, `V7`, `Imaj7`, `iio`, `Isus4`). Returns chord labels, playable MIDI note numbers (`0..127`), and piano-roll-ready `events` (`pitch`, `start_beat`, `duration_beats`, `start_tick`, `length_ticks`, `velocity`) ready to drop directly into `project_edit`.
+- **Audio loudness & headroom meter (`audio_meter`):** Pure-Python stdlib `wave` + `struct` PCM analyzer (read-only) for 8/16/24/32-bit uncompressed WAV files inside `data/` (or an active off-`C:` workspace). Strictly blocks `C:` / `/mnt/c`, `..` traversal, and symlinks. Returns `sample_rate`, `channels`, `duration_s`, `peak_dbfs`, `rms_dbfs`, `crest_factor_db`, `headroom_db`, `clipping_sample_count`, and a mastering `verdict` (`silent`, `quiet`, `healthy_headroom`, `hot_master`, `clipping`) so you can verify headroom before calling `overtone_enhance`.
 
 ## Edit and exchange a session
 
@@ -175,3 +205,15 @@ Run installed Overtone 48 kHz mastering on a project WAV file and save the enhan
 Submit a live music render to Agent Rocko's local ACE-Step/Omni service or `acemusic` CLI and import the produced WAV into the DAW project.
 
 `{project_id:text≤64, prompt:text≤1000, lyrics?:text≤8000, duration_seconds?:integer 5..360, bpm?:integer 20..320, seed?:integer 0..4294967295, model?:text≤64, timeout_seconds?:integer 10..600}`
+
+### chord_progression_generate
+
+Generate playable MIDI chord progressions across 12 keys, 6 modes, classic presets, or custom Roman numerals.
+
+`{root?:C|C#|Db|D|D#|Eb|E|F|F#|Gb|G|G#|Ab|A|A#|Bb|B, scale?:major|minor|dorian|mixolydian|phrygian|lydian, preset?:pop_I_V_vi_IV|jazz_ii_V_I|cinematic_i_VI_III_VII|techno_i_bVII_bVI_V|ambient_I_iii_vi_IV|custom, numerals?:[text≤12]≤16, octave?:integer 1..6, voicing?:close|open|seventh|bass_and_triad, beats_per_chord?:number 0.5..16, velocity?:integer 1..127, ppq?:integer 96..960}`
+
+### audio_meter
+
+Analyze a PCM WAV file for peak dBFS, RMS dBFS, crest factor, clipping sample count, and mastering headroom verdict.
+
+`{wav_path:text≤260, clip_threshold_dbfs?:number -6..0}`
