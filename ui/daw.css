@@ -1,9 +1,17 @@
 /* ==========================================================================
-   Rocko DAW — Pro Hardware Workstation Stylesheet
+   Rocko DAW v1.0.0 — Pro Tools-Class Hardware Workstation Stylesheet
    ========================================================================== */
 
-/* --- Top Anodized Hardware Transport Console --- */
-.transport-console {
+/* --- Pro Tools Top Edit & Transport Console --- */
+.pt-app {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  min-height: 100vh;
+  overflow: hidden;
+}
+
+.pt-topbar {
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -13,18 +21,20 @@
     linear-gradient(180deg, rgba(255, 255, 255, 0.045) 0%, rgba(255, 255, 255, 0) 24%),
     linear-gradient(180deg, #171c29 0%, #10141e 100%);
   border-bottom: 1px solid var(--seam-mid);
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.07), 0 4px 16px rgba(0, 0, 0, 0.4);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.06), 0 4px 16px rgba(0, 0, 0, 0.42);
   flex: 0 0 auto;
-  min-height: 50px;
-  overflow: hidden;
+  min-height: 54px;
+  overflow-x: auto;
+  overflow-y: hidden;
+  overscroll-behavior: contain;
 }
 
-.console-zone {
+.pt-zone {
   display: flex;
   align-items: center;
   gap: 7px;
-  min-width: 0;
   flex: 0 0 auto;
+  min-width: 0;
 }
 
 .brand-plate {
@@ -56,7 +66,7 @@
 }
 
 .brand-text strong {
-  font-size: 12px;
+  font-size: 11.5px;
   font-weight: 700;
   letter-spacing: 0.04em;
   text-transform: uppercase;
@@ -65,43 +75,252 @@
 }
 
 .brand-text span {
-  font: 500 9px/1.2 var(--font-mono);
+  font: 500 8.5px/1.2 var(--font-mono);
   letter-spacing: 0.1em;
   color: var(--oled-cyan);
   text-transform: uppercase;
   white-space: nowrap;
 }
 
-.project-picker {
-  display: flex;
-  align-items: center;
-  gap: 4px;
-  min-width: 0;
+/* Pro Tools Edit Mode Cluster (GRID / SLIP) */
+.pt-mode-grid {
+  display: grid;
+  grid-template-columns: 1fr;
+  gap: 2px;
+  padding: 2px;
+  border-radius: 6px;
+  background: var(--chassis-deep);
+  border: 1px solid var(--seam-mid);
+  box-shadow: inset 0 1px 4px rgba(0, 0, 0, 0.65);
 }
 
-#project-select {
-  height: 28px;
-  min-height: 28px;
-  width: clamp(162px, 18.5vw, 226px);
-  font-weight: 600;
-  font-size: 11.5px;
-  padding: 0 20px 0 7px;
+.pt-mode-btn {
+  height: 18px;
+  min-width: 44px;
+  padding: 0 6px;
+  border-radius: 4px;
+  border: 1px solid transparent;
+  background: #171d2b;
+  color: var(--ink-tertiary);
+  font: 700 9px/1 var(--font-mono);
+  letter-spacing: 0.08em;
+  cursor: pointer;
+  transition: background-color 110ms ease-out, color 110ms ease-out, border-color 110ms ease-out;
+}
+
+.pt-mode-btn.active {
+  background: linear-gradient(180deg, #10b981 0%, #059669 100%);
+  border-color: #6ee7b7;
+  color: #03150e;
+  box-shadow: 0 0 8px rgba(16, 185, 129, 0.4);
+}
+
+/* Pro Tools 6-Tool Edit Strip */
+.pt-tool-strip {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px;
+  border-radius: 6px;
   background: var(--chassis-deep);
-  border-color: var(--seam-mid);
-  color: var(--ink-primary);
-  text-overflow: ellipsis;
+  border: 1px solid var(--seam-mid);
+  box-shadow: inset 0 1px 5px rgba(0, 0, 0, 0.65);
+}
+
+.pt-tool-btn {
+  display: inline-flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 2px;
+  height: 36px;
+  min-width: 38px;
+  padding: 2px 5px;
+  border-radius: 4px;
+  border: 1px solid transparent;
+  background: linear-gradient(180deg, #1d2435 0%, #141925 100%);
+  color: var(--ink-tertiary);
+  font: 600 8.5px/1 var(--font-mono);
+  letter-spacing: 0.03em;
+  cursor: pointer;
+  -webkit-tap-highlight-color: transparent;
+  transition: border-color 110ms ease-out, color 110ms ease-out, background 110ms ease-out, transform 90ms ease-out;
+}
+
+.pt-tool-btn svg {
+  width: 14px;
+  height: 14px;
+  flex: 0 0 auto;
+}
+
+.pt-tool-btn:active {
+  transform: scale(0.96);
+}
+
+.pt-tool-btn.active {
+  background: linear-gradient(180deg, rgba(34, 211, 238, 0.25) 0%, rgba(14, 116, 144, 0.35) 100%);
+  border-color: rgba(103, 232, 249, 0.72);
+  color: #ecfeff;
+  box-shadow: 0 0 10px rgba(34, 211, 238, 0.26), inset 0 1px 0 rgba(255, 255, 255, 0.16);
+}
+
+/* Pro Tools Recessed Dual OLED Timecode + Selection Counter */
+.pt-counter-bay {
+  display: flex;
+  align-items: stretch;
+  background: linear-gradient(180deg, #04060a 0%, #080d16 100%);
+  border: 1px solid rgba(56, 189, 248, 0.24);
+  border-radius: 7px;
+  box-shadow: inset 0 2px 10px rgba(0, 0, 0, 0.9), 0 1px 0 rgba(255, 255, 255, 0.05);
+  overflow: hidden;
+  flex: 0 0 auto;
+}
+
+.pt-counter-main {
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  gap: 2px;
+  padding: 4px 10px;
+  border-right: 1px solid rgba(255, 255, 255, 0.07);
+  min-width: 146px;
+}
+
+.pt-counter-row {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.oled-lbl {
+  font: 700 8px/1 var(--font-mono);
+  letter-spacing: 0.09em;
+  text-transform: uppercase;
+  color: #546985;
+  white-space: nowrap;
+}
+
+.pt-oled-big {
+  font: 700 15px/1.05 var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  color: #a3e635;
+  text-shadow: 0 0 10px rgba(163, 230, 53, 0.38);
+  white-space: nowrap;
+}
+
+.pt-oled-sub {
+  font: 600 11.5px/1.05 var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  color: #67e8f9;
+  text-shadow: 0 0 8px rgba(34, 211, 238, 0.35);
+  white-space: nowrap;
+}
+
+.pt-counter-sel {
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  gap: 1px;
+  padding: 3px 9px;
+  border-right: 1px solid rgba(255, 255, 255, 0.07);
+  min-width: 112px;
+}
+
+.pt-sel-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  font: 600 9.5px/1.15 var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  color: #94a3b8;
+}
+
+.pt-sel-row span:first-child {
+  color: #546985;
+  text-transform: uppercase;
+  font-size: 8px;
+}
+
+.pt-sel-row span:last-child {
+  color: #dbeafe;
+}
+
+.pt-counter-meta {
+  display: grid;
+  grid-template-columns: repeat(2, auto);
+  grid-template-rows: repeat(2, 1fr);
+  column-gap: 10px;
+  row-gap: 2px;
+  padding: 3px 9px;
+  align-items: center;
+}
+
+.pt-meta-cell {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.oled-val {
+  font: 700 11px/1.1 var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  color: #67e8f9;
+  white-space: nowrap;
+}
+
+.oled-val.emerald {
+  color: #34d399;
+}
+
+.oled-val.subtle {
+  color: #93c5fd;
+  font-size: 10px;
+}
+
+.oled-bpm-input {
+  width: 38px;
+  min-height: 0 !important;
+  height: 16px;
+  padding: 0 !important;
+  margin: 0;
+  border: 0 !important;
+  background: transparent !important;
+  box-shadow: none !important;
+  font: 700 12.5px/1 var(--font-mono) !important;
+  font-variant-numeric: tabular-nums;
+  color: #fbbf24 !important;
+  text-shadow: 0 0 8px rgba(245, 158, 11, 0.38);
+  appearance: textfield;
+}
+
+.oled-bpm-input:focus {
+  outline: none;
+  color: #fde68a !important;
+}
+
+.pt-mini-select {
+  height: 17px;
+  padding: 0 3px;
+  border-radius: 3px;
+  border: 1px solid rgba(56, 189, 248, 0.28);
+  background: #0b111d;
+  color: #67e8f9;
+  font: 700 9.5px/1 var(--font-mono);
+  cursor: pointer;
 }
 
 /* Transport Controls Cluster */
 .transport-deck {
   display: flex;
   align-items: center;
-  gap: 4px;
+  gap: 3px;
   padding: 3px;
   border-radius: 7px;
   background: var(--chassis-deep);
-  border: 1px solid var(--seam);
-  box-shadow: inset 0 2px 6px rgba(0, 0, 0, 0.6);
+  border: 1px solid var(--seam-mid);
+  box-shadow: inset 0 2px 6px rgba(0, 0, 0, 0.65);
   flex: 0 0 auto;
 }
 
@@ -110,24 +329,28 @@
   align-items: center;
   justify-content: center;
   gap: 4px;
-  height: 28px;
-  padding: 0 9px;
+  height: 30px;
+  padding: 0 8px;
   border-radius: 5px;
   border: 1px solid rgba(255, 255, 255, 0.09);
   background: linear-gradient(180deg, #21283a 0%, #151a26 100%);
   color: var(--ink-secondary);
-  font: 600 10.5px/1 var(--font-ui);
+  font: 600 10px/1 var(--font-ui);
   letter-spacing: 0.03em;
   text-transform: uppercase;
   cursor: pointer;
   white-space: nowrap;
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.09), 0 2px 4px rgba(0, 0, 0, 0.45);
-  transition: all 130ms cubic-bezier(0.23, 1, 0.32, 1);
+  -webkit-tap-highlight-color: transparent;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.08), 0 2px 4px rgba(0, 0, 0, 0.45);
+  transition: border-color 120ms cubic-bezier(0.23, 1, 0.32, 1),
+              color 120ms cubic-bezier(0.23, 1, 0.32, 1),
+              box-shadow 120ms cubic-bezier(0.23, 1, 0.32, 1),
+              transform 90ms cubic-bezier(0.23, 1, 0.32, 1);
 }
 
-.hw-transport-btn:hover {
-  border-color: rgba(255, 255, 255, 0.22);
-  color: var(--ink-primary);
+.hw-transport-btn.icon-only {
+  width: 28px;
+  padding: 0;
 }
 
 .hw-transport-btn:active {
@@ -142,35 +365,52 @@
 }
 
 .hw-transport-btn.play-btn {
-  padding: 0 11px;
-  border-color: rgba(34, 197, 94, 0.38);
+  padding: 0 11px 0 9px;
+  border-color: rgba(34, 197, 94, 0.4);
   color: #86efac;
   background: linear-gradient(180deg, #163026 0%, #0f211b 100%);
 }
 
-.hw-transport-btn.play-btn:hover {
-  border-color: rgba(74, 222, 128, 0.75);
-  color: #dcfce7;
-  box-shadow: 0 0 14px rgba(34, 197, 94, 0.28), inset 0 1px 0 rgba(255, 255, 255, 0.14);
+.hw-transport-btn.play-btn svg {
+  transform: translateX(1px);
 }
 
 .hw-transport-btn.play-btn.playing {
   background: linear-gradient(180deg, #22c55e 0%, #15803d 100%);
   border-color: #86efac;
   color: #03150a;
-  box-shadow: 0 0 18px rgba(34, 197, 94, 0.55), inset 0 1px 0 rgba(255, 255, 255, 0.45);
+  box-shadow: 0 0 16px rgba(34, 197, 94, 0.55), inset 0 1px 0 rgba(255, 255, 255, 0.4);
 }
 
-.hw-transport-btn.stop-btn:hover {
-  border-color: rgba(248, 113, 113, 0.5);
-  color: #fecaca;
+.hw-transport-btn.rec-btn {
+  border-color: rgba(239, 68, 68, 0.38);
+  color: #fca5a5;
+  background: linear-gradient(180deg, #2e1519 0%, #1e0e11 100%);
+}
+
+.hw-transport-btn.rec-btn.recording {
+  background: linear-gradient(180deg, #ef4444 0%, #b91c1c 100%);
+  border-color: #fecaca;
+  color: #fff;
+  box-shadow: 0 0 16px rgba(239, 68, 68, 0.6);
+}
+
+.rec-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: #ef4444;
+  box-shadow: 0 0 6px rgba(239, 68, 68, 0.8);
+}
+
+.hw-transport-btn.rec-btn.recording .rec-dot {
+  background: #fff;
 }
 
 .hw-transport-btn.toggle-on {
   background: linear-gradient(180deg, #332510 0%, #221809 100%);
   border-color: rgba(245, 158, 11, 0.7);
   color: #fcd34d;
-  box-shadow: 0 0 12px rgba(245, 158, 11, 0.28), inset 0 1px 0 rgba(255, 255, 255, 0.12);
 }
 
 .hw-transport-btn .led-dot {
@@ -178,7 +418,6 @@
   height: 6px;
   border-radius: 50%;
   background: #3d475d;
-  transition: background 120ms ease, box-shadow 120ms ease;
 }
 
 .hw-transport-btn.toggle-on .led-dot {
@@ -188,104 +427,28 @@
 
 .hw-transport-btn.loop-on {
   background: linear-gradient(180deg, #102a38 0%, #0a1d28 100%);
-  border-color: rgba(34, 211, 238, 0.6);
+  border-color: rgba(34, 211, 238, 0.62);
   color: #67e8f9;
   box-shadow: 0 0 10px rgba(34, 211, 238, 0.22);
 }
 
-/* Recessed OLED Telemetry Display */
-.oled-bay {
-  display: flex;
-  align-items: stretch;
-  background: linear-gradient(180deg, #05070b 0%, #080d16 100%);
-  border: 1px solid rgba(56, 189, 248, 0.2);
-  border-radius: 7px;
-  box-shadow: inset 0 2px 10px rgba(0, 0, 0, 0.85), 0 1px 0 rgba(255, 255, 255, 0.06);
-  overflow: hidden;
-  flex: 0 0 auto;
+/* Compact Scope + Master Out Mini Bus */
+.pt-zone-master {
+  gap: 8px;
 }
 
-.oled-cell {
-  display: flex;
-  flex-direction: column;
-  justify-content: center;
-  padding: 3px 8px;
-  border-right: 1px solid rgba(255, 255, 255, 0.06);
-  min-width: 50px !important;
-}
-
-.oled-cell:last-child {
-  border-right: 0;
-}
-
-.oled-lbl {
-  font: 600 8px/1 var(--font-mono);
-  letter-spacing: 0.1em;
-  text-transform: uppercase;
-  color: #546985;
-  margin-bottom: 2px;
-  white-space: nowrap;
-}
-
-.oled-val {
-  font: 700 13px/1.1 var(--font-mono);
-  font-variant-numeric: tabular-nums;
-  color: #67e8f9;
-  text-shadow: 0 0 10px rgba(34, 211, 238, 0.45);
-  white-space: nowrap;
-}
-
-.oled-val.amber {
-  color: #fbbf24;
-  text-shadow: 0 0 10px rgba(245, 158, 11, 0.4);
-}
-
-.oled-val.emerald {
-  color: #34d399;
-  text-shadow: 0 0 10px rgba(16, 185, 129, 0.35);
-}
-
-.oled-val.subtle {
-  color: #93c5fd;
-  font-size: 11.5px;
-  text-shadow: 0 0 8px rgba(59, 130, 246, 0.35);
-}
-
-.oled-bpm-input {
-  width: 40px;
-  min-height: 0 !important;
-  height: 16px;
-  padding: 0 !important;
-  margin: 0;
-  border: 0 !important;
-  background: transparent !important;
-  box-shadow: none !important;
-  font: 700 13.5px/1 var(--font-mono) !important;
-  font-variant-numeric: tabular-nums;
-  color: #fbbf24 !important;
-  text-shadow: 0 0 10px rgba(245, 158, 11, 0.45);
-  appearance: textfield;
-}
-
-.oled-bpm-input:focus {
-  outline: none;
-  color: #fde68a !important;
-}
-
-/* Live Stereo Oscilloscope + FFT Spectrum Housing */
 .scope-housing {
   position: relative;
   display: flex;
   align-items: center;
-  height: 38px;
-  border-radius: 7px;
+  width: 148px;
+  height: 40px;
+  border-radius: 6px;
   background: linear-gradient(180deg, #05070c 0%, #090e18 100%);
   border: 1px solid rgba(56, 189, 248, 0.24);
-  box-shadow: inset 0 2px 12px rgba(0, 0, 0, 0.9), 0 0 16px rgba(6, 182, 212, 0.08);
+  box-shadow: inset 0 2px 10px rgba(0, 0, 0, 0.9);
   overflow: hidden;
-  flex: 1 1 175px;
-  min-width: 155px;
-  max-width: 248px;
+  flex: 0 0 auto;
 }
 
 #master-scope {
@@ -294,22 +457,11 @@
   display: block;
 }
 
-.scope-tag {
-  position: absolute;
-  top: 2px;
-  left: 6px;
-  font: 700 7.5px/1 var(--font-mono);
-  letter-spacing: 0.08em;
-  color: rgba(103, 232, 249, 0.78);
-  pointer-events: none;
-  text-transform: uppercase;
-}
-
 .scope-mode-tag {
   position: absolute;
   top: 2px;
-  right: 6px;
-  font: 700 7.5px/1 var(--font-mono);
+  right: 5px;
+  font: 700 7px/1 var(--font-mono);
   letter-spacing: 0.08em;
   color: rgba(148, 163, 184, 0.68);
   pointer-events: none;
@@ -321,12 +473,65 @@
   text-shadow: 0 0 6px rgba(74, 222, 128, 0.6);
 }
 
-/* --- Secondary Utility & Action Sub-Bar --- */
+.master-mini-bus {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  width: 142px;
+  padding: 4px 6px;
+  border-radius: 6px;
+  background: linear-gradient(180deg, #171e2d 0%, #101520 100%);
+  border: 1px solid var(--seam-mid);
+  flex: 0 0 auto;
+}
+
+.master-bus-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px;
+}
+
+.master-label {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  font: 700 9px/1 var(--font-mono);
+  letter-spacing: 0.08em;
+  color: var(--ink-primary);
+}
+
+.limiter-led {
+  font: 700 7.5px/1 var(--font-mono);
+  padding: 1px 3px;
+  border-radius: 3px;
+  background: rgba(34, 197, 94, 0.14);
+  border: 1px solid rgba(34, 197, 94, 0.42);
+  color: #4ade80;
+}
+
+#master-vu {
+  width: 100%;
+  height: 10px;
+  display: block;
+  border-radius: 3px;
+  background: #06080d;
+  border: 1px solid rgba(255, 255, 255, 0.08);
+}
+
+.vu-db {
+  font: 600 9px/1 var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  color: var(--ink-tertiary);
+  white-space: nowrap;
+}
+
+/* --- Sub-Toolbar (Project, Edit History, Audio Import & Tools) --- */
 .sub-toolbar {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 8px;
+  gap: 6px;
   padding: 4px 10px;
   background: #0f131d;
   border-bottom: 1px solid var(--seam);
@@ -337,14 +542,38 @@
 .sub-toolbar-group {
   display: flex;
   align-items: center;
-  gap: 5px;
+  gap: 4px;
   flex-wrap: wrap;
+}
+
+.project-picker {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
+#project-select {
+  height: 24px;
+  min-height: 24px;
+  width: clamp(160px, 18vw, 236px);
+  font-weight: 600;
+  font-size: 11px;
+  padding: 0 20px 0 7px;
+  background: var(--chassis-deep);
+  border-color: var(--seam-mid);
+  color: var(--ink-primary);
+  text-overflow: ellipsis;
+}
+
+#btn-new-proj {
+  padding: 0 8px;
+  min-width: 28px;
 }
 
 .tool-btn {
   display: inline-flex;
   align-items: center;
-  gap: 5px;
+  gap: 4px;
   height: 24px;
   padding: 0 8px;
   border-radius: 5px;
@@ -354,16 +583,16 @@
   font: 500 11px/1 var(--font-ui);
   cursor: pointer;
   white-space: nowrap;
-  transition: border-color 120ms ease, color 120ms ease, background 120ms ease, transform 100ms ease;
+  -webkit-tap-highlight-color: transparent;
+  transition: border-color 110ms ease-out, color 110ms ease-out, background-color 110ms ease-out, transform 90ms ease-out;
 }
 
-.tool-btn:hover {
-  border-color: rgba(56, 189, 248, 0.45);
-  color: var(--ink-primary);
-  background: #21293b;
+.tool-btn:disabled {
+  opacity: 0.42;
+  cursor: not-allowed;
 }
 
-.tool-btn:active {
+.tool-btn:active:not(:disabled) {
   transform: scale(0.97);
 }
 
@@ -374,9 +603,18 @@
   font-weight: 600;
 }
 
-.tool-btn.showcase-btn:hover {
-  border-color: rgba(192, 132, 252, 0.85);
-  box-shadow: 0 0 12px rgba(168, 85, 247, 0.28);
+.tool-btn.studio-tools-btn {
+  border-color: rgba(16, 185, 129, 0.44);
+  background: linear-gradient(180deg, rgba(6, 95, 70, 0.28) 0%, rgba(15, 23, 42, 0.5) 100%);
+  color: #a7f3d0;
+  font-weight: 600;
+}
+
+.tool-btn.engines-btn {
+  border-color: rgba(34, 211, 238, 0.44);
+  background: linear-gradient(180deg, rgba(14, 116, 144, 0.25) 0%, rgba(15, 23, 42, 0.5) 100%);
+  color: #bae6fd;
+  font-weight: 600;
 }
 
 .tool-sep {
@@ -386,345 +624,410 @@
   margin: 0 2px;
 }
 
-/* --- Main Workstation Split (2-column side-by-side on wide AND short viewports >= 760px!) --- */
-.daw-main {
-  display: grid;
-  grid-template-columns: 300px 1fr;
-  gap: 8px;
-  padding: 8px;
+.engine-led {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: #475569;
+  flex: 0 0 auto;
+}
+
+.engine-led.ready {
+  background: var(--led-green);
+  box-shadow: 0 0 8px var(--led-green);
+}
+
+.engine-led.partial {
+  background: var(--led-amber);
+  box-shadow: 0 0 8px var(--led-amber);
+}
+
+/* ==========================================================================
+   Primary Pro Tools Workstation Split (Locked Headers + Hero Edit Timeline + Dock)
+   ========================================================================== */
+.pt-workstation {
+  display: flex;
+  flex-direction: column;
   flex: 1 1 auto;
   min-height: 0;
   overflow: hidden;
-}
-
-body[data-mode="short"] .daw-main {
-  grid-template-columns: 282px 1fr;
+  padding: 6px 8px 8px;
   gap: 6px;
-  padding: 6px;
 }
 
-body[data-mode="compact"] .daw-main {
-  grid-template-columns: 1fr;
-  overflow: auto;
-}
-
-@media (max-width: 759px) {
-  .daw-main,
-  body[data-mode="short"] .daw-main {
-    grid-template-columns: 1fr;
-    overflow: auto;
-  }
-}
-
-/* --- Left Column: Pro Mixer Rack + Master/FX Strip --- */
-.mixer-rack {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
+.pt-edit-split {
+  display: grid;
+  grid-template-columns: 296px 1fr;
+  flex: 1 1 auto;
   min-height: 0;
   overflow: hidden;
-  background: linear-gradient(180deg, #121723 0%, #0e121b 100%);
   border: 1px solid var(--seam-mid);
   border-radius: var(--radius);
-  padding: 7px;
+  background: var(--chassis-deep);
   box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.04);
 }
 
-.rack-hdr {
+/* Left Locked Column: 296px Pro Tools Track Headers & Inserts A-E */
+.pt-headers-col {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  overflow: hidden;
+  background: #10141f;
+  border-right: 1px solid var(--seam-mid);
+}
+
+.pt-headers-topbar {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  padding-bottom: 5px;
-  border-bottom: 1px solid var(--seam);
-  flex: 0 0 auto;
+  gap: 6px;
+  height: 34px;
+  flex: 0 0 34px;
+  padding: 0 8px;
+  background: linear-gradient(180deg, #161c2a 0%, #111622 100%);
+  border-bottom: 1px solid var(--seam-mid);
 }
 
 .rack-title {
-  font: 700 10px/1 var(--font-mono);
-  letter-spacing: 0.11em;
+  font: 700 9.5px/1 var(--font-mono);
+  letter-spacing: 0.1em;
   text-transform: uppercase;
   color: var(--ink-tertiary);
+  white-space: nowrap;
 }
 
-.tracks-scroll {
+/* Exact 90px Stacked Ruler Legends (aligns 1:1 with arrangement.js RULER_HEIGHT = 90!) */
+.pt-ruler-legends {
   display: flex;
   flex-direction: column;
-  gap: 5px;
-  overflow-y: auto;
+  height: 90px;
+  flex: 0 0 90px;
+  overflow: hidden;
+  user-select: none;
+}
+
+.pt-rl-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 0 8px;
+  font: 600 9.5px/1 var(--font-mono);
+  color: #94a3b8;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+  box-sizing: border-box;
+}
+
+.pt-rl-bars {
+  height: 22px;
+  flex: 0 0 22px;
+  background: #181e2c;
+  color: #dbe4f3;
+}
+
+.pt-rl-time {
+  height: 18px;
+  flex: 0 0 18px;
+  background: #131824;
+}
+
+.pt-rl-tempo {
+  height: 14px;
+  flex: 0 0 14px;
+  background: #161b26;
+  font-size: 8.5px;
+}
+
+.pt-rl-chords {
+  height: 18px;
+  flex: 0 0 18px;
+  background: #1e2c1c;
+  color: #bef264;
+}
+
+.pt-rl-markers {
+  height: 18px;
+  flex: 0 0 18px;
+  background: #141926;
+  color: #fcd34d;
+}
+
+.pt-rl-hint {
+  font: 500 8.5px/1 var(--font-mono);
+  color: var(--ink-muted);
+}
+
+.pt-rl-btn {
+  height: 14px;
+  padding: 0 5px;
+  border-radius: 3px;
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  background: rgba(9, 13, 22, 0.72);
+  color: var(--ink-secondary);
+  font: 700 8.5px/1 var(--font-mono);
+  cursor: pointer;
+}
+
+/* Synchronized Vertical Track Headers Scroll Container */
+.pt-tracks-scroll {
   flex: 1 1 auto;
   min-height: 0;
-  padding-right: 2px;
+  overflow: hidden;
+  padding-bottom: 48px;
+  background: #0d1018;
 }
 
-/* Individual Channel Strip Card */
-.track-card {
-  position: relative;
-  border: 1px solid var(--seam);
-  border-left: 4px solid var(--tr-color, #3b82f6);
-  border-radius: 6px;
-  padding: 6px 7px 6px 8px;
-  background: linear-gradient(180deg, #191f2e 0%, #141925 100%);
+/* Individual Pro Tools Track Header — EXACT 92px height (matches LANE_HEIGHT = 92!) */
+.pt-track-hdr {
+  display: grid;
+  grid-template-columns: 4px 128px 18px 80px 1fr;
+  height: 92px;
+  box-sizing: border-box;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+  background: linear-gradient(180deg, #161c29 0%, #121722 100%);
+  cursor: pointer;
+  transition: background-color 110ms ease-out;
+}
+
+.pt-track-hdr.selected {
+  background: linear-gradient(180deg, #1f283c 0%, #172031 100%);
+  box-shadow: inset 0 0 0 1px rgba(34, 211, 238, 0.34);
+}
+
+.pt-track-hdr.muted {
+  opacity: 0.62;
+}
+
+.pt-tr-stripe {
+  background: var(--tr-color, #38bdf8);
+}
+
+.pt-tr-core {
   display: flex;
   flex-direction: column;
-  gap: 4px;
-  cursor: pointer;
-  flex: 0 0 auto;
-  transition: border-color 140ms ease, background 140ms ease, box-shadow 140ms ease;
-}
-
-body[data-mode="short"] .track-card {
-  padding: 4px 6px 4px 7px;
-  gap: 3px;
-}
-
-body[data-mode="short"] .fx-strip {
-  flex-direction: row;
-  align-items: center;
   justify-content: space-between;
-  padding: 4px 6px;
-  gap: 5px;
-}
-
-body[data-mode="short"] .fx-strip-hdr {
-  display: contents;
-}
-
-body[data-mode="short"] .fx-strip-hdr > span {
-  order: 1;
-}
-
-body[data-mode="short"] .fx-slots {
-  order: 2;
-  flex: 1 1 auto;
-}
-
-body[data-mode="short"] #btn-open-fx-inline {
-  order: 3;
-  flex: 0 0 auto;
-}
-
-body[data-mode="short"] .fx-strip-hdr .fx-track-name-wrap {
-  display: none;
-}
-
-body[data-mode="short"] .master-bus-card {
-  padding: 4px 7px;
-  gap: 3px;
-}
-
-body[data-mode="short"] #master-vu {
-  height: 11px;
-}
-
-.track-card:hover {
-  border-color: rgba(255, 255, 255, 0.16);
-  border-left-color: var(--tr-color, #3b82f6);
-  background: linear-gradient(180deg, #1e2638 0%, #171d2b 100%);
-}
-
-.track-card.selected {
-  border-color: color-mix(in srgb, var(--tr-color, #22d3ee) 60%, rgba(255, 255, 255, 0.2));
-  border-left-color: var(--tr-color, #22d3ee);
-  background: linear-gradient(180deg, #212a3e 0%, #171e2d 100%);
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.08), 0 0 0 1px color-mix(in srgb, var(--tr-color, #22d3ee) 25%, transparent);
-}
-
-.track-card.muted {
-  opacity: 0.56;
-}
-
-.track-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 5px;
-}
-
-.track-id-row {
-  display: flex;
-  align-items: center;
-  gap: 5px;
+  padding: 4px 5px;
   min-width: 0;
-  flex: 1 1 auto;
+  border-right: 1px solid rgba(255, 255, 255, 0.06);
+}
+
+.pt-tr-title-row {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
 }
 
 .track-idx {
-  font: 700 9.5px/1 var(--font-mono);
+  font: 700 9px/1 var(--font-mono);
   color: var(--ink-muted);
   flex: 0 0 auto;
 }
 
-.track-dot {
-  width: 7px;
-  height: 7px;
-  border-radius: 50%;
-  flex: 0 0 auto;
-  box-shadow: 0 0 7px currentColor;
-}
-
 .track-name {
-  font-size: 11.5px;
-  font-weight: 600;
+  font-size: 11px;
+  font-weight: 700;
   color: var(--ink-primary);
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
 }
 
-.track-head-right {
+/* R / I / S / M Pro Tools Buttons */
+.pt-rism-row {
+  display: grid;
+  grid-template-columns: repeat(4, 1fr);
+  gap: 2px;
+}
+
+.pt-rism-btn {
+  height: 18px;
+  padding: 0;
+  border-radius: 3px;
+  border: 1px solid var(--seam-mid);
+  background: var(--chassis-deep);
+  color: var(--ink-tertiary);
+  font: 800 9px/1 var(--font-mono);
+  cursor: pointer;
+  display: grid;
+  place-items: center;
+  -webkit-tap-highlight-color: transparent;
+}
+
+.pt-rism-btn.rec-on {
+  background: linear-gradient(180deg, #ef4444 0%, #b91c1c 100%);
+  border-color: #fca5a5;
+  color: #fff;
+  box-shadow: 0 0 8px rgba(239, 68, 68, 0.55);
+}
+
+.pt-rism-btn.mon-on {
+  background: linear-gradient(180deg, #22c55e 0%, #15803d 100%);
+  border-color: #86efac;
+  color: #03150a;
+}
+
+.pt-rism-btn.solo-on {
+  background: linear-gradient(180deg, #f59e0b 0%, #d97706 100%);
+  border-color: #fde68a;
+  color: #160c02;
+  box-shadow: 0 0 8px rgba(245, 158, 11, 0.45);
+}
+
+.pt-rism-btn.mute-on {
+  background: linear-gradient(180deg, #f97316 0%, #c2410c 100%);
+  border-color: #fdba74;
+  color: #fff;
+}
+
+/* Lane View Selector (waveform / volume / lowpass / etc.) + Voice */
+.pt-tr-view-row {
   display: flex;
   align-items: center;
   gap: 3px;
-  flex: 0 0 auto;
 }
 
-.voice-select {
-  height: 19px;
-  padding: 0 4px;
-  border-radius: 4px;
+.pt-view-select {
+  width: 100%;
+  height: 18px;
+  padding: 0 3px;
+  border-radius: 3px;
   border: 1px solid var(--seam-mid);
   background: var(--chassis-deep);
   color: var(--ink-secondary);
   font: 600 9px/1 var(--font-mono);
-  text-transform: uppercase;
   cursor: pointer;
 }
 
-.voice-select option {
-  background: #141925;
-  color: var(--ink-primary);
-}
-
-.fx-badge {
-  height: 19px;
-  padding: 0 5px;
-  border-radius: 4px;
-  border: 1px solid rgba(34, 211, 238, 0.35);
-  background: rgba(34, 211, 238, 0.1);
+.pt-view-select.auto-active {
+  border-color: rgba(34, 211, 238, 0.55);
   color: #67e8f9;
-  font: 700 9px/1 var(--font-mono);
-  cursor: pointer;
-  display: inline-flex;
-  align-items: center;
 }
 
-.fx-badge.empty {
-  border-color: var(--seam);
-  background: transparent;
-  color: var(--ink-muted);
+/* Vertical Stereo Meter Column */
+.pt-tr-meter-col {
+  display: flex;
+  align-items: stretch;
+  justify-content: center;
+  padding: 3px 2px;
+  background: #080b11;
+  border-right: 1px solid rgba(255, 255, 255, 0.06);
 }
 
-/* Stereo Horizontal LED VU Meter inside Track Strip */
-.vu-meter-wrap {
-  display: grid;
-  grid-template-columns: 1fr auto;
-  align-items: center;
-  gap: 6px;
-}
-
-.vu-canvas {
-  width: 100%;
-  height: 10px;
+.pt-vert-vu {
+  width: 12px;
+  height: 100%;
   display: block;
-  border-radius: 3px;
-  background: #07090e;
-  border: 1px solid rgba(255, 255, 255, 0.06);
+  border-radius: 2px;
 }
 
-.vu-db {
-  font: 600 9.5px/1 var(--font-mono);
+/* Pro Tools Inserts A-E 5-Slot Column */
+.pt-inserts-col {
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  padding: 3px 3px;
+  gap: 2px;
+  background: #0e121c;
+  border-right: 1px solid rgba(255, 255, 255, 0.06);
+  min-width: 0;
+}
+
+.pt-ins-slot {
+  height: 15px;
+  width: 100%;
+  padding: 0 4px;
+  border-radius: 2px;
+  border: 1px solid rgba(255, 255, 255, 0.07);
+  background: #090c13;
+  color: var(--ink-muted);
+  font: 600 8.5px/1 var(--font-mono);
+  text-align: left;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  cursor: pointer;
+}
+
+.pt-ins-slot.loaded {
+  background: linear-gradient(180deg, rgba(14, 116, 144, 0.36) 0%, rgba(8, 51, 68, 0.45) 100%);
+  border-color: rgba(34, 211, 238, 0.5);
+  color: #cffafe;
+}
+
+.pt-ins-slot.bypassed {
+  background: rgba(51, 65, 85, 0.25);
+  border-color: rgba(148, 163, 184, 0.3);
+  color: #64748b;
+  text-decoration: line-through;
+}
+
+/* Rightmost I/O + Vol/Pan Mini Column */
+.pt-io-col {
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  padding: 4px 5px;
+  min-width: 0;
+  background: #111623;
+}
+
+.pt-io-badge {
+  font: 700 8.5px/1 var(--font-mono);
+  text-transform: uppercase;
+  color: var(--ink-tertiary);
+  padding: 2px 4px;
+  border-radius: 3px;
+  background: var(--chassis-deep);
+  border: 1px solid var(--seam);
+  text-align: center;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.pt-mini-fader-row {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.pt-mini-fader-hdr {
+  display: flex;
+  justify-content: space-between;
+  font: 600 8px/1 var(--font-mono);
   font-variant-numeric: tabular-nums;
   color: var(--ink-tertiary);
-  min-width: 44px;
-  text-align: right;
-  white-space: nowrap;
 }
 
-/* Track Controls: M/S + Vol + Pan */
-.track-controls {
-  display: flex;
-  align-items: center;
-  gap: 5px;
+.pt-mini-fader-hdr span:last-child {
+  color: #a3e635;
 }
 
-.ms-group {
-  display: flex;
-  align-items: center;
-  gap: 3px;
-  flex: 0 0 auto;
-}
-
-.pill-ms {
-  width: 20px;
-  height: 19px;
-  padding: 0;
-  border-radius: 4px;
-  border: 1px solid var(--seam-mid);
-  background: var(--chassis-deep);
-  color: var(--ink-tertiary);
-  font: 800 9.5px/1 var(--font-mono);
-  cursor: pointer;
-  display: grid;
-  place-items: center;
-  transition: all 120ms ease;
-}
-
-.pill-ms:hover {
-  border-color: rgba(255, 255, 255, 0.25);
-  color: var(--ink-primary);
-}
-
-.pill-ms.mute-on {
-  background: linear-gradient(180deg, #ef4444 0%, #b91c1c 100%);
-  border-color: #fca5a5;
-  color: #fff;
-  box-shadow: 0 0 10px rgba(239, 68, 68, 0.45);
-}
-
-.pill-ms.solo-on {
-  background: linear-gradient(180deg, #f59e0b 0%, #d97706 100%);
-  border-color: #fde68a;
-  color: #160c02;
-  box-shadow: 0 0 10px rgba(245, 158, 11, 0.45);
-}
-
+/* Precision Hardware Range Sliders */
 .fader-box {
   display: flex;
   align-items: center;
   gap: 4px;
-  flex: 1 1 auto;
   min-width: 0;
 }
 
-.fader-box.pan-box {
-  flex: 0 0 74px;
-}
-
-.fader-lbl {
-  font: 600 8.5px/1 var(--font-mono);
-  color: var(--ink-muted);
-  text-transform: uppercase;
-  flex: 0 0 auto;
-}
-
 .fader-val {
-  font: 600 9px/1 var(--font-mono);
+  font: 600 8.5px/1 var(--font-mono);
   font-variant-numeric: tabular-nums;
   color: var(--ink-secondary);
   min-width: 24px;
   text-align: right;
   white-space: nowrap;
-  flex: 0 0 auto;
 }
 
-/* Precision Hardware Range Sliders */
 input[type="range"].hw-slider {
   -webkit-appearance: none;
   appearance: none;
   width: 100%;
   height: 4px;
   border-radius: 999px;
-  background: #080b11;
+  background: #07090e;
   border: 1px solid rgba(255, 255, 255, 0.08);
   outline: none;
   cursor: pointer;
@@ -733,146 +1036,37 @@ input[type="range"].hw-slider {
 input[type="range"].hw-slider::-webkit-slider-thumb {
   -webkit-appearance: none;
   appearance: none;
-  width: 10px;
-  height: 14px;
-  border-radius: 3px;
+  width: 9px;
+  height: 12px;
+  border-radius: 2px;
   background: linear-gradient(180deg, #e2e8f0 0%, #94a3b8 100%);
   border: 1px solid #090c12;
-  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.65), inset 0 1px 0 rgba(255, 255, 255, 0.6);
   cursor: pointer;
 }
 
-input[type="range"].hw-slider:hover::-webkit-slider-thumb {
-  background: linear-gradient(180deg, #ffffff 0%, #bae6fd 100%);
-}
-
-/* --- Master Channel + Inline Active FX Chain Strip --- */
-.master-console {
-  flex: 0 0 auto;
-  border-top: 1px solid var(--seam-mid);
-  padding-top: 6px;
+/* Right Hero Column: Timeline Container */
+.pt-timeline-col {
   display: flex;
   flex-direction: column;
-  gap: 5px;
-}
-
-.fx-strip {
-  background: var(--chassis-deep);
-  border: 1px solid var(--seam);
-  border-radius: 6px;
-  padding: 5px 7px;
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-}
-
-.fx-strip-hdr {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 6px;
-  font: 700 9px/1 var(--font-mono);
-  letter-spacing: 0.09em;
-  text-transform: uppercase;
-  color: var(--ink-tertiary);
-}
-
-.fx-slots {
-  display: flex;
-  align-items: center;
-  gap: 4px;
-  flex-wrap: wrap;
-}
-
-.fx-slot-chip {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  padding: 2px 6px;
-  border-radius: 4px;
-  border: 1px solid rgba(34, 211, 238, 0.35);
-  background: linear-gradient(180deg, rgba(14, 116, 144, 0.3) 0%, rgba(8, 51, 68, 0.4) 100%);
-  color: #a5f3fc;
-  font: 600 9.5px/1 var(--font-mono);
-  text-transform: uppercase;
-  cursor: pointer;
-}
-
-.fx-slot-chip:hover {
-  border-color: #67e8f9;
-  box-shadow: 0 0 8px rgba(34, 211, 238, 0.25);
-}
-
-.fx-slot-dot {
-  width: 5px;
-  height: 5px;
-  border-radius: 50%;
-  background: #22d3ee;
-  box-shadow: 0 0 6px #22d3ee;
-}
-
-.fx-slot-empty {
-  font: 500 10px/1.2 var(--font-ui);
-  color: var(--ink-muted);
-}
-
-.master-bus-card {
-  background: linear-gradient(180deg, #1b2233 0%, #121724 100%);
-  border: 1px solid rgba(56, 189, 248, 0.22);
-  border-radius: 6px;
-  padding: 6px 7px;
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-}
-
-.master-bus-top {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 6px;
-}
-
-.master-label {
-  display: flex;
-  align-items: center;
-  gap: 5px;
-  font: 700 10px/1 var(--font-mono);
-  letter-spacing: 0.1em;
-  text-transform: uppercase;
-  color: var(--ink-primary);
-}
-
-.limiter-led {
-  font: 700 8.5px/1 var(--font-mono);
-  padding: 2px 4px;
-  border-radius: 3px;
-  background: rgba(34, 197, 94, 0.14);
-  border: 1px solid rgba(34, 197, 94, 0.4);
-  color: #4ade80;
-}
-
-#master-vu {
-  width: 100%;
-  height: 13px;
-  display: block;
-  border-radius: 3px;
-  background: #06080d;
-  border: 1px solid rgba(255, 255, 255, 0.08);
-}
-
-/* --- Right Column: Pro Piano Roll + Tactile Keyboard + Velocity Lane --- */
-.roll-wrap {
-  display: flex;
-  flex-direction: column;
-  gap: 0;
   min-width: 0;
   min-height: 0;
   overflow: hidden;
-  border: 1px solid var(--seam-mid);
-  border-radius: var(--radius);
-  background: var(--chassis-deep);
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.04);
+  background: #0d1018;
+}
+
+.roll-wrap {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+}
+
+/* Guarantee HTML [hidden] always wins over display:grid/flex inside editors, docks & drawers */
+.roll-wrap [hidden],
+.pt-dock [hidden],
+.drawer [hidden] {
+  display: none !important;
 }
 
 .roll-topbar {
@@ -880,11 +1074,12 @@ input[type="range"].hw-slider:hover::-webkit-slider-thumb {
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  padding: 5px 9px;
+  height: 34px;
+  flex: 0 0 34px;
+  padding: 0 9px;
   background: linear-gradient(180deg, #161c2a 0%, #111622 100%);
   border-bottom: 1px solid var(--seam-mid);
-  flex: 0 0 auto;
-  flex-wrap: wrap;
+  overflow: hidden;
 }
 
 .roll-track-badge {
@@ -892,6 +1087,7 @@ input[type="range"].hw-slider:hover::-webkit-slider-thumb {
   align-items: center;
   gap: 6px;
   min-width: 0;
+  flex: 1 1 auto;
 }
 
 .roll-color-swatch {
@@ -904,34 +1100,221 @@ input[type="range"].hw-slider:hover::-webkit-slider-thumb {
 }
 
 #active-track-label {
-  font-size: 12px;
+  font-size: 11.5px;
   font-weight: 700;
   color: var(--ink-primary);
   white-space: nowrap;
 }
 
 .roll-meta-readout {
-  font: 500 10.5px/1.35 var(--font-mono);
+  font: 500 10px/1.3 var(--font-mono);
   color: var(--ink-tertiary);
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
-  padding: 1px 0;
 }
 
 .roll-controls {
   display: flex;
   align-items: center;
-  flex-wrap: wrap;
+  gap: 4px;
+  flex: 0 0 auto;
+}
+
+.arrange-param-select {
+  height: 22px;
+  min-height: 22px;
+  font-size: 10px;
+  padding: 0 18px 0 6px;
+  background: var(--chassis-deep);
+  border-color: var(--seam-mid);
+  color: var(--oled-cyan);
+}
+
+.arrange-scroll {
+  flex: 1 1 auto;
+  overflow: auto;
+  overscroll-behavior: contain;
+  background: #0d1018;
+  min-height: 200px;
+  position: relative;
+}
+
+.arrange-spacer {
+  position: relative;
+  min-width: 100%;
+  min-height: 100%;
+}
+
+.arrange-canvas {
+  display: block;
+  position: sticky;
+  top: 0;
+  left: 0;
+}
+
+/* ==========================================================================
+   Bottom Collapsible Studio Dock (Mix Console | Piano Roll | Visual EQ | AI)
+   ========================================================================== */
+.pt-dock {
+  display: flex;
+  flex-direction: column;
+  flex: 0 0 278px;
+  min-height: 240px;
+  max-height: 44vh;
+  border: 1px solid var(--seam-mid);
+  border-radius: var(--radius);
+  background: linear-gradient(180deg, #121723 0%, #0d111a 100%);
+  overflow: hidden;
+}
+
+.pt-dock.collapsed {
+  flex: 0 0 32px;
+  min-height: 32px;
+  max-height: 32px;
+}
+
+.pt-dock-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  height: 32px;
+  flex: 0 0 32px;
+  padding: 0 8px;
+  background: linear-gradient(180deg, #181f2f 0%, #121724 100%);
+  border-bottom: 1px solid var(--seam-mid);
+}
+
+.pt-dock.collapsed .pt-dock-bar {
+  border-bottom: 0;
+}
+
+.view-tabs {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px;
+  border-radius: 5px;
+  background: var(--chassis-deep);
+  border: 1px solid var(--seam);
+}
+
+.view-tabs .mini-btn {
+  height: 20px;
+  font-size: 10.5px;
+}
+
+.view-tabs .mini-btn.active {
+  background: rgba(34, 211, 238, 0.2);
+  border-color: rgba(34, 211, 238, 0.6);
+  color: #ecfeff;
+  box-shadow: none;
+}
+
+.pt-dock-panel {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow: auto;
+  overscroll-behavior: contain;
+  padding: 8px;
+}
+
+/* Dock 1: Pro Tools Mix Console Channel Strips */
+.pt-mix-board {
+  display: flex;
+  align-items: stretch;
+  gap: 6px;
+  height: 100%;
+  min-height: 210px;
+  overflow-x: auto;
+  padding-bottom: 2px;
+}
+
+.pt-mix-strip {
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  width: 112px;
+  flex: 0 0 112px;
+  padding: 6px;
+  border-radius: 6px;
+  border: 1px solid var(--seam-mid);
+  border-top: 3px solid var(--tr-color, #38bdf8);
+  background: linear-gradient(180deg, #181f2e 0%, #111622 100%);
+  gap: 5px;
+}
+
+.pt-mix-strip.selected {
+  border-color: rgba(34, 211, 238, 0.6);
+  box-shadow: 0 0 0 1px rgba(34, 211, 238, 0.24);
+}
+
+.pt-mix-name {
+  font: 700 10.5px/1.15 var(--font-ui);
+  color: var(--ink-primary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.pt-mix-inserts {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.pt-mix-mid {
+  display: grid;
+  grid-template-columns: 18px 1fr;
+  gap: 6px;
+  flex: 1 1 auto;
+  min-height: 68px;
+  align-items: stretch;
+}
+
+.pt-mix-fader-col {
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
   gap: 4px;
 }
 
-/* Piano Roll Timeline Ruler Row */
+.pt-mix-db {
+  font: 700 9.5px/1 var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  color: #a3e635;
+  text-align: center;
+  padding: 2px 4px;
+  border-radius: 3px;
+  background: #06090f;
+  border: 1px solid var(--seam);
+}
+
+/* Dock 2: Piano Roll inside Dock */
+.pt-dock-roll {
+  display: flex;
+  flex-direction: column;
+  padding: 0;
+  overflow: hidden;
+}
+
+.pt-roll-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 4px 8px;
+  background: #101521;
+  border-bottom: 1px solid var(--seam);
+  flex: 0 0 auto;
+}
+
 .roll-ruler-row {
   display: grid;
   grid-template-columns: 74px 1fr;
-  height: 22px;
+  height: 20px;
   background: #10141f;
   border-bottom: 1px solid var(--seam-mid);
   flex: 0 0 auto;
@@ -942,10 +1325,9 @@ input[type="range"].hw-slider:hover::-webkit-slider-thumb {
   align-items: center;
   justify-content: center;
   border-right: 1px solid var(--seam-mid);
-  font: 700 9px/1 var(--font-mono);
+  font: 700 8.5px/1 var(--font-mono);
   letter-spacing: 0.1em;
   color: var(--ink-muted);
-  text-transform: uppercase;
   background: #0d111a;
 }
 
@@ -956,15 +1338,15 @@ input[type="range"].hw-slider:hover::-webkit-slider-thumb {
 
 #roll-ruler-canvas {
   display: block;
-  height: 22px;
+  height: 20px;
   cursor: pointer;
 }
 
-/* Main Piano Roll Scroll Viewport */
 .roll-body-scroll {
   flex: 1 1 auto;
-  min-height: 120px;
+  min-height: 90px;
   overflow: auto;
+  overscroll-behavior: contain;
   position: relative;
   background: #090c13;
 }
@@ -1004,34 +1386,27 @@ input[type="range"].hw-slider:hover::-webkit-slider-thumb {
   cursor: crosshair;
 }
 
-/* Bottom Velocity Stem Lane */
 .velocity-lane {
   display: grid;
   grid-template-columns: 74px 1fr;
-  height: 78px;
-  flex: 0 0 78px;
+  height: 52px;
+  flex: 0 0 52px;
   border-top: 1px solid var(--seam-mid);
   background: #0a0d14;
-}
-
-body[data-mode="short"] .velocity-lane {
-  height: 58px;
-  flex: 0 0 58px;
 }
 
 .velocity-gutter {
   display: flex;
   flex-direction: column;
   justify-content: space-between;
-  padding: 4px 6px;
+  padding: 3px 6px;
   border-right: 1px solid var(--seam-mid);
   background: #0e121c;
 }
 
 .velocity-gutter-title {
-  font: 700 8.5px/1 var(--font-mono);
+  font: 700 8px/1 var(--font-mono);
   letter-spacing: 0.09em;
-  text-transform: uppercase;
   color: var(--ink-tertiary);
 }
 
@@ -1041,8 +1416,7 @@ body[data-mode="short"] .velocity-lane {
   justify-content: space-between;
   align-items: flex-end;
   flex: 1 1 auto;
-  padding-top: 3px;
-  font: 600 8px/1 var(--font-mono);
+  font: 600 7.5px/1 var(--font-mono);
   color: var(--ink-muted);
 }
 
@@ -1057,59 +1431,114 @@ body[data-mode="short"] .velocity-lane {
   cursor: ns-resize;
 }
 
-/* Narrow Responsive Adaptations */
-body[data-mode="compact"] .transport-console {
+/* Dock 3: Visual Parametric EQ Curve + Track Inserts */
+.pt-fx-visual-grid {
+  display: grid;
+  grid-template-columns: minmax(320px, 1.3fr) minmax(260px, 1fr);
+  gap: 10px;
+  height: 100%;
+}
+
+.pt-eq-card,
+.pt-fx-slots-card {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 9px;
+  border-radius: var(--radius);
+  border: 1px solid var(--seam-mid);
+  background: rgba(14, 19, 30, 0.92);
+}
+
+.pt-eq-canvas {
+  width: 100%;
+  height: 150px;
+  display: block;
+  border-radius: 6px;
+  background: #060910;
+  border: 1px solid rgba(56, 189, 248, 0.24);
+  cursor: crosshair;
+}
+
+.fx-slots-grid {
+  display: flex;
   flex-wrap: wrap;
-  gap: 6px;
+  gap: 5px;
+  min-height: 36px;
+  align-content: flex-start;
 }
 
-body[data-mode="compact"] .scope-housing {
-  flex: 1 1 100%;
-  max-width: none;
+.fx-slot-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 4px 8px;
+  border-radius: 4px;
+  border: 1px solid rgba(34, 211, 238, 0.42);
+  background: linear-gradient(180deg, rgba(14, 116, 144, 0.3) 0%, rgba(8, 51, 68, 0.4) 100%);
+  color: #a5f3fc;
+  font: 600 10px/1 var(--font-mono);
+  cursor: pointer;
 }
 
-body[data-mode="compact"] .mixer-rack {
-  max-height: 320px;
+.fx-slot-chip.bypassed {
+  opacity: 0.48;
+  border-color: var(--seam);
+  color: var(--ink-muted);
+  text-decoration: line-through;
 }
 
-body[data-mode="compact"] .roll-wrap {
-  min-height: 400px;
-}
-
-/* --- Audio Engines & Mastering (1-Click Install) Drawer --- */
-.tool-btn.engines-btn {
-  border-color: rgba(34, 211, 238, 0.42);
-  background: linear-gradient(180deg, rgba(14, 116, 144, 0.25) 0%, rgba(15, 23, 42, 0.5) 100%);
-  color: #bae6fd;
-  font-weight: 600;
-}
-
-.tool-btn.engines-btn:hover {
-  border-color: rgba(103, 232, 249, 0.8);
-  color: #ecfeff;
-}
-
-.engine-led {
-  width: 7px;
-  height: 7px;
+.fx-slot-dot {
+  width: 5px;
+  height: 5px;
   border-radius: 50%;
-  background: #475569;
-  flex: 0 0 auto;
-  transition: background 140ms ease, box-shadow 140ms ease;
+  background: #22d3ee;
+  box-shadow: 0 0 6px #22d3ee;
 }
 
-.engine-led.ready {
-  background: var(--led-green);
-  box-shadow: 0 0 8px var(--led-green);
+.fx-slot-empty {
+  font: 500 11px/1.3 var(--font-ui);
+  color: var(--ink-muted);
 }
 
-.engine-led.partial {
-  background: var(--led-amber);
-  box-shadow: 0 0 8px var(--led-amber);
+.rack-entry.fx-bypassed {
+  opacity: 0.56;
+}
+
+/* Dock 4: AI Producer & 20 Special Sounds */
+.pt-ai-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.pt-num-sm {
+  width: 64px !important;
+  min-height: 26px !important;
+  padding: 2px 6px !important;
+  font-variant-numeric: tabular-nums;
+}
+
+/* ==========================================================================
+   Slide-Over Drawers (Engines, FX Rack, Chords & Meter, Sample Bank, AI Brief)
+   ========================================================================== */
+.drawer {
+  overscroll-behavior: contain;
 }
 
 .drawer.drawer-wide {
-  width: min(470px, 52vw);
+  width: min(476px, 54vw);
+}
+
+.drawer-hdr-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.tabular {
+  font-variant-numeric: tabular-nums;
 }
 
 .license-check {
@@ -1126,10 +1555,9 @@ body[data-mode="compact"] .roll-wrap {
   cursor: pointer;
 }
 
-.license-check input[type="checkbox"] {
-  margin-top: 2px;
+.license-check input[type="checkbox"],
+.inline-check input[type="checkbox"] {
   accent-color: var(--oled-cyan);
-  flex: 0 0 auto;
 }
 
 .inline-check {
@@ -1139,10 +1567,6 @@ body[data-mode="compact"] .roll-wrap {
   font-size: 11.5px;
   color: var(--ink-secondary);
   cursor: pointer;
-}
-
-.inline-check input[type="checkbox"] {
-  accent-color: var(--oled-cyan);
 }
 
 .engines-list {
@@ -1202,6 +1626,18 @@ body[data-mode="compact"] .roll-wrap {
   color: #fcd34d;
 }
 
+.engine-badge.danger {
+  border-color: rgba(239, 68, 68, 0.65);
+  background: rgba(127, 29, 29, 0.45);
+  color: #fca5a5;
+}
+
+.engine-badge.quiet {
+  border-color: rgba(96, 165, 250, 0.45);
+  background: rgba(30, 58, 138, 0.35);
+  color: #bfdbfe;
+}
+
 .engine-meta {
   font-size: 11px;
   color: var(--ink-tertiary);
@@ -1212,10 +1648,10 @@ body[data-mode="compact"] .roll-wrap {
 .engine-panel {
   border: 1px solid var(--seam-mid);
   border-radius: var(--radius);
-  padding: 11px;
+  padding: 10px 11px;
   background: rgba(16, 22, 34, 0.9);
   display: grid;
-  gap: 9px;
+  gap: 8px;
 }
 
 .engine-panel-hdr {
@@ -1223,30 +1659,6 @@ body[data-mode="compact"] .roll-wrap {
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-}
-
-/* --- Chord Generator & PCM Audio Loudness Meter Drawer --- */
-.drawer-hdr-row {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-}
-
-.tabular {
-  font-variant-numeric: tabular-nums;
-}
-
-.tool-btn.studio-tools-btn {
-  border-color: rgba(16, 185, 129, 0.42);
-  background: linear-gradient(180deg, rgba(6, 95, 70, 0.28) 0%, rgba(15, 23, 42, 0.5) 100%);
-  color: #a7f3d0;
-  font-weight: 600;
-}
-
-.tool-btn.studio-tools-btn:hover {
-  border-color: rgba(52, 211, 153, 0.8);
-  color: #ecfdf5;
 }
 
 .chord-cards {
@@ -1335,100 +1747,9 @@ body[data-mode="compact"] .roll-wrap {
   white-space: nowrap;
 }
 
-.meter-cell-val.warn {
-  color: #fcd34d;
-}
-
-.meter-cell-val.danger {
-  color: #f87171;
-}
-
-.meter-cell-val.ok {
-  color: #4ade80;
-}
-
-.engine-badge.danger {
-  border-color: rgba(239, 68, 68, 0.65);
-  background: rgba(127, 29, 29, 0.45);
-  color: #fca5a5;
-}
-
-.engine-badge.quiet {
-  border-color: rgba(96, 165, 250, 0.45);
-  background: rgba(30, 58, 138, 0.35);
-  color: #bfdbfe;
-}
-
-/* Shell layout under strict style-src. */
-#btn-new-proj { padding: 0 8px; min-width: 28px; }
-.oled-position { min-width: 86px; }
-.oled-key { min-width: 74px; }
-.oled-clock { min-width: 68px; }
-#banner { margin: 6px 10px 0; }
-#fx-strip-track { color: var(--ink-secondary); }
-#btn-open-fx-inline { height: 19px; font-size: 10px; padding: 0 6px; }
-.row-between { justify-content: space-between; }
-.sfx-fields { margin-top: 8px; }
-#fx-track { align-self: flex-start; }
-.engine-actions { gap: 5px; }
-.row-end { justify-content: flex-end; }
-#packs-list { display: flex; flex-direction: column; gap: 8px; }
-#ai-brief-out { white-space: pre-wrap; margin: 0; }
-
-/* Arrangement Timeline & Sample Loop Controls (v0.5.0) */
-.view-tabs {
-  display: inline-flex;
-  align-items: center;
-  gap: 2px;
-  padding: 2px;
-  border-radius: 5px;
-  background: var(--chassis-deep);
-  border: 1px solid var(--seam);
-}
-
-.view-tabs .mini-btn.active {
-  background: rgba(34, 211, 238, 0.16);
-  border-color: rgba(34, 211, 238, 0.5);
-  color: var(--ink-primary);
-}
-
-.arrange-param-select {
-  height: 22px;
-  min-height: 22px;
-  font-size: 10.5px;
-  padding: 0 18px 0 6px;
-  background: var(--chassis-deep);
-  border-color: var(--seam-mid);
-  color: var(--oled-cyan);
-}
-
-/* Guarantee HTML [hidden] always wins over display:grid/flex inside editors & drawers */
-.roll-wrap [hidden],
-.drawer [hidden] {
-  display: none !important;
-}
-
-.arrange-scroll {
-  flex: 1 1 auto;
-  overflow: auto;
-  background: #0b0e16;
-  min-height: 240px;
-  position: relative;
-}
-
-.arrange-spacer {
-  position: relative;
-  min-width: 100%;
-  min-height: 100%;
-}
-
-.arrange-canvas {
-  display: block;
-  position: sticky;
-  top: 0;
-  left: 0;
-  cursor: crosshair;
-}
+.meter-cell-val.warn { color: #fcd34d; }
+.meter-cell-val.danger { color: #f87171; }
+.meter-cell-val.ok { color: #4ade80; }
 
 .sample-bank-list {
   display: flex;
@@ -1453,4 +1774,66 @@ body[data-mode="compact"] .roll-wrap {
   color: var(--oled-cyan);
   text-transform: uppercase;
   font-weight: 700;
+}
+
+/* Shell helpers under strict CSP style-src 'self' */
+#banner { margin: 5px 10px 0; }
+#fx-strip-track { color: var(--oled-cyan); }
+#btn-open-fx-inline { height: 21px; font-size: 10px; padding: 0 7px; }
+.row-between { justify-content: space-between; }
+.row-end { justify-content: flex-end; }
+.sfx-fields { margin-top: 8px; }
+#fx-track { align-self: flex-start; }
+.engine-actions { gap: 5px; }
+#packs-list { display: flex; flex-direction: column; gap: 8px; }
+#ai-brief-out { white-space: pre-wrap; margin: 0; }
+
+/* Hover states strictly scoped to hover-capable pointers */
+@media (hover: hover) {
+  .pt-tool-btn:hover:not(.active),
+  .hw-transport-btn:hover:not(.playing):not(.recording),
+  .tool-btn:hover:not(:disabled),
+  .pt-ins-slot:hover,
+  .pt-rism-btn:hover,
+  .pt-rl-btn:hover {
+    border-color: rgba(103, 232, 249, 0.45);
+    color: var(--ink-primary);
+  }
+  .pt-track-hdr:hover:not(.selected) {
+    background: linear-gradient(180deg, #1b2233 0%, #151b28 100%);
+  }
+  .fx-slot-chip:hover {
+    border-color: #67e8f9;
+    box-shadow: 0 0 8px rgba(34, 211, 238, 0.25);
+  }
+  input[type="range"].hw-slider:hover::-webkit-slider-thumb {
+    background: linear-gradient(180deg, #ffffff 0%, #bae6fd 100%);
+  }
+}
+
+/* Compact & Short Viewport Adaptations */
+body[data-mode="compact"] .pt-edit-split {
+  grid-template-columns: 236px 1fr;
+}
+
+body[data-mode="compact"] .pt-track-hdr {
+  grid-template-columns: 4px 104px 14px 62px 1fr;
+}
+
+body[data-mode="compact"] .pt-fx-visual-grid,
+body[data-mode="compact"] .pt-ai-grid {
+  grid-template-columns: 1fr;
+}
+
+@media (max-width: 820px) {
+  .pt-edit-split {
+    grid-template-columns: 236px 1fr;
+  }
+  .pt-track-hdr {
+    grid-template-columns: 4px 104px 14px 62px 1fr;
+  }
+  .pt-fx-visual-grid,
+  .pt-ai-grid {
+    grid-template-columns: 1fr;
+  }
 }

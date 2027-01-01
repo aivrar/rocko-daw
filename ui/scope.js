@@ -247,3 +247,54 @@ export function drawStereoLedMeter(canvas, state, segments = 22) {
 
   ctx.restore();
 }
+
+// Pro Tools-style Vertical Stereo Segmented LED VU Meter (used in Track Headers & Mix Console)
+export function drawVerticalStereoLedMeter(canvas, state, segments = 18) {
+  if (!canvas) return;
+  const dpr = Math.min(2, window.devicePixelRatio || 1);
+  const rect = canvas.getBoundingClientRect();
+  const w = Math.max(10, Math.round(rect.width));
+  const h = Math.max(44, Math.round(rect.height));
+  if (canvas.width !== Math.round(w * dpr) || canvas.height !== Math.round(h * dpr)) {
+    canvas.width = Math.round(w * dpr);
+    canvas.height = Math.round(h * dpr);
+  }
+  const ctx = canvas.getContext('2d');
+  if (!ctx) return;
+  ctx.save();
+  ctx.scale(dpr, dpr);
+
+  ctx.fillStyle = '#06080d';
+  ctx.fillRect(0, 0, w, h);
+
+  const pad = 1.5;
+  const gapX = 1.5;
+  const gapY = 1.2;
+  const barW = Math.max(2, (w - pad * 2 - gapX) / 2);
+  const segH = Math.max(1.5, (h - pad * 2 - gapY * (segments - 1)) / segments);
+
+  const drawCol = (val, peak, x) => {
+    const litCount = Math.round(val * segments);
+    const peakIdx = peak > 0.03 ? Math.min(segments - 1, Math.floor(peak * segments)) : -1;
+    for (let i = 0; i < segments; i += 1) {
+      const frac = i / segments;
+      const y = h - pad - (i + 1) * segH - i * gapY;
+      const isLit = i < litCount;
+      const isPeak = i === peakIdx;
+      let color;
+      if (frac >= 0.86) {
+        color = isLit || isPeak ? '#ef4444' : 'rgba(239, 68, 68, 0.14)';
+      } else if (frac >= 0.66) {
+        color = isLit || isPeak ? '#f59e0b' : 'rgba(245, 158, 11, 0.13)';
+      } else {
+        color = isLit || isPeak ? '#22c55e' : 'rgba(34, 197, 94, 0.12)';
+      }
+      ctx.fillStyle = color;
+      ctx.fillRect(x, y, barW, segH);
+    }
+  };
+
+  drawCol(state.l, state.peakL, pad);
+  drawCol(state.r, state.peakR, pad + barW + gapX);
+  ctx.restore();
+}

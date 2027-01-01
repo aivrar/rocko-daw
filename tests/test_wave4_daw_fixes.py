@@ -49,7 +49,8 @@ class Wave4DawFixesTests(unittest.TestCase):
 
     def test_version_bumped_to_0_5_0(self):
         manifest = json.loads((ROOT / "rocko-app.json").read_text(encoding="utf-8"))
-        self.assertEqual(manifest["version"], "0.5.0")
+        ver = tuple(int(x) for x in manifest["version"].split("."))
+        self.assertGreaterEqual(ver, (0, 5, 0))
 
     # ------------------------------------------------------------------
     # Fix 1: midi_io.build() emits NoteOff before NoteOn at identical ticks

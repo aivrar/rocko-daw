@@ -4,41 +4,118 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
   <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; font-src 'self'; connect-src 'none'; base-uri 'none'; form-action 'none'; object-src 'none'">
-  <title>Rocko DAW</title>
+  <title>Rocko DAW Studio</title>
   <link rel="stylesheet" href="shell.css">
   <link rel="stylesheet" href="daw.css">
 </head>
 <body>
-  <div class="app">
+  <div class="app pt-app">
     <div id="shell-status" class="notice" hidden></div>
 
-    <!-- Top Anodized Hardware Transport Console -->
-    <header class="transport-console">
-      <div class="console-zone">
+    <!-- Pro Tools-Class Top Edit & Transport Console -->
+    <header class="pt-topbar">
+      <div class="pt-zone pt-zone-modes">
         <div class="brand-plate">
           <div class="brand-led" aria-hidden="true">RD</div>
           <div class="brand-text">
             <strong>Rocko DAW</strong>
-            <span>Studio DSP</span>
+            <span>Pro Studio</span>
           </div>
         </div>
-        <div class="project-picker">
-          <select id="project-select" class="field" aria-label="Project"></select>
-          <button id="btn-new-proj" class="btn" type="button" title="Create new session" aria-label="Create new session">+</button>
+
+        <div class="pt-mode-grid" role="group" aria-label="Edit mode">
+          <button id="btn-mode-grid" class="pt-mode-btn active" type="button" title="Snap edits to Grid (G)">GRID</button>
+          <button id="btn-mode-slip" class="pt-mode-btn" type="button" title="Free un-snapped Slip mode (G)">SLIP</button>
+        </div>
+
+        <div class="pt-tool-strip" role="group" aria-label="Edit tools">
+          <button id="tool-smart" class="pt-tool-btn active" type="button" data-tool="smart" title="Smart Tool (1): Selector + Grabber + Trim + Fade + Gain">
+            <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M2 3h12M2 8h12M2 13h12" stroke="currentColor" stroke-width="1.5" fill="none"/><rect x="5" y="1.5" width="6" height="4" rx="1" fill="currentColor"/></svg>
+            <span>Smart</span>
+          </button>
+          <button id="tool-selector" class="pt-tool-btn" type="button" data-tool="selector" title="Selector / Range Tool (2)">
+            <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M5 2h6M8 2v12M5 14h6" stroke="currentColor" stroke-width="1.5" fill="none"/></svg>
+            <span>Select</span>
+          </button>
+          <button id="tool-grabber" class="pt-tool-btn" type="button" data-tool="grabber" title="Grabber / Move Clip Tool (3)">
+            <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 2v12M2 8h12M6 4l2-2 2 2M6 12l2 2 2-2" stroke="currentColor" stroke-width="1.4" fill="none"/></svg>
+            <span>Move</span>
+          </button>
+          <button id="tool-trim" class="pt-tool-btn" type="button" data-tool="trim" title="Trim Clip Edges Tool (4)">
+            <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3 3h2v10H3M13 3h-2v10h2M6 8h4" stroke="currentColor" stroke-width="1.5" fill="none"/></svg>
+            <span>Trim</span>
+          </button>
+          <button id="tool-split" class="pt-tool-btn" type="button" data-tool="split" title="Razor / Split Clip Tool (5 / S)">
+            <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 1.5v13M4 5l4 3-4 3M12 5l-4 3 4 3" stroke="currentColor" stroke-width="1.4" fill="none"/></svg>
+            <span>Split</span>
+          </button>
+          <button id="tool-pencil" class="pt-tool-btn" type="button" data-tool="pencil" title="Automation Pencil Tool (6)">
+            <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M2 12l4-6 4 3 4-6" stroke="currentColor" stroke-width="1.5" fill="none"/><circle cx="6" cy="6" r="1.6" fill="currentColor"/><circle cx="10" cy="9" r="1.6" fill="currentColor"/></svg>
+            <span>Auto</span>
+          </button>
         </div>
       </div>
 
-      <div class="console-zone">
+      <!-- Pro Tools Dual OLED Counter + Grid/Nudge -->
+      <div class="pt-zone pt-zone-oled">
+        <div class="pt-counter-bay" aria-label="Session timecode and selection">
+          <div class="pt-counter-main">
+            <div class="pt-counter-row">
+              <span class="oled-lbl">MAIN</span>
+              <span id="lcd-pos" class="pt-oled-big">01| 1| 000</span>
+            </div>
+            <div class="pt-counter-row">
+              <span class="oled-lbl">SUB</span>
+              <span id="lcd-sub" class="pt-oled-sub">00:00.000</span>
+            </div>
+          </div>
+          <div class="pt-counter-sel">
+            <div class="pt-sel-row"><span>Start</span><span id="lcd-sel-start">01| 1| 000</span></div>
+            <div class="pt-sel-row"><span>End</span><span id="lcd-sel-end">01| 1| 000</span></div>
+            <div class="pt-sel-row"><span>Len</span><span id="lcd-sel-len">00| 0| 000</span></div>
+          </div>
+          <div class="pt-counter-meta">
+            <div class="pt-meta-cell">
+              <span class="oled-lbl">BPM</span>
+              <input id="bpm-input" class="oled-bpm-input" type="number" min="20" max="320" value="128" aria-label="Tempo BPM">
+            </div>
+            <div class="pt-meta-cell">
+              <span class="oled-lbl">KEY</span>
+              <span id="lcd-key" class="oled-val emerald">F MIN</span>
+            </div>
+            <div class="pt-meta-cell">
+              <span class="oled-lbl">GRID</span>
+              <select id="grid-select" class="pt-mini-select" aria-label="Grid resolution">
+                <option value="1920">1 Bar</option>
+                <option value="960">1/2</option>
+                <option value="480" selected>1/4</option>
+                <option value="240">1/8</option>
+                <option value="120">1/16</option>
+              </select>
+            </div>
+            <div class="pt-meta-cell">
+              <span class="oled-lbl">CLK</span>
+              <span id="lcd-sr" class="oled-val subtle">48 kHz</span>
+            </div>
+          </div>
+        </div>
+
         <div class="transport-deck" role="group" aria-label="Transport controls">
-          <button id="btn-play" class="hw-transport-btn play-btn" type="button" title="Play (Space)">
-            <svg viewBox="0 0 12 12" aria-hidden="true"><polygon points="2,1 11,6 2,11"/></svg>
-            <span>Play</span>
+          <button id="btn-rtz" class="hw-transport-btn icon-only" type="button" title="Return to Zero (Home)" aria-label="Return to Zero">
+            <svg viewBox="0 0 12 12" aria-hidden="true"><rect x="1.5" y="2" width="1.8" height="8"/><polygon points="10.5,2 4,6 10.5,10"/></svg>
           </button>
           <button id="btn-stop" class="hw-transport-btn stop-btn" type="button" title="Stop">
             <svg viewBox="0 0 12 12" aria-hidden="true"><rect x="2" y="2" width="8" height="8" rx="1"/></svg>
-            <span>Stop</span>
           </button>
-          <button id="btn-loop" class="hw-transport-btn loop-on" type="button" title="Toggle loop playback">
+          <button id="btn-play" class="hw-transport-btn play-btn" type="button" title="Play / Pause (Space)">
+            <svg viewBox="0 0 12 12" aria-hidden="true"><polygon points="2.5,1.2 11,6 2.5,10.8"/></svg>
+            <span>Play</span>
+          </button>
+          <button id="btn-record" class="hw-transport-btn rec-btn" type="button" title="Record live MIDI notes onto armed track (Count-Off)">
+            <span class="rec-dot" aria-hidden="true"></span>
+            <span>Rec</span>
+          </button>
+          <button id="btn-loop" class="hw-transport-btn loop-on" type="button" title="Loop playback (Shift+drag ruler to set Loop Brace)">
             <span>Loop</span>
           </button>
           <button id="btn-metro" class="hw-transport-btn" type="button" title="Toggle metronome click">
@@ -46,52 +123,59 @@
             <span id="metro-label">Click</span>
           </button>
         </div>
+      </div>
 
-        <div class="oled-bay" aria-label="Session telemetry">
-          <div class="oled-cell">
-            <span class="oled-lbl">BPM</span>
-            <input id="bpm-input" class="oled-bpm-input" type="number" min="20" max="320" value="128" aria-label="Tempo BPM">
+      <!-- Compact Scope + Master Bus -->
+      <div class="pt-zone pt-zone-master">
+        <div class="scope-housing" title="Stereo Oscilloscope + FFT Spectrum">
+          <canvas id="master-scope"></canvas>
+          <span id="scope-mode-tag" class="scope-mode-tag">STANDBY</span>
+        </div>
+        <div class="master-mini-bus">
+          <div class="master-bus-top">
+            <span class="master-label"><span>OUT</span><span class="limiter-led">LIM</span></span>
+            <span id="master-db" class="vu-db">-1.1 dB</span>
           </div>
-          <div class="oled-cell oled-position">
-            <span class="oled-lbl">BAR:BEAT</span>
-            <span id="lcd-pos" class="oled-val">01:1.1</span>
-          </div>
-          <div class="oled-cell oled-key">
-            <span class="oled-lbl">KEY</span>
-            <span id="lcd-key" class="oled-val emerald">D MIN</span>
-          </div>
-          <div class="oled-cell oled-clock">
-            <span class="oled-lbl">CLOCK</span>
-            <span id="lcd-sr" class="oled-val subtle">48 kHz</span>
+          <canvas id="master-vu"></canvas>
+          <div class="fader-box">
+            <input id="master-gain" class="hw-slider" type="range" min="0" max="115" value="88" aria-label="Master output volume">
+            <span id="master-pct" class="fader-val">88%</span>
           </div>
         </div>
       </div>
-
-      <div class="scope-housing" title="Stereo Oscilloscope + FFT Frequency Spectrum">
-        <canvas id="master-scope"></canvas>
-        <span class="scope-tag">STEREO SCOPE · FFT</span>
-        <span id="scope-mode-tag" class="scope-mode-tag">STANDBY</span>
-      </div>
     </header>
 
-    <!-- Studio Utilities & Export Sub-Bar -->
+    <!-- Studio Project, Edit History & Engines Sub-Toolbar -->
     <div class="sub-toolbar">
       <div class="sub-toolbar-group">
-        <button id="btn-demo" class="tool-btn showcase-btn" type="button">Load Cyber Pulse Showcase</button>
+        <div class="project-picker">
+          <select id="project-select" class="field" aria-label="Project"></select>
+          <button id="btn-new-proj" class="mini-btn" type="button" title="Create new project" aria-label="Create new project">+ New</button>
+        </div>
         <span class="tool-sep" aria-hidden="true"></span>
-        <button id="btn-fx" class="tool-btn" type="button">Synth / FX Rack</button>
-        <button id="btn-sfx" class="tool-btn" type="button">Game SFX</button>
-        <button id="btn-arrangement" class="tool-btn studio-tools-btn" type="button" title="Sample Bank Conditioning, Loop Arrangement &amp; Streaming WAV/FLAC Mixdown">Loops &amp; Mix</button>
-        <button id="btn-studio-tools" class="tool-btn studio-tools-btn" type="button" title="Chord Progression Generator &amp; PCM Audio Loudness Meter">Chords &amp; Meter</button>
-        <button id="btn-engines" class="tool-btn engines-btn" type="button" title="Audio Engines &amp; Mastering (1-Click Install)">
-          <span id="engines-led" class="engine-led" aria-hidden="true"></span>
-          <span>Audio Engines</span>
-        </button>
-        <button id="btn-ai" class="tool-btn" type="button">AI Track Brief</button>
-        <button id="btn-packs" class="tool-btn" type="button">Optional Packs</button>
+        <button id="btn-undo" class="tool-btn" type="button" title="Undo (Ctrl+Z)" disabled>Undo</button>
+        <button id="btn-redo" class="tool-btn" type="button" title="Redo (Ctrl+Y)" disabled>Redo</button>
+        <button id="btn-split-now" class="tool-btn" type="button" title="Split selected clip at playhead (S)">Split</button>
+        <button id="btn-dup-clip" class="tool-btn" type="button" title="Duplicate selected clip (Ctrl+D)">Dup</button>
+        <button id="btn-del-clip" class="tool-btn" type="button" title="Delete selected clip (Del)">Del</button>
+        <span class="tool-sep" aria-hidden="true"></span>
+        <button id="btn-import-audio" class="tool-btn studio-tools-btn" type="button" title="Import local WAV/MP3/OGG/FLAC audio onto selected track">Import Audio</button>
+        <input id="audio-file-input" type="file" accept="audio/*,.wav,.flac,.mp3,.ogg" hidden>
+        <button id="btn-demo" class="tool-btn showcase-btn" type="button">Showcase</button>
       </div>
       <div class="sub-toolbar-group">
-        <button id="btn-export" class="tool-btn" type="button">Export MIDI</button>
+        <button id="btn-arrangement" class="tool-btn studio-tools-btn" type="button" title="Sample Bank, 20 Special Sounds, Arrangement &amp; Streaming Mixdown">Loops &amp; Mix</button>
+        <button id="btn-fx" class="tool-btn" type="button">FX Rack</button>
+        <button id="btn-sfx" class="tool-btn" type="button">Game SFX</button>
+        <button id="btn-studio-tools" class="tool-btn" type="button">Chords &amp; Meter</button>
+        <button id="btn-engines" class="tool-btn engines-btn" type="button" title="ACE-Step 1.5, Overtone 48 kHz, FluidSynth, GroovaMusic">
+          <span id="engines-led" class="engine-led" aria-hidden="true"></span>
+          <span>AI Engines</span>
+        </button>
+        <button id="btn-ai" class="tool-btn" type="button">AI Brief</button>
+        <button id="btn-packs" class="tool-btn" type="button">Packs</button>
+        <span class="tool-sep" aria-hidden="true"></span>
+        <button id="btn-export" class="tool-btn" type="button">MIDI</button>
         <button id="btn-render" class="tool-btn" type="button">Render WAV</button>
         <span id="rev-pill" class="pill">rev -</span>
       </div>
@@ -99,116 +183,221 @@
 
     <div id="banner" class="notice" hidden></div>
 
-    <!-- Main Studio Workstation -->
-    <main class="daw-main">
-      <!-- Left Column: Pro Mixer Rack + Master & FX Chain Strip -->
-      <section class="mixer-rack" aria-label="Mixer and Tracks">
-        <div class="rack-hdr">
-          <span class="rack-title">Mixer &amp; Channel Rack</span>
-          <button id="btn-add-track" class="mini-btn" type="button">+ Track</button>
-        </div>
-
-        <div id="tracks-list" class="tracks-scroll"></div>
-
-        <!-- Integrated Active Track FX Chain + Master Channel Bus -->
-        <div class="master-console">
-          <div class="fx-strip">
-            <div class="fx-strip-hdr">
-              <span>FX<span class="fx-track-name-wrap"> Chain · <span id="fx-strip-track">—</span></span></span>
-              <button id="btn-open-fx-inline" class="mini-btn" type="button">Edit FX</button>
-            </div>
-            <div id="fx-strip-slots" class="fx-slots"></div>
-          </div>
-
-          <div class="master-bus-card">
-            <div class="master-bus-top">
-              <span class="master-label">
-                <span>Master Bus</span>
-                <span class="limiter-led">LIM</span>
-              </span>
-              <span id="master-db" class="vu-db">-1.1 dB</span>
-            </div>
-            <canvas id="master-vu"></canvas>
-            <div class="fader-box">
-              <span class="fader-lbl">OUT</span>
-              <input id="master-gain" class="hw-slider" type="range" min="0" max="115" value="88" aria-label="Master output volume">
-              <span id="master-pct" class="fader-val">88%</span>
+    <!-- Primary Pro Tools Edit Window: Locked Track Headers + Multi-Ruler Virtualized Timeline -->
+    <main class="pt-workstation">
+      <div class="pt-edit-split">
+        <!-- Left Locked Column: Stacked Ruler Legends + 1:1 Synchronized Pro Tools Track Headers -->
+        <section class="pt-headers-col" aria-label="Track headers and inserts">
+          <div class="pt-headers-topbar">
+            <span class="rack-title">TRACKS &amp; INSERTS A–E</span>
+            <div class="row">
+              <button id="btn-add-track" class="mini-btn active" type="button" title="Add new track">+ Track</button>
             </div>
           </div>
-        </div>
-      </section>
 
-      <!-- Right Column: Tactile Piano Keyboard + Canvas2D Piano Roll + Velocity Stem Lane -->
-      <section class="roll-wrap" aria-label="Piano Roll Editor">
-        <div class="roll-topbar">
-          <div class="roll-track-badge">
-            <span id="roll-color-swatch" class="roll-color-swatch"></span>
-            <strong id="active-track-label">Piano Roll</strong>
-            <span id="roll-status-readout" class="roll-meta-readout">16th Grid · Click to draw · Drag edge to resize</span>
+          <!-- Exact 90px Ruler Legend Block (aligns 1:1 with canvas 5 rulers!) -->
+          <div class="pt-ruler-legends" aria-hidden="true">
+            <div class="pt-rl-row pt-rl-bars"><span>Bars|Beats</span><span class="pt-rl-hint">Shift+Drag = Loop</span></div>
+            <div class="pt-rl-row pt-rl-time"><span>Min:Secs</span><span class="pt-rl-hint">Timecode</span></div>
+            <div class="pt-rl-row pt-rl-tempo"><span>Tempo</span><span class="pt-rl-hint">4/4</span></div>
+            <div class="pt-rl-row pt-rl-chords"><span>Chords</span><button id="btn-add-chord-flag" class="pt-rl-btn" type="button" title="Add chord flag at playhead">+ Chord</button></div>
+            <div class="pt-rl-row pt-rl-markers"><span>Markers</span><button id="btn-add-marker-flag" class="pt-rl-btn" type="button" title="Add section marker at playhead">+ Mark</button></div>
           </div>
-          <div class="roll-controls">
-            <div class="view-tabs" role="tablist" aria-label="Editor view">
-              <button id="btn-view-roll" class="mini-btn active" type="button" role="tab" aria-selected="true">Piano Roll</button>
-              <button id="btn-view-arrange" class="mini-btn" type="button" role="tab" aria-selected="false">Arrangement</button>
+
+          <!-- Vertically synchronized with #arrange-scroll -->
+          <div id="tracks-list" class="pt-tracks-scroll"></div>
+        </section>
+
+        <!-- Right Hero Column: Multi-Track Edit Timeline Canvas -->
+        <section class="pt-timeline-col roll-wrap" aria-label="Edit Timeline">
+          <div class="roll-topbar">
+            <div class="roll-track-badge">
+              <span id="roll-color-swatch" class="roll-color-swatch"></span>
+              <strong id="active-track-label">Edit Window</strong>
+              <span id="clip-inspector-readout" class="roll-meta-readout">Smart Tool: upper=Select · lower=Move · edges=Trim · corners=Fade · S=Split</span>
             </div>
-            <select id="arrange-auto-param" class="field arrange-param-select" aria-label="Automation parameter" hidden>
-              <option value="lowpass_hz">Auto: Lowpass Hz</option>
-              <option value="lowpass_q">Auto: Lowpass Q</option>
-              <option value="highpass_hz">Auto: Highpass Hz</option>
-              <option value="sidechain_depth">Auto: Sidechain Pump</option>
-              <option value="delay_wet">Auto: Dub Delay</option>
-              <option value="reverb_wet">Auto: Reverb Wet</option>
-              <option value="gain_db">Auto: Gain dB</option>
-              <option value="pan">Auto: Pan</option>
-            </select>
-            <button id="btn-ghost-toggle" class="mini-btn active" type="button" title="Show notes from other tracks">Ghost Tracks</button>
-            <button id="btn-zoom-out" class="mini-btn" type="button" title="Zoom out">−</button>
-            <button id="btn-zoom-fit" class="mini-btn" type="button" title="Fit all bars">Fit</button>
-            <button id="btn-zoom-in" class="mini-btn" type="button" title="Zoom in">+</button>
-            <button id="btn-clear-track" class="mini-btn" type="button" title="Clear all notes on selected track">Clear Track</button>
+            <div class="roll-controls">
+              <button id="btn-clip-loop" class="mini-btn" type="button" title="Toggle Loop on selected clip" disabled>Loop Clip</button>
+              <button id="btn-clip-rev" class="mini-btn" type="button" title="Reverse selected audio clip" disabled>Rev</button>
+              <button id="btn-stem-split-sel" class="mini-btn active" type="button" title="Split selected audio clip into 3 exact stems (Sub/Kick, Drums/Perc, Harmonic)">3-Stem Split</button>
+              <select id="arrange-auto-param" class="field arrange-param-select" aria-label="Automation pencil parameter">
+                <option value="lowpass_hz">Auto: Lowpass Hz</option>
+                <option value="lowpass_q">Auto: Lowpass Q</option>
+                <option value="highpass_hz">Auto: Highpass Hz</option>
+                <option value="gain_db">Auto: Volume dB</option>
+                <option value="pan">Auto: Pan</option>
+                <option value="sidechain_depth">Auto: Sidechain Pump</option>
+                <option value="delay_wet">Auto: Dub Delay</option>
+                <option value="reverb_wet">Auto: Reverb Wet</option>
+              </select>
+              <button id="btn-zoom-out" class="mini-btn" type="button" title="Zoom out">−</button>
+              <button id="btn-zoom-fit" class="mini-btn" type="button" title="Fit timeline">Fit</button>
+              <button id="btn-zoom-in" class="mini-btn" type="button" title="Zoom in">+</button>
+            </div>
           </div>
-        </div>
 
-        <div id="arrange-scroll" class="arrange-scroll" hidden>
-          <div id="arrange-spacer" class="arrange-spacer">
-            <canvas id="arrange-canvas" class="arrange-canvas" aria-label="Multi-track audio loop and automation timeline"></canvas>
+          <div id="arrange-scroll" class="arrange-scroll">
+            <div id="arrange-spacer" class="arrange-spacer">
+              <canvas id="arrange-canvas" class="arrange-canvas" aria-label="Multi-track waveform and automation edit timeline"></canvas>
+            </div>
           </div>
-        </div>
+        </section>
+      </div>
 
-        <div id="roll-ruler-row" class="roll-ruler-row">
-          <div class="roll-corner">KEYS</div>
-          <div id="roll-ruler-scroll" class="roll-ruler-scroll">
-            <canvas id="roll-ruler-canvas"></canvas>
+      <!-- Bottom Collapsible Studio Dock: Mix Console | Piano Roll | Visual FX & EQ | AI & Special Sounds -->
+      <section id="studio-dock" class="pt-dock collapsed" aria-label="Studio lower dock">
+        <div class="pt-dock-bar">
+          <div class="view-tabs" role="tablist" aria-label="Studio dock views">
+            <button id="dock-tab-mix" class="mini-btn" type="button" role="tab" data-dock="mix">Mix Console</button>
+            <button id="dock-tab-roll" class="mini-btn" type="button" role="tab" data-dock="roll">Piano Roll</button>
+            <button id="dock-tab-fx" class="mini-btn" type="button" role="tab" data-dock="fx">Visual FX &amp; EQ</button>
+            <button id="dock-tab-ai" class="mini-btn" type="button" role="tab" data-dock="ai">AI &amp; Special Sounds</button>
+          </div>
+          <div class="row">
+            <span id="dock-status-hint" class="roll-meta-readout">Click any tab or double-click a MIDI clip / Insert slot to open</span>
+            <button id="btn-dock-toggle" class="mini-btn" type="button" title="Expand or collapse studio dock">Expand ▴</button>
           </div>
         </div>
 
-        <div id="roll-body-scroll" class="roll-body-scroll">
-          <div class="roll-stage">
-            <div class="piano-keys-sticky">
-              <canvas id="piano-keys-canvas" aria-label="Piano keyboard"></canvas>
+        <!-- Dock Panel 1: Pro Tools Mix Console -->
+        <div id="dock-panel-mix" class="pt-dock-panel" hidden>
+          <div id="mix-console-strips" class="pt-mix-board"></div>
+        </div>
+
+        <!-- Dock Panel 2: Tactile MIDI Piano Roll + Velocity Lane -->
+        <div id="dock-panel-roll" class="pt-dock-panel pt-dock-roll" hidden>
+          <div class="pt-roll-bar">
+            <span id="roll-status-readout" class="roll-meta-readout">16th Grid · Click to draw notes · Drag edge to resize · Press keys A–K while Record-armed</span>
+            <div class="row">
+              <button id="btn-ghost-toggle" class="mini-btn active" type="button">Ghost Tracks</button>
+              <button id="btn-clear-track" class="mini-btn" type="button">Clear Track Notes</button>
             </div>
-            <div class="roll-canvas-wrap">
-              <canvas id="piano-roll" aria-label="Piano roll note grid"></canvas>
+          </div>
+          <div id="roll-ruler-row" class="roll-ruler-row">
+            <div class="roll-corner">KEYS</div>
+            <div id="roll-ruler-scroll" class="roll-ruler-scroll">
+              <canvas id="roll-ruler-canvas"></canvas>
+            </div>
+          </div>
+          <div id="roll-body-scroll" class="roll-body-scroll">
+            <div class="roll-stage">
+              <div class="piano-keys-sticky">
+                <canvas id="piano-keys-canvas" aria-label="Piano keyboard"></canvas>
+              </div>
+              <div class="roll-canvas-wrap">
+                <canvas id="piano-roll" aria-label="Piano roll note grid"></canvas>
+              </div>
+            </div>
+          </div>
+          <div id="velocity-lane" class="velocity-lane" aria-label="Velocity Stem Lane">
+            <div class="velocity-gutter">
+              <span class="velocity-gutter-title">VELOCITY</span>
+              <div class="velocity-scale"><span>127</span><span>64</span><span>0</span></div>
+            </div>
+            <div id="velocity-scroll" class="velocity-scroll">
+              <canvas id="velocity-canvas"></canvas>
             </div>
           </div>
         </div>
 
-        <div id="velocity-lane" class="velocity-lane" aria-label="Velocity Stem Lane">
-          <div class="velocity-gutter">
-            <span class="velocity-gutter-title">VELOCITY</span>
-            <div class="velocity-scale">
-              <span>127</span>
-              <span>64</span>
-              <span>0</span>
+        <!-- Dock Panel 3: Visual Parametric EQ Curve + Live Compressor GR Meter + Track Inserts -->
+        <div id="dock-panel-fx" class="pt-dock-panel pt-dock-fx" hidden>
+          <div class="pt-fx-visual-grid">
+            <div class="pt-eq-card">
+              <div class="engine-panel-hdr">
+                <strong>Pro-EQ 3 Frequency Curve · <span id="fx-strip-track">—</span></strong>
+                <span id="fx-gr-readout" class="pill tabular">GR: 0.0 dB</span>
+              </div>
+              <canvas id="visual-eq-canvas" class="pt-eq-canvas" width="460" height="148" aria-label="3-band parametric EQ curve"></canvas>
+            </div>
+            <div class="pt-fx-slots-card">
+              <div class="engine-panel-hdr">
+                <strong>Active Track Inserts (A–E)</strong>
+                <button id="btn-open-fx-inline" class="mini-btn active" type="button">Edit Parameters</button>
+              </div>
+              <div id="fx-strip-slots" class="fx-slots-grid"></div>
+              <div class="row">
+                <select id="quick-add-fx-type" class="field" aria-label="Quick add insert">
+                  <option value="eq3">Pro-EQ 3 (3-Band EQ)</option>
+                  <option value="compressor">ProComp (Compressor)</option>
+                  <option value="saturator">Tape Sat (Analog Drive)</option>
+                  <option value="lowpass">LP Filter</option>
+                  <option value="highpass">HP Filter</option>
+                  <option value="delay">BBD Delay</option>
+                  <option value="reverb">Hall Verb</option>
+                  <option value="chorus">Chorus</option>
+                  <option value="bitcrusher">Lo-Fi Bitcrusher</option>
+                  <option value="limiter">Brickwall Limiter</option>
+                </select>
+                <button id="btn-quick-add-fx" class="mini-btn active" type="button">+ Add Insert</button>
+              </div>
             </div>
           </div>
-          <div id="velocity-scroll" class="velocity-scroll">
-            <canvas id="velocity-canvas"></canvas>
+        </div>
+
+        <!-- Dock Panel 4: AI Producer & 20 Special Sounds Studio -->
+        <div id="dock-panel-ai" class="pt-dock-panel pt-dock-ai" hidden>
+          <div class="pt-ai-grid">
+            <div class="engine-panel">
+              <div class="engine-panel-hdr">
+                <strong>AI Track &amp; Stem Generator (ACE-Step 1.5 GPU)</strong>
+                <span class="pill">Auto-Organize to Tracks</span>
+              </div>
+              <textarea id="dock-ai-prompt" class="field" rows="2" placeholder="Describe the track or stem (e.g. dark hypnotic Berlin minimal techno, 128 bpm, F minor, crisp 909 kick & rolling sub, no vocals, no lead solo)"></textarea>
+              <div class="row row-between">
+                <div class="row">
+                  <label class="inline-check"><span>Sec</span><input id="dock-ai-dur" class="field pt-num-sm" type="number" min="10" max="240" value="30"></label>
+                  <label class="inline-check"><input id="dock-ai-autosplit" type="checkbox" checked><span>Auto 3-Stem Split</span></label>
+                </div>
+                <button id="btn-dock-ai-gen" class="btn btn-primary" type="button">Generate &amp; Place</button>
+              </div>
+              <output id="dock-ai-out" class="receipt mono" aria-live="polite"></output>
+            </div>
+            <div class="engine-panel">
+              <div class="engine-panel-hdr">
+                <strong>Special Sounds &amp; Studio Loops (20 Presets)</strong>
+                <span class="pill">Instant Drop on Selected Track</span>
+              </div>
+              <div class="row">
+                <select id="dock-sound-preset" class="field" aria-label="Special sound preset">
+                  <optgroup label="Drums &amp; Percussion">
+                    <option value="techno_kick_4x4">909 Berlin Techno Kick (4x4)</option>
+                    <option value="sub_rumble">Berlin Warehouse Sub Rumble</option>
+                    <option value="minimal_hats">909 Swung Minimal Hats</option>
+                    <option value="industrial_perc">Dark Industrial Percussion</option>
+                    <option value="breakbeat_kit">Syncopated Breakbeat Kit</option>
+                    <option value="house_clap_shaker">909 Clap &amp; Rolling Shaker</option>
+                  </optgroup>
+                  <optgroup label="Bass &amp; Synths">
+                    <option value="trap_808_sub">Gliding 808 Sub Bass</option>
+                    <option value="reese_bass">Dark Stereo Reese Bass</option>
+                    <option value="deep_sub_pulse">Offbeat Club Sub Pulse</option>
+                    <option value="acid_ostinato">Hypnotic Modular / 303 Seq</option>
+                    <option value="phrygian_stab">Dub Techno Minor-9th Stabs</option>
+                    <option value="fm_pluck_arp">Glassy FM Pluck Sequence</option>
+                  </optgroup>
+                  <optgroup label="Atmosphere, Foley &amp; FX">
+                    <option value="dark_drone">Cavernous Warehouse Air</option>
+                    <option value="shimmer_pad">Lush Minor-9th Shimmer Pad</option>
+                    <option value="vinyl_foley_air">Analog Vinyl Crackle &amp; Air</option>
+                    <option value="metallic_bell_hit">Cavernous Metallic Bell Hit</option>
+                    <option value="noise_riser">Dark Noise Tension Riser</option>
+                    <option value="reverse_cymbal_swell">Reverse Cymbal Swell</option>
+                    <option value="sub_impact">Warehouse Drop Sub Impact</option>
+                    <option value="tape_stop_downer">Analog Tape-Stop Downer</option>
+                  </optgroup>
+                </select>
+                <input id="dock-sound-bars" class="field pt-num-sm" type="number" min="0.5" max="16" step="0.5" value="2" title="Length in bars">
+                <button id="btn-dock-sound-drop" class="btn btn-primary" type="button">Drop on Track</button>
+              </div>
+              <output id="dock-sound-out" class="receipt mono" aria-live="polite"></output>
+            </div>
           </div>
         </div>
       </section>
     </main>
 
+    <!-- Slide-over Drawers (100% compatible with labs.js & backend tools) -->
     <aside id="drawer-arrangement" class="drawer drawer-wide" aria-labelledby="arrangement-title" hidden>
       <div class="row row-between">
         <strong id="arrangement-title">Sample Loops, Arrangement &amp; Streaming Mixdown</strong>
@@ -217,47 +406,45 @@
 
       <form id="sample-prep-form" class="engine-panel">
         <div class="engine-panel-hdr">
-          <strong>1. Sample Bank &amp; Loop Conditioning</strong>
+          <strong>1. Sample Bank, 20 Special Sounds &amp; Loop Conditioning</strong>
           <span class="pill">BPM-Locked · Zero-Click</span>
         </div>
         <div class="lab-fields">
-          <label>Synth Loop Preset (or pick existing Sample below)
+          <label>Synth / Special Sound Preset
             <select id="sp-preset" class="field">
               <option value="techno_kick_4x4">techno_kick_4x4 (Kick)</option>
-              <option value="sub_rumble">sub_rumble (Sub Rumble)</option>
-              <option value="minimal_hats">minimal_hats (Hats)</option>
-              <option value="industrial_perc">industrial_perc (7/16 Perc)</option>
+              <option value="sub_rumble">sub_rumble (Berlin Rumble)</option>
+              <option value="minimal_hats">minimal_hats (909 Hats)</option>
+              <option value="industrial_perc">industrial_perc (Dark Perc)</option>
               <option value="phrygian_stab">phrygian_stab (Dub Chords)</option>
-              <option value="acid_ostinato">acid_ostinato (Acid / Modular)</option>
-              <option value="dark_drone">dark_drone (Warehouse Drone)</option>
+              <option value="acid_ostinato">acid_ostinato (Modular Seq)</option>
+              <option value="dark_drone">dark_drone (Warehouse Air)</option>
               <option value="noise_riser">noise_riser (Tension Riser)</option>
               <option value="sub_impact">sub_impact (Drop Impact)</option>
+              <option value="trap_808_sub">trap_808_sub (Gliding 808)</option>
+              <option value="breakbeat_kit">breakbeat_kit (Breakbeat)</option>
+              <option value="house_clap_shaker">house_clap_shaker (Clap/Shaker)</option>
+              <option value="reese_bass">reese_bass (Dark Reese Bass)</option>
+              <option value="fm_pluck_arp">fm_pluck_arp (FM Pluck)</option>
+              <option value="deep_sub_pulse">deep_sub_pulse (Offbeat Sub)</option>
+              <option value="shimmer_pad">shimmer_pad (Shimmer Pad)</option>
+              <option value="vinyl_foley_air">vinyl_foley_air (Vinyl Air)</option>
+              <option value="metallic_bell_hit">metallic_bell_hit (Metallic Bell)</option>
+              <option value="reverse_cymbal_swell">reverse_cymbal_swell (Rev Cymbal)</option>
+              <option value="tape_stop_downer">tape_stop_downer (Tape Stop)</option>
               <option value="">Condition Existing Project Sample</option>
             </select>
           </label>
           <label>Existing Project Sample (when conditioning)
-            <select id="sp-aref" class="field">
-              <option value="">— None —</option>
-            </select>
+            <select id="sp-aref" class="field"><option value="">— None —</option></select>
           </label>
-          <label>Bars
-            <input id="sp-bars" class="field" type="number" min="0.25" max="64" step="0.25" value="2">
-          </label>
-          <label>Seamless Loop Wrap (ms)
-            <input id="sp-loop-ms" class="field" type="number" min="0" max="500" step="5" value="15">
-          </label>
-          <label>Highpass Cleanup (Hz)
-            <input id="sp-hp" class="field" type="number" min="20" max="12000" step="10" placeholder="Optional">
-          </label>
-          <label>Peak Normalize (dBFS)
-            <input id="sp-norm" class="field" type="number" min="-24" max="0" step="0.5" value="-1.5">
-          </label>
+          <label>Bars <input id="sp-bars" class="field" type="number" min="0.25" max="64" step="0.25" value="2"></label>
+          <label>Seamless Loop Wrap (ms) <input id="sp-loop-ms" class="field" type="number" min="0" max="500" step="5" value="15"></label>
+          <label>Highpass Cleanup (Hz) <input id="sp-hp" class="field" type="number" min="20" max="12000" step="10" placeholder="Optional"></label>
+          <label>Peak Normalize (dBFS) <input id="sp-norm" class="field" type="number" min="-24" max="0" step="0.5" value="-1.5"></label>
         </div>
         <div class="row row-between">
-          <label class="inline-check">
-            <input id="sp-reverse" type="checkbox">
-            <span>Reverse sample</span>
-          </label>
+          <label class="inline-check"><input id="sp-reverse" type="checkbox"><span>Reverse sample</span></label>
           <button id="btn-sample-prep" class="btn btn-primary" type="submit">Generate / Prep Loop</button>
         </div>
         <div id="sample-bank-list" class="sample-bank-list"></div>
@@ -280,23 +467,17 @@
               <option value="house">House</option>
             </select>
           </label>
-          <label>Duration (minutes)
-            <input id="arr-minutes" class="field" type="number" min="0.5" max="240" step="0.5" value="4">
-          </label>
+          <label>Duration (minutes) <input id="arr-minutes" class="field" type="number" min="0.5" max="240" step="0.5" value="4"></label>
           <label>Key Root
             <select id="arr-root" class="field">
-              <option value="F" selected>F</option>
-              <option value="D">D</option>
-              <option value="C">C</option>
-              <option value="G">G</option>
-              <option value="A">A</option>
-              <option value="E">E</option>
+              <option value="F" selected>F</option><option value="D">D</option><option value="C">C</option>
+              <option value="G">G</option><option value="A">A</option><option value="E">E</option>
             </select>
           </label>
           <label>Scale
             <select id="arr-scale" class="field">
-              <option value="phrygian" selected>Phrygian (Dark)</option>
-              <option value="minor">Natural Minor</option>
+              <option value="minor" selected>Natural Minor</option>
+              <option value="phrygian">Phrygian (Dark)</option>
               <option value="dorian">Dorian</option>
             </select>
           </label>
@@ -326,12 +507,8 @@
               <option value="48000">48 kHz</option>
             </select>
           </label>
-          <label>Audition Start (s, optional)
-            <input id="arr-render-start" class="field" type="number" min="0" step="1" placeholder="0">
-          </label>
-          <label>Audition End (s, optional)
-            <input id="arr-render-end" class="field" type="number" min="1" step="1" placeholder="Full length">
-          </label>
+          <label>Audition Start (s, optional) <input id="arr-render-start" class="field" type="number" min="0" step="1" placeholder="0"></label>
+          <label>Audition End (s, optional) <input id="arr-render-end" class="field" type="number" min="1" step="1" placeholder="Full length"></label>
         </div>
         <div class="row row-end">
           <button id="btn-arr-render-cancel" class="btn" type="button" hidden>Cancel</button>
@@ -341,7 +518,6 @@
       </form>
     </aside>
 
-    <!-- Slide-over Drawers (100% compatible with labs.js & backend tools) -->
     <aside id="drawer-sfx" class="drawer" aria-labelledby="sfx-title" hidden>
       <div class="row row-between">
         <strong id="sfx-title">Game SFX · jsfxr</strong>
@@ -380,7 +556,7 @@
 
     <aside id="drawer-fx" class="drawer" aria-labelledby="fx-title" hidden>
       <div class="row row-between">
-        <strong id="fx-title">Synth / FX · Track Rack</strong>
+        <strong id="fx-title">Track Inserts A–E · FX Rack</strong>
         <button id="close-fx" class="mini-btn" type="button">Close</button>
       </div>
       <div id="fx-track" class="pill"></div>
@@ -388,7 +564,7 @@
         <div id="fx-chain"></div>
         <div class="row">
           <select id="fx-type" class="field" aria-label="Effect type"></select>
-          <button id="add-fx" class="btn" type="button">Add Effect</button>
+          <button id="add-fx" class="btn" type="button">Add Insert</button>
           <button id="save-fx" class="btn btn-primary" type="submit">Save Rack</button>
         </div>
       </form>
@@ -409,33 +585,19 @@
         <div class="lab-fields">
           <label>Root Key
             <select id="chord-root" class="field">
-              <option value="C">C</option>
-              <option value="C#">C#</option>
-              <option value="Db">Db</option>
-              <option value="D" selected>D</option>
-              <option value="D#">D#</option>
-              <option value="Eb">Eb</option>
-              <option value="E">E</option>
-              <option value="F">F</option>
-              <option value="F#">F#</option>
-              <option value="Gb">Gb</option>
-              <option value="G">G</option>
-              <option value="G#">G#</option>
-              <option value="Ab">Ab</option>
-              <option value="A">A</option>
-              <option value="A#">A#</option>
-              <option value="Bb">Bb</option>
-              <option value="B">B</option>
+              <option value="C">C</option><option value="C#">C#</option><option value="Db">Db</option>
+              <option value="D">D</option><option value="D#">D#</option><option value="Eb">Eb</option>
+              <option value="E">E</option><option value="F" selected>F</option><option value="F#">F#</option>
+              <option value="Gb">Gb</option><option value="G">G</option><option value="G#">G#</option>
+              <option value="Ab">Ab</option><option value="A">A</option><option value="A#">A#</option>
+              <option value="Bb">Bb</option><option value="B">B</option>
             </select>
           </label>
           <label>Scale / Mode
             <select id="chord-scale" class="field">
-              <option value="major">Major (Ionian)</option>
-              <option value="minor" selected>Minor (Aeolian)</option>
-              <option value="dorian">Dorian</option>
-              <option value="mixolydian">Mixolydian</option>
-              <option value="phrygian">Phrygian</option>
-              <option value="lydian">Lydian</option>
+              <option value="major">Major (Ionian)</option><option value="minor" selected>Minor (Aeolian)</option>
+              <option value="dorian">Dorian</option><option value="mixolydian">Mixolydian</option>
+              <option value="phrygian">Phrygian</option><option value="lydian">Lydian</option>
             </select>
           </label>
           <label>Preset
@@ -450,18 +612,12 @@
           </label>
           <label>Voicing
             <select id="chord-voicing" class="field">
-              <option value="close">Close Triad</option>
-              <option value="open">Open Spread</option>
-              <option value="seventh">7th Extensions</option>
-              <option value="bass_and_triad">Bass + Triad</option>
+              <option value="close">Close Triad</option><option value="open">Open Spread</option>
+              <option value="seventh">7th Extensions</option><option value="bass_and_triad">Bass + Triad</option>
             </select>
           </label>
-          <label>Octave
-            <input id="chord-octave" class="field tabular" type="number" min="1" max="6" value="4" required>
-          </label>
-          <label>Beats / Chord
-            <input id="chord-beats" class="field tabular" type="number" min="0.5" max="16" step="0.5" value="4" required>
-          </label>
+          <label>Octave <input id="chord-octave" class="field tabular" type="number" min="1" max="6" value="4" required></label>
+          <label>Beats / Chord <input id="chord-beats" class="field tabular" type="number" min="0.5" max="16" step="0.5" value="4" required></label>
         </div>
         <label class="field">Custom Roman Numerals (comma-separated, overrides preset)
           <input id="chord-numerals" class="field mono" type="text" placeholder="e.g. i, bVII, bVI, V7">
@@ -487,30 +643,12 @@
         </div>
         <canvas id="meter-peak-bar" class="meter-bar-canvas" width="400" height="26" aria-label="Peak and RMS loudness bar"></canvas>
         <div class="meter-grid">
-          <div class="meter-cell">
-            <span class="meter-cell-lbl">PEAK</span>
-            <span id="meter-peak" class="meter-cell-val">— dBFS</span>
-          </div>
-          <div class="meter-cell">
-            <span class="meter-cell-lbl">RMS</span>
-            <span id="meter-rms" class="meter-cell-val">— dBFS</span>
-          </div>
-          <div class="meter-cell">
-            <span class="meter-cell-lbl">CREST</span>
-            <span id="meter-crest" class="meter-cell-val">— dB</span>
-          </div>
-          <div class="meter-cell">
-            <span class="meter-cell-lbl">HEADROOM</span>
-            <span id="meter-headroom" class="meter-cell-val">— dB</span>
-          </div>
-          <div class="meter-cell">
-            <span class="meter-cell-lbl">CLIPS</span>
-            <span id="meter-clips" class="meter-cell-val">0</span>
-          </div>
-          <div class="meter-cell">
-            <span class="meter-cell-lbl">FORMAT</span>
-            <span id="meter-format" class="meter-cell-val">—</span>
-          </div>
+          <div class="meter-cell"><span class="meter-cell-lbl">PEAK</span><span id="meter-peak" class="meter-cell-val">— dBFS</span></div>
+          <div class="meter-cell"><span class="meter-cell-lbl">RMS</span><span id="meter-rms" class="meter-cell-val">— dBFS</span></div>
+          <div class="meter-cell"><span class="meter-cell-lbl">CREST</span><span id="meter-crest" class="meter-cell-val">— dB</span></div>
+          <div class="meter-cell"><span class="meter-cell-lbl">HEADROOM</span><span id="meter-headroom" class="meter-cell-val">— dB</span></div>
+          <div class="meter-cell"><span class="meter-cell-lbl">CLIPS</span><span id="meter-clips" class="meter-cell-val">0</span></div>
+          <div class="meter-cell"><span class="meter-cell-lbl">FORMAT</span><span id="meter-format" class="meter-cell-val">—</span></div>
         </div>
         <output id="meter-detail" class="receipt mono" aria-live="polite"></output>
       </form>
@@ -518,7 +656,7 @@
 
     <aside id="drawer-engines" class="drawer drawer-wide" aria-labelledby="engines-title" hidden>
       <div class="row row-between">
-        <strong id="engines-title">Audio Engines &amp; Mastering (1-Click Install)</strong>
+        <strong id="engines-title">AI Music &amp; Mastering Engines</strong>
         <div class="row engine-actions">
           <button id="btn-engines-refresh" class="mini-btn" type="button">Refresh</button>
           <button id="close-engines" class="mini-btn" type="button">Close</button>
@@ -539,27 +677,18 @@
           <span class="pill">48 kHz Stereo</span>
         </div>
         <div class="lab-fields">
-          <label>Input Project WAV Path
-            <input id="ot-input-wav" class="field mono" type="text" placeholder="data/renders/proj-...wav" required>
-          </label>
-          <label>Output Name (optional)
-            <input id="ot-output-name" class="field" type="text" placeholder="mix_master_48k">
-          </label>
+          <label>Input Project WAV Path <input id="ot-input-wav" class="field mono" type="text" placeholder="data/renders/proj-...wav" required></label>
+          <label>Output Name (optional) <input id="ot-output-name" class="field" type="text" placeholder="mix_master_48k"></label>
           <label>Model
             <select id="ot-model" class="field">
               <option value="base">base (30.8M · default)</option>
               <option value="small">small (18.7M · faster)</option>
             </select>
           </label>
-          <label>Steps
-            <input id="ot-steps" class="field" type="number" min="1" max="16" value="2">
-          </label>
+          <label>Steps <input id="ot-steps" class="field" type="number" min="1" max="16" value="2"></label>
         </div>
         <div class="row row-between">
-          <label class="inline-check">
-            <input id="ot-fp16" type="checkbox" checked>
-            <span>FP16 / BF16 autocast</span>
-          </label>
+          <label class="inline-check"><input id="ot-fp16" type="checkbox" checked><span>FP16 / BF16 autocast</span></label>
           <button id="btn-ot-enhance" class="btn btn-primary" type="submit">Enhance WAV with Overtone</button>
         </div>
         <output id="ot-result" class="receipt mono" aria-live="polite"></output>
@@ -567,25 +696,19 @@
 
       <form id="ace-render-form" class="engine-panel">
         <div class="engine-panel-hdr">
-          <strong>Render ACE-Step Clip</strong>
+          <strong>Render ACE-Step Clip (RTX GPU)</strong>
           <span class="pill">ACE-Step 1.5</span>
         </div>
         <label class="field">Prompt
-          <textarea id="ace-render-prompt" class="field" rows="2" placeholder="e.g., Dark driving cyber-synth groove with crisp drums and analog bass" required></textarea>
+          <textarea id="ace-render-prompt" class="field" rows="2" placeholder="e.g., Dark hypnotic Berlin minimal techno groove, 128 bpm, F minor, crisp 909 kick and deep rolling bass, strictly instrumental" required></textarea>
         </label>
-        <label class="field">Lyrics (optional)
-          <textarea id="ace-render-lyrics" class="field" rows="2" placeholder="[Verse 1]&#10;Neon rain over the skyline..."></textarea>
+        <label class="field">Lyrics (optional — leave blank for instrumental)
+          <textarea id="ace-render-lyrics" class="field" rows="2" placeholder="[Instrumental]"></textarea>
         </label>
         <div class="lab-fields">
-          <label>Duration (s)
-            <input id="ace-render-duration" class="field" type="number" min="5" max="360" value="30">
-          </label>
-          <label>BPM
-            <input id="ace-render-bpm" class="field" type="number" min="20" max="320" value="128">
-          </label>
-          <label>Seed (optional)
-            <input id="ace-render-seed" class="field" type="number" min="0" max="4294967295" placeholder="Random">
-          </label>
+          <label>Duration (s) <input id="ace-render-duration" class="field" type="number" min="5" max="360" value="30"></label>
+          <label>BPM <input id="ace-render-bpm" class="field" type="number" min="20" max="320" value="128"></label>
+          <label>Seed (optional) <input id="ace-render-seed" class="field" type="number" min="0" max="4294967295" placeholder="Random"></label>
         </div>
         <div class="row row-end">
           <button id="btn-ace-render" class="btn btn-primary" type="submit">Render ACE-Step Clip</button>
@@ -608,22 +731,22 @@
         <strong>AI Track &amp; Sound Generator Brief</strong>
         <button id="close-ai" class="mini-btn" type="button">Close</button>
       </div>
-      <div class="notice">Use Rocko's native creative engines (Stable Audio Lab, ACE-Step 1.5, Chatterbox TTS, python-audio-separator) or the optional <strong>ACE Music V1 Flash</strong> pack (Apache-2.0, GGUF or PyTorch/vLLM) to build ready-to-run song plans or ask Rocko to compose MIDI straight into this project.</div>
+      <div class="notice">Use Rocko's native creative engines (ACE-Step 1.5, Stable Audio Lab, Chatterbox TTS, GroovaMusic) or ACE Music V1 Flash to generate stems, loops, and arrangements directly into this session.</div>
       <label class="field">Target Engine
         <select id="ai-engine" class="field">
-          <option value="ace-flash-gguf">ACE Music V1 Flash (GGUF · Lightweight · 8+ GB VRAM)</option>
-          <option value="ace-flash-studio">ACE Music V1 Flash (Studio · PyTorch/vLLM · ABC &amp; LoRA)</option>
+          <option value="ace-step">Native ACE-Step 1.5 (Full Music / Stems / 5Hz LM)</option>
+          <option value="ace-flash-gguf">ACE Music V1 Flash (GGUF · Lightweight)</option>
+          <option value="ace-flash-studio">ACE Music V1 Flash (Studio · PyTorch/vLLM)</option>
           <option value="stable-audio">Native Stable Audio Lab (SFX / Loops / Textures)</option>
-          <option value="ace-step">Native ACE-Step 1.5 (Full Music / Stems / LoRA)</option>
-          <option value="stem-split">Native python-audio-separator (Demucs / RoFormer Stems)</option>
+          <option value="stem-split">Built-in 3-Stem Split (Sub/Kick, Drums/Perc, Harmonic)</option>
           <option value="midi-compose">Rocko Agent MIDI Composer (Direct project_edit)</option>
         </select>
       </label>
       <label class="field">Prompt / Musical Direction
-        <textarea id="ai-prompt" class="field" rows="3" placeholder="e.g., Dark driving cyber-techno bassline in D minor at 128 BPM with crisp snare"></textarea>
+        <textarea id="ai-prompt" class="field" rows="3" placeholder="e.g., Dark driving Berlin minimal techno bassline in F minor at 128 BPM"></textarea>
       </label>
-      <label class="field">Lyrics (optional · for ACE Music V1 Flash / ACE-Step)
-        <textarea id="ai-lyrics" class="field" rows="3" placeholder="[Verse 1]&#10;Neon lights across the rain..."></textarea>
+      <label class="field">Lyrics (optional)
+        <textarea id="ai-lyrics" class="field" rows="2" placeholder="[Instrumental]"></textarea>
       </label>
       <div class="row">
         <button id="btn-flash-plan" class="btn btn-primary" type="button">Generate ACE Flash Plan JSON</button>

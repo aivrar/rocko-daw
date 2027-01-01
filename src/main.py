@@ -26,15 +26,16 @@ import fx  # noqa: E402
 import sample_prep as sp  # noqa: E402
 import sfx  # noqa: E402
 
-SECTIONS = ("meta", "tracks", "clips", "notes", "audio_refs", "automation")
+SECTIONS = ("meta", "tracks", "clips", "notes", "audio_refs", "automation", "markers")
 MAX_IMPORT_NOTES = 4000
 MAX_EDITS_PER_CALL = 250
 AUDIO_READ_MAX_CHUNK = 25500
+MAX_AUDIO_IMPORT_BYTES = 24 * 1024 * 1024
 WRITES = frozenset({
     "project_create", "project_edit", "midi_import", "midi_render", "pack_set",
     "sfx_generate", "fx_chain_set",
     "backend_install", "backend_remove", "overtone_enhance", "ace_flash_render", "groova_render",
-    "sample_prep", "automation_set", "arrangement_apply", "arrangement_render",
+    "sample_prep", "stem_split", "audio_import_chunk", "automation_set", "arrangement_apply", "arrangement_render",
 })
 
 
@@ -60,7 +61,7 @@ def _load(con: sqlite3.Connection, pid: str) -> dict:
     with db.read_tx(con):
         row, rev = _proj(con, pid)
         out = {"id": row["id"], "name": row["name"], "bpm": int(row["bpm"]), "revision": rev}
-        for sec in ("tracks", "clips", "notes", "audio_refs", "automation"):
+        for sec in ("tracks", "clips", "notes", "audio_refs", "automation", "markers"):
             rows = con.execute(
                 "SELECT record_json FROM daw_records WHERE project_id=? AND section=? ORDER BY id",
                 (pid, sec),
@@ -336,6 +337,11 @@ def project_edit(con: sqlite3.Connection, a: dict) -> dict:
                                 "DELETE FROM daw_records WHERE project_id=? AND section='automation' AND id=?",
                                 (pid, ex_id),
                             )
+                elif sec == "markers":
+                    try:
+                        rec = auto_mod.validate_marker_record(rec, marker_id=rid)
+                    except ValueError as exc:
+                        raise DawError("daw.bad_field", str(exc)) from None
                 con.execute(
                     "INSERT OR REPLACE INTO daw_records (project_id, section, id, record_json) VALUES (?,?,?,?)",
                     (pid, sec, rid, json.dumps(rec, separators=(",", ":"))),
@@ -897,6 +903,177 @@ def arrangement_apply(con: sqlite3.Connection, a: dict) -> dict:
         return res
 
 
+def stem_split(con: sqlite3.Connection, a: dict, folder: Path) -> dict:
+    pid = a.get("project_id")
+    row, rev = _proj(con, pid)
+    proj = {"id": row["id"], "name": row["name"], "bpm": int(row["bpm"]), "revision": rev}
+    try:
+        return sp.split_audio_to_stems(con, proj, a, folder)
+    except sp.SamplePrepError as exc:
+        raise DawError(exc.code, str(exc)) from None
+
+
+def audio_import_chunk(con: sqlite3.Connection, a: dict, folder: Path) -> dict:
+    """Import a browser-decoded stereo/mono PCM WAV in bounded base64 chunks into the project."""
+    pid = a.get("project_id")
+    upload_id = str(a.get("upload_id") or "").strip()
+    req_id = str(a.get("request_id") or "").strip()
+    exp = a.get("expected_revision")
+    off = a.get("offset", 0)
+    b64 = a.get("base64", "")
+    done = bool(a.get("done"))
+    if not upload_id or len(upload_id) > 64 or not req_id:
+        raise DawError("daw.bad_field", "upload_id (<=64 chars) and request_id are required")
+    if isinstance(exp, bool) or not isinstance(exp, int) or exp < 1:
+        raise DawError("daw.bad_field", "expected_revision must be >= 1")
+    if type(off) is not int or off < 0:
+        raise DawError("daw.bad_field", "offset must be a non-negative integer")
+    try:
+        chunk = base64.b64decode(b64, validate=True)
+    except Exception:
+        raise DawError("daw.bad_field", "Invalid base64 chunk")
+
+    staged_path: Path | None = None
+    try:
+        with db.tx(con):
+            replay = con.execute(
+                "SELECT response_json FROM daw_requests WHERE project_id=? AND request_id=?",
+                (pid, req_id),
+            ).fetchone()
+            if replay is not None:
+                return json.loads(replay[0])
+            row_p, rev = _proj(con, pid)
+            if rev != exp:
+                raise DawError(
+                    "daw.revision_conflict",
+                    f"Revision conflict: expected {exp}, current is {rev}",
+                    current_revision=rev,
+                )
+            row_u = con.execute(
+                "SELECT data FROM daw_audio_uploads WHERE project_id=? AND upload_id=?",
+                (pid, upload_id),
+            ).fetchone()
+            buf = b"" if (off == 0 or row_u is None) else bytes(row_u[0])
+            if off != len(buf):
+                raise DawError("daw.bad_offset", f"Expected offset {len(buf)}, got {off}")
+            buf = buf + chunk
+            if len(buf) > MAX_AUDIO_IMPORT_BYTES:
+                raise DawError("daw.too_large", f"Audio upload exceeds {MAX_AUDIO_IMPORT_BYTES} byte limit")
+
+            now = time.time_ns()
+            new_rev = rev + 1
+            res: dict = {"project_id": pid, "upload_id": upload_id, "next_offset": len(buf), "revision": new_rev, "done": done}
+            if not done:
+                con.execute(
+                    "INSERT OR REPLACE INTO daw_audio_uploads (project_id, upload_id, data) VALUES (?,?,?)",
+                    (pid, upload_id, sqlite3.Binary(buf)),
+                )
+            else:
+                con.execute(
+                    "DELETE FROM daw_audio_uploads WHERE project_id=? AND upload_id=?",
+                    (pid, upload_id),
+                )
+                import hashlib as _hl
+                import re as _re
+                proj_key = _hl.sha256(pid.encode("utf-8")).hexdigest()[:16]
+                imp_dir = folder / "data" / "outputs" / "imports" / proj_key
+                imp_dir.mkdir(parents=True, exist_ok=True)
+                raw_name = str(a.get("name") or "Imported Audio").strip()[:80]
+                slug = _re.sub(r"[^A-Za-z0-9._-]+", "_", raw_name).strip("._-") or "import"
+                staged_path = imp_dir / f".stage-{slug}-{uuid.uuid4().hex[:8]}.wav"
+                staged_path.write_bytes(buf)
+                try:
+                    left, right, sr = sp.read_wav_stereo_float(staged_path)
+                except sp.SamplePrepError as exc:
+                    raise DawError(exc.code, str(exc)) from None
+                wav_info = sp.write_wav_stereo_pcm16(staged_path, left, right, sr)
+                final_p = imp_dir / f"{slug}-{wav_info['sha256'][:12]}.wav"
+                rel_out = final_p.relative_to(folder).as_posix()
+                bpm = int(row_p["bpm"])
+                actual_bars = round((wav_info["frames"] / float(sr)) / (4.0 * 60.0 / bpm), 4)
+                peaks = sp.compute_waveform_peaks(left, right, num_bins=128)
+                aref_id = "aref-imp-" + uuid.uuid4().hex[:10]
+                role = str(a.get("role") or "other").strip().lower()
+                if role not in sp.SAMPLE_ROLES:
+                    role = "other"
+                aref_rec = {
+                    "id": aref_id,
+                    "name": raw_name,
+                    "role": role,
+                    "bpm": bpm,
+                    "bars": actual_bars,
+                    "relative_path": rel_out,
+                    "sha256": wav_info["sha256"],
+                    "bytes": wav_info["bytes"],
+                    "sample_rate": wav_info["sample_rate"],
+                    "channels": wav_info["channels"],
+                    "sample_width": wav_info["sample_width"],
+                    "duration_s": wav_info["duration_s"],
+                    "peaks": peaks,
+                    "dsp_applied": ["import"],
+                }
+                con.execute(
+                    "INSERT OR REPLACE INTO daw_records (project_id, section, id, record_json) VALUES (?,?,?,?)",
+                    (pid, "audio_refs", aref_id, json.dumps(aref_rec, separators=(",", ":"))),
+                )
+                track_id = str(a.get("track_id") or "").strip() or None
+                start_tick = int(a.get("start_tick") or 0)
+                if start_tick < 0 or start_tick > auto_mod.MAX_TIMELINE_TICK:
+                    start_tick = 0
+                if track_id:
+                    has_tr = con.execute(
+                        "SELECT 1 FROM daw_records WHERE project_id=? AND section='tracks' AND id=?",
+                        (pid, track_id),
+                    ).fetchone()
+                    if not has_tr:
+                        raise DawError("daw.dangling_reference", f"Track {track_id!r} not found")
+                    clip_id = "clip-imp-" + uuid.uuid4().hex[:10]
+                    clip_len = max(120, int(round(actual_bars * 4 * 480)))
+                    clip_rec = {
+                        "id": clip_id,
+                        "track_id": track_id,
+                        "kind": "audio",
+                        "name": raw_name,
+                        "audio_ref_id": aref_id,
+                        "relative_path": rel_out,
+                        "start_tick": start_tick,
+                        "length_ticks": clip_len,
+                        "loop_enabled": False,
+                        "gain_db": 0.0,
+                        "fade_in_ticks": 0,
+                        "fade_out_ticks": 0,
+                    }
+                    con.execute(
+                        "INSERT INTO daw_records (project_id, section, id, record_json) VALUES (?,?,?,?)",
+                        (pid, "clips", clip_id, json.dumps(clip_rec, separators=(",", ":"))),
+                    )
+                    res["clip_id"] = clip_id
+                    res["track_id"] = track_id
+                if not final_p.exists():
+                    staged_path.replace(final_p)
+                else:
+                    staged_path.unlink(missing_ok=True)
+                staged_path = None
+                res["audio_ref_id"] = aref_id
+                res["relative_path"] = rel_out
+                res["duration_s"] = wav_info["duration_s"]
+                res["bars"] = actual_bars
+
+            con.execute(
+                "UPDATE daw_projects SET revision=?, updated_at_ns=? WHERE id=?",
+                (new_rev, now, pid),
+            )
+            db.bump(con, "audio_import_chunk", now)
+            con.execute(
+                "INSERT INTO daw_requests (project_id, request_id, response_json, created_at_ns) VALUES (?,?,?,?)",
+                (pid, req_id, json.dumps(res, separators=(",", ":")), now),
+            )
+            return res
+    finally:
+        if staged_path is not None:
+            staged_path.unlink(missing_ok=True)
+
+
 def arrangement_render(con: sqlite3.Connection, a: dict, folder: Path) -> dict:
     pid = a.get("project_id")
     proj = _load(con, pid)
@@ -1051,7 +1228,7 @@ def invoke(tool: str, arguments: dict, context: dict) -> dict:
                 res = backend_status(a, folder)
             elif tool in ("midi_render", "sfx_generate", "backend_install", "backend_remove",
                           "overtone_enhance", "ace_flash_render", "groova_render",
-                          "sample_prep", "arrangement_render", "audio_read"):
+                          "sample_prep", "stem_split", "audio_import_chunk", "arrangement_render", "audio_read"):
                 res = globals()[tool](con, a, folder)
             elif tool == "ace_flash_plan":
                 res = ace_flash_plan(con, a, folder)

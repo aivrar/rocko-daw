@@ -1,88 +1,246 @@
-// Parameter defaults mirror src/fx.py. Web Audio nodes keep the rack offline.
+// Studio 10-insert Web Audio FX Rack (mirrors src/fx.py) with bypass & live metering.
 export const EFFECTS = {
-  reverb: { decay: [1.4, .1, 4, .1, 'Decay (s)'], wet: [.25, 0, 1, .01, 'Wet'] },
-  delay: { delay_time: [.25, .01, 1, .01, 'Delay (s)'], feedback: [.35, 0, .85, .01, 'Feedback'], wet: [.3, 0, 1, .01, 'Wet'] },
-  chorus: { rate: [1.5, .1, 8, .1, 'Rate (Hz)'], depth: [.003, 0, .01, .001, 'Depth (s)'], wet: [.35, 0, 1, .01, 'Wet'] },
-  bitcrusher: { bits: [6, 2, 16, 1, 'Bits'], wet: [.65, 0, 1, .01, 'Wet'] },
-  lowpass: { frequency: [1000, 20, 20000, 1, 'Cutoff (Hz)'], q: [.7, 0, 24, .1, 'Q'] },
-  compressor: { threshold: [-24, -100, 0, 1, 'Threshold (dB)'], ratio: [4, 1, 20, .1, 'Ratio'],
-    attack: [.003, 0, 1, .001, 'Attack (s)'], release: [.25, 0, 1, .01, 'Release (s)'] },
+  eq3: {
+    low_gain: [0, -18, 18, 0.5, 'Low Gain (dB)'],
+    low_freq: [120, 30, 500, 5, 'Low Freq (Hz)'],
+    mid_gain: [0, -18, 18, 0.5, 'Mid Gain (dB)'],
+    mid_freq: [1000, 200, 6000, 20, 'Mid Freq (Hz)'],
+    mid_q: [1.0, 0.3, 8, 0.1, 'Mid Q'],
+    high_gain: [0, -18, 18, 0.5, 'High Gain (dB)'],
+    high_freq: [6500, 2000, 16000, 100, 'High Freq (Hz)'],
+  },
+  compressor: {
+    threshold: [-24, -100, 0, 1, 'Threshold (dB)'],
+    ratio: [4, 1, 20, 0.1, 'Ratio'],
+    attack: [0.003, 0, 1, 0.001, 'Attack (s)'],
+    release: [0.25, 0, 1, 0.01, 'Release (s)'],
+  },
+  lowpass: {
+    frequency: [1000, 20, 20000, 10, 'Cutoff (Hz)'],
+    q: [0.7, 0, 24, 0.1, 'Q'],
+  },
+  highpass: {
+    frequency: [80, 20, 12000, 5, 'Cutoff (Hz)'],
+    q: [0.7, 0, 24, 0.1, 'Q'],
+  },
+  saturator: {
+    drive: [2.5, 1, 16, 0.1, 'Drive'],
+    tone: [6000, 800, 18000, 100, 'Tone (Hz)'],
+    wet: [0.45, 0, 1, 0.01, 'Mix'],
+  },
+  delay: {
+    delay_time: [0.25, 0.01, 1, 0.01, 'Delay (s)'],
+    feedback: [0.35, 0, 0.85, 0.01, 'Feedback'],
+    wet: [0.3, 0, 1, 0.01, 'Wet'],
+  },
+  reverb: {
+    decay: [1.4, 0.1, 4, 0.1, 'Decay (s)'],
+    wet: [0.25, 0, 1, 0.01, 'Wet'],
+  },
+  chorus: {
+    rate: [1.5, 0.1, 8, 0.1, 'Rate (Hz)'],
+    depth: [0.003, 0, 0.01, 0.001, 'Depth (s)'],
+    wet: [0.35, 0, 1, 0.01, 'Wet'],
+  },
+  bitcrusher: {
+    bits: [6, 2, 16, 1, 'Bits'],
+    wet: [0.65, 0, 1, 0.01, 'Wet'],
+  },
+  limiter: {
+    ceiling: [-1.0, -12, 0, 0.5, 'Ceiling (dB)'],
+    release: [0.08, 0.01, 0.5, 0.01, 'Release (s)'],
+  },
 };
+
+export const FX_LABELS = {
+  eq3: 'Pro-EQ 3',
+  compressor: 'ProComp',
+  lowpass: 'LP Filter',
+  highpass: 'HP Filter',
+  saturator: 'Tape Sat',
+  delay: 'BBD Delay',
+  reverb: 'Hall Verb',
+  chorus: 'Chorus',
+  bitcrusher: 'Lo-Fi Bit',
+  limiter: 'Brick Lim',
+};
+
+export function defaultParamsFor(type) {
+  const spec = EFFECTS[type];
+  if (!spec) return {};
+  return Object.fromEntries(Object.entries(spec).map(([k, [v]]) => [k, v]));
+}
 
 export function buildRack(ctx, chain, destination = ctx.destination) {
   const nodes = [];
   const oscillators = [];
+  const compressors = [];
   const keep = (node) => {
     nodes.push(node);
     return node;
   };
   const input = keep(ctx.createGain());
   let output = input;
-  for (const { type, params } of chain) {
+
+  for (const item of chain || []) {
+    if (!item || item.enabled === false) continue;
+    const { type, params } = item;
     if (!Object.hasOwn(EFFECTS, type)) continue;
     const p = Object.fromEntries(Object.entries(EFFECTS[type]).map(([name, [fallback, min, max]]) => {
       const value = params?.[name];
       return [name, Number.isFinite(value) && value >= min && value <= max ? value : fallback];
     }));
-    let effect;
+
+    let effectIn = null;
+    let effectOut = null;
+    const maxFreq = Math.max(100, (ctx.sampleRate || 44100) * 0.45);
+
     switch (type) {
+      case 'eq3': {
+        const low = keep(ctx.createBiquadFilter());
+        low.type = 'lowshelf';
+        low.frequency.value = Math.min(maxFreq, p.low_freq);
+        low.gain.value = p.low_gain;
+
+        const mid = keep(ctx.createBiquadFilter());
+        mid.type = 'peaking';
+        mid.frequency.value = Math.min(maxFreq, p.mid_freq);
+        mid.Q.value = p.mid_q;
+        mid.gain.value = p.mid_gain;
+
+        const high = keep(ctx.createBiquadFilter());
+        high.type = 'highshelf';
+        high.frequency.value = Math.min(maxFreq, p.high_freq);
+        high.gain.value = p.high_gain;
+
+        low.connect(mid).connect(high);
+        effectIn = low;
+        effectOut = high;
+        break;
+      }
       case 'reverb': {
-        effect = keep(ctx.createConvolver());
+        const conv = keep(ctx.createConvolver());
         const length = Math.max(1, Math.ceil(p.decay * ctx.sampleRate));
         const impulse = ctx.createBuffer(2, length, ctx.sampleRate);
-        for (let ch = 0; ch < 2; ch++) {
+        let seed = 0x5f3759df;
+        const rand = () => {
+          seed = (seed * 1664525 + 1013904223) >>> 0;
+          return (seed / 0xffffffff) * 2 - 1;
+        };
+        for (let ch = 0; ch < 2; ch += 1) {
           const samples = impulse.getChannelData(ch);
-          for (let i = 0; i < length; i++) samples[i] = (Math.random() * 2 - 1) * (1 - i / length) ** 3;
+          for (let i = 0; i < length; i += 1) samples[i] = rand() * Math.pow(1 - i / length, 2.8);
         }
-        effect.buffer = impulse;
+        conv.buffer = impulse;
+        effectIn = conv;
+        effectOut = conv;
         break;
       }
       case 'delay': {
-        effect = keep(ctx.createDelay(1));
-        effect.delayTime.value = p.delay_time;
+        const del = keep(ctx.createDelay(1.5));
+        del.delayTime.value = p.delay_time;
+        const damp = keep(ctx.createBiquadFilter());
+        damp.type = 'lowpass';
+        damp.frequency.value = 3400;
         const feedback = keep(ctx.createGain());
         feedback.gain.value = p.feedback;
-        effect.connect(feedback).connect(effect);
+        del.connect(damp);
+        damp.connect(feedback).connect(del);
+        effectIn = del;
+        effectOut = damp;
         break;
       }
       case 'chorus': {
-        effect = keep(ctx.createDelay(.05));
-        effect.delayTime.value = .016;
+        const del = keep(ctx.createDelay(0.05));
+        del.delayTime.value = 0.016;
         const lfo = keep(ctx.createOscillator());
         const depth = keep(ctx.createGain());
         depth.gain.value = p.depth;
         lfo.frequency.value = p.rate;
-        lfo.connect(depth).connect(effect.delayTime);
+        lfo.connect(depth).connect(del.delayTime);
         lfo.start();
         oscillators.push(lfo);
+        effectIn = del;
+        effectOut = del;
+        break;
+      }
+      case 'saturator': {
+        const shaper = keep(ctx.createWaveShaper());
+        const curve = new Float32Array(2048);
+        const k = Math.max(1, p.drive);
+        const norm = Math.tanh(k);
+        for (let i = 0; i < curve.length; i += 1) {
+          const x = (i / (curve.length - 1)) * 2 - 1;
+          // Warm asymmetric analog tape saturation
+          curve[i] = Math.tanh(k * (x + 0.07 * x * x)) / Math.max(0.1, norm);
+        }
+        shaper.curve = curve;
+        shaper.oversample = '2x';
+        const tone = keep(ctx.createBiquadFilter());
+        tone.type = 'lowpass';
+        tone.frequency.value = Math.min(maxFreq, p.tone);
+        shaper.connect(tone);
+        effectIn = shaper;
+        effectOut = tone;
         break;
       }
       case 'bitcrusher': {
-        effect = keep(ctx.createWaveShaper());
-        const levels = 2 ** (Math.floor(p.bits) - 1);
+        const shaper = keep(ctx.createWaveShaper());
+        const levels = Math.pow(2, Math.floor(p.bits) - 1);
         const curve = new Float32Array(65537);
-        for (let i = 0; i < curve.length; i++) {
+        for (let i = 0; i < curve.length; i += 1) {
           const sample = i / 32768 - 1;
           curve[i] = Math.round(sample * levels) / levels;
         }
-        effect.curve = curve;
+        shaper.curve = curve;
+        effectIn = shaper;
+        effectOut = shaper;
         break;
       }
-      case 'lowpass':
-        effect = keep(ctx.createBiquadFilter());
-        effect.type = 'lowpass';
-        effect.frequency.value = Math.min(p.frequency, ctx.sampleRate / 2);
-        effect.Q.value = p.q;
+      case 'lowpass': {
+        const lp = keep(ctx.createBiquadFilter());
+        lp.type = 'lowpass';
+        lp.frequency.value = Math.min(maxFreq, p.frequency);
+        lp.Q.value = p.q;
+        effectIn = lp;
+        effectOut = lp;
         break;
-      case 'compressor':
-        effect = keep(ctx.createDynamicsCompressor());
-        for (const [key, value] of Object.entries(p)) effect[key].value = value;
+      }
+      case 'highpass': {
+        const hp = keep(ctx.createBiquadFilter());
+        hp.type = 'highpass';
+        hp.frequency.value = Math.min(maxFreq, p.frequency);
+        hp.Q.value = p.q;
+        effectIn = hp;
+        effectOut = hp;
         break;
+      }
+      case 'compressor': {
+        const comp = keep(ctx.createDynamicsCompressor());
+        for (const [key, value] of Object.entries(p)) comp[key].value = value;
+        compressors.push(comp);
+        effectIn = comp;
+        effectOut = comp;
+        break;
+      }
+      case 'limiter': {
+        const lim = keep(ctx.createDynamicsCompressor());
+        lim.threshold.value = p.ceiling;
+        lim.knee.value = 0;
+        lim.ratio.value = 20;
+        lim.attack.value = 0.001;
+        lim.release.value = p.release;
+        compressors.push(lim);
+        effectIn = lim;
+        effectOut = lim;
+        break;
+      }
     }
 
-    output.connect(effect);
+    if (!effectIn || !effectOut) continue;
+    output.connect(effectIn);
     if (p.wet === undefined) {
-      output = effect;
+      output = effectOut;
     } else {
       const dry = keep(ctx.createGain());
       const wet = keep(ctx.createGain());
@@ -90,13 +248,20 @@ export function buildRack(ctx, chain, destination = ctx.destination) {
       dry.gain.value = 1 - p.wet;
       wet.gain.value = p.wet;
       output.connect(dry).connect(mix);
-      effect.connect(wet).connect(mix);
+      effectOut.connect(wet).connect(mix);
       output = mix;
     }
   }
   output.connect(destination);
   return {
     input,
+    getReductionDb() {
+      let minDb = 0;
+      for (const c of compressors) {
+        if (Number.isFinite(c.reduction) && c.reduction < minDb) minDb = c.reduction;
+      }
+      return minDb;
+    },
     dispose() {
       for (const oscillator of oscillators) {
         try { oscillator.stop(); } catch { /* ignore */ }

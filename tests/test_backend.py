@@ -19,7 +19,8 @@ TOOLS = {"project_list", "project_create", "project_read", "project_edit", "midi
          "midi_render", "pack_list", "pack_set", "pack_update_plan", "ace_flash_plan", "sfx_generate", "fx_chain_set",
          "backend_status", "backend_install", "backend_remove", "overtone_enhance", "ace_flash_render",
          "groova_render", "chord_progression_generate", "audio_meter",
-         "sample_prep", "automation_set", "arrangement_plan", "arrangement_apply", "arrangement_render", "audio_read"}
+         "sample_prep", "stem_split", "audio_import_chunk",
+         "automation_set", "arrangement_plan", "arrangement_apply", "arrangement_render", "audio_read"}
 
 
 def make_context(tmp_path):

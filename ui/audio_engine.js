@@ -61,8 +61,11 @@ export class DawAudioEngine {
     this.bpm = 128;
     this.step = 0;
     this.totalSteps = 64;
+    this.loopStartStep = 0;
+    this.loopEndStep = 0; // 0 = loop entire song (totalSteps)
     this.timer = null;
     this.onStep = null;
+    this._peakCache = new Map(); // `${audioRefId}:${bins}` -> Float32Array
 
     // Single AudioContext-clock transport origin (zero setTimeout drift)
     this._originAudioTime = 0;
@@ -475,9 +478,58 @@ export class DawAudioEngine {
   clearAudioBuffers() {
     this._cacheGen += 1;
     this.audioBuffers.clear();
+    this._peakCache.clear();
     this._audioCacheBytes = 0;
     this._protectedAudioIds.clear();
     this._inFlightLoads.clear();
+  }
+
+  getWaveformPeaks(audioRefId, numBins = 512) {
+    const entry = this.audioBuffers.get(audioRefId);
+    const buf = entry?.buffer;
+    if (!buf || !buf.length) return null;
+    const bins = Math.max(32, Math.min(2048, Math.round(numBins)));
+    const key = `${audioRefId}:${entry.sha256 || ''}:${bins}`;
+    const cached = this._peakCache.get(key);
+    if (cached) return cached;
+    const ch0 = buf.getChannelData(0);
+    const ch1 = buf.numberOfChannels > 1 ? buf.getChannelData(1) : ch0;
+    const out = new Float32Array(bins);
+    const n = buf.length;
+    const step = n / bins;
+    for (let i = 0; i < bins; i += 1) {
+      const s0 = Math.floor(i * step);
+      const s1 = Math.max(s0 + 1, Math.min(n, Math.floor((i + 1) * step)));
+      const stride = Math.max(1, Math.floor((s1 - s0) / 32));
+      let pk = 0;
+      for (let j = s0; j < s1; j += stride) {
+        const a = Math.abs(ch0[j]);
+        const b = Math.abs(ch1[j]);
+        const m = a > b ? a : b;
+        if (m > pk) pk = m;
+      }
+      out[i] = pk;
+    }
+    if (this._peakCache.size > 160) this._peakCache.clear();
+    this._peakCache.set(key, out);
+    return out;
+  }
+
+  getTrackReductionDb(trackId) {
+    const rack = this.racks.get(trackId);
+    return rack && typeof rack.getReductionDb === 'function' ? rack.getReductionDb() : 0;
+  }
+
+  setLoopRegion(startStep, endStep) {
+    const s = Math.max(0, Math.floor(Number(startStep) || 0));
+    const e = Math.max(0, Math.floor(Number(endStep) || 0));
+    if (e > s + 3) {
+      this.loopStartStep = s;
+      this.loopEndStep = e;
+    } else {
+      this.loopStartStep = 0;
+      this.loopEndStep = 0;
+    }
   }
 
   _evictAudioCacheIfNeeded(incomingBytes, protectedIds = null) {
@@ -1061,13 +1113,30 @@ export class DawAudioEngine {
     return (60 / Math.max(20, this.bpm) / 4) * 1000;
   }
 
+  _effectiveLoopBounds() {
+    const total = Math.max(1, this.totalSteps);
+    if (this.loop && this.loopEndStep > this.loopStartStep + 3 && this.loopStartStep < total) {
+      const s = Math.max(0, this.loopStartStep);
+      const e = Math.min(total, this.loopEndStep);
+      if (e > s + 3) return { start: s, end: e, len: e - s };
+    }
+    return { start: 0, end: total, len: total };
+  }
+
   getFractionalStep() {
     if (!this.playing || !this.ctx) return -1;
     const stepSec = this.getStepDurationMs() / 1000;
     const elapsedSteps = Math.max(0, (this.ctx.currentTime - this._originAudioTime) / stepSec);
     const total = Math.max(1, this.totalSteps);
     const raw = this._originStep + elapsedSteps;
-    if (this.loop) return raw % total;
+    if (this.loop) {
+      const { start, end, len } = this._effectiveLoopBounds();
+      if (raw >= start && this.loopEndStep > this.loopStartStep + 3) {
+        return start + (((raw - start) % len) + len) % len;
+      }
+      if (raw < end) return raw % total;
+      return start + (((raw - start) % len) + len) % len;
+    }
     return Math.min(total - 0.001, raw);
   }
 
@@ -1181,6 +1250,7 @@ export class DawAudioEngine {
     }
 
     // 2. Rolling lookahead schedule for MIDI notes, metronome & automation on exact AudioContext clock
+    const { start: mLoopS, end: mLoopE, len: mLoopLen } = this._effectiveLoopBounds();
     let guard = 0;
     while (guard < 64) {
       guard += 1;
@@ -1188,7 +1258,9 @@ export class DawAudioEngine {
       const evAudioTime = this._originAudioTime + deltaSteps * stepSec;
       if (evAudioTime > horizon) break;
       if (!this.loop && this._scheduledStep >= total) break;
-      const modStep = ((this._scheduledStep % total) + total) % total;
+      const modStep = (this.loop && this.loopEndStep > this.loopStartStep + 3 && this._scheduledStep >= mLoopS)
+        ? (mLoopS + (((this._scheduledStep - mLoopS) % mLoopLen) + mLoopLen) % mLoopLen)
+        : (((this._scheduledStep % total) + total) % total);
 
       // Skip firing stale missed steps if tab stalled > 150ms in background (keeps MIDI locked to audio!)
       if (evAudioTime >= now - 0.12) {
@@ -1212,31 +1284,39 @@ export class DawAudioEngine {
       this._scheduledStep += 1;
     }
 
-    // 3. Rolling lookahead schedule for Audio Clips (schedules ONLY clips entering next 250 ms!)
+    // 3. Rolling lookahead schedule for Audio Clips (supports custom Loop Region!)
     if (this._clipProvider) {
       const { clips, tracks } = this._clipProvider();
+      const { start: loopS, end: loopE } = this._effectiveLoopBounds();
+      const loopStartSec = loopS * stepSec;
+      const loopEndSec = loopE * stepSec;
+      const loopDurSec = Math.max(0.05, loopEndSec - loopStartSec);
       const targetElapsedSec = Math.max(0, horizon - this._originAudioTime);
       const targetTotalTimelineSec = this._originStep * stepSec + targetElapsedSec;
       let clipGuard = 0;
       while (clipGuard < 8) {
         clipGuard += 1;
-        const curAbsSec = this._clipLoopEpoch * songDurSec + this._clipCursorSec;
+        const curAbsSec = this._clipLoopEpoch === 0
+          ? this._clipCursorSec
+          : (loopEndSec + (this._clipLoopEpoch - 1) * loopDurSec + (this._clipCursorSec - loopStartSec));
         if (curAbsSec >= targetTotalTimelineSec) break;
-        const epochEndAbsSec = (this._clipLoopEpoch + 1) * songDurSec;
+        const epochEndAbsSec = this._clipLoopEpoch === 0
+          ? loopEndSec
+          : (loopEndSec + this._clipLoopEpoch * loopDurSec);
         const sliceEndAbsSec = Math.min(targetTotalTimelineSec, epochEndAbsSec);
         const winStart = this._clipCursorSec;
-        const winEnd = sliceEndAbsSec - this._clipLoopEpoch * songDurSec;
-        const epoch = this._clipLoopEpoch;
+        const winEnd = winStart + (sliceEndAbsSec - curAbsSec);
+        const absBaseOffset = curAbsSec - winStart;
         this._scheduleAudioWindow(clips, tracks, winStart, winEnd, (tlSec) => (
-          this._originAudioTime + (epoch * songDurSec + tlSec - this._originStep * stepSec)
+          this._originAudioTime + (absBaseOffset + tlSec - this._originStep * stepSec)
         ));
         if (sliceEndAbsSec >= epochEndAbsSec - 1e-9) {
           if (!this.loop) {
-            this._clipCursorSec = songDurSec;
+            this._clipCursorSec = loopEndSec;
             break;
           }
           this._clipLoopEpoch += 1;
-          this._clipCursorSec = 0;
+          this._clipCursorSec = loopStartSec;
         } else {
           this._clipCursorSec = winEnd;
         }

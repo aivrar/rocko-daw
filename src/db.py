@@ -36,6 +36,12 @@ CREATE TABLE IF NOT EXISTS daw_midi_uploads (
     data BLOB NOT NULL,
     PRIMARY KEY (project_id, track_id)
 );
+CREATE TABLE IF NOT EXISTS daw_audio_uploads (
+    project_id TEXT NOT NULL,
+    upload_id TEXT NOT NULL,
+    data BLOB NOT NULL,
+    PRIMARY KEY (project_id, upload_id)
+);
 """
 
 

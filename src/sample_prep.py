@@ -44,6 +44,17 @@ SYNTH_PRESETS = frozenset({
     "dark_drone",
     "noise_riser",
     "sub_impact",
+    "trap_808_sub",
+    "breakbeat_kit",
+    "house_clap_shaker",
+    "reese_bass",
+    "fm_pluck_arp",
+    "deep_sub_pulse",
+    "shimmer_pad",
+    "vinyl_foley_air",
+    "metallic_bell_hit",
+    "reverse_cymbal_swell",
+    "tape_stop_downer",
 })
 
 MAX_SAMPLE_BYTES = 64 * 1024 * 1024
@@ -405,6 +416,17 @@ def _synth_techno_loop(
         "dark_drone": "pad",
         "noise_riser": "riser",
         "sub_impact": "impact",
+        "trap_808_sub": "bass",
+        "breakbeat_kit": "perc",
+        "house_clap_shaker": "hats",
+        "reese_bass": "bass",
+        "fm_pluck_arp": "synth",
+        "deep_sub_pulse": "bass",
+        "shimmer_pad": "pad",
+        "vinyl_foley_air": "fx",
+        "metallic_bell_hit": "fx",
+        "reverse_cymbal_swell": "riser",
+        "tape_stop_downer": "fx",
     }
 
     if preset == "techno_kick_4x4":
@@ -752,7 +774,300 @@ def _synth_techno_loop(
         left = _apply_biquad(left, "lowpass", 2200.0, 0.8, sr)
         right = _apply_biquad(right, "lowpass", 2200.0, 0.8, sr)
 
+    elif preset == "trap_808_sub":
+        # Deep gliding 808 sub bass with punchy attack & subtle warm harmonic saturation
+        step_sec = beat_sec / 4.0
+        hits = ((0, 0, 1.8), (6, 0, 1.2), (10, 3, 1.4), (14, 1, 0.9), (16, 0, 1.8), (22, 4, 1.5), (26, 2, 1.2))
+        num_cycles = max(1, int(math.ceil(total_beats / 8.0)))
+        for cyc in range(num_cycles):
+            for st_idx, deg, dur_b in hits:
+                start = int(round((cyc * 32 + st_idx) * step_sec * sr))
+                if start >= n:
+                    continue
+                hlen = min(n - start, int(round(dur_b * beat_sec * sr)))
+                semi = scale_ivs[deg % len(scale_ivs)]
+                f_tgt = max(36.0, min(72.0, base_hz * (2.0 ** (semi / 12.0))))
+                ph = 0.0
+                for i in range(hlen):
+                    t = i / float(sr)
+                    f = f_tgt + 78.0 * math.exp(-t * 48.0)
+                    ph += 2.0 * math.pi * f / sr
+                    env = math.exp(-t * 1.9) * min(1.0, t / 0.002)
+                    sig = math.tanh((math.sin(ph) * 1.35 + math.sin(2.0 * ph) * 0.18) * env) * 0.82
+                    left[start + i] += sig
+                    right[start + i] += sig
+        left = _apply_biquad(left, "lowpass", 180.0, 0.8, sr)
+        right = _apply_biquad(right, "lowpass", 180.0, 0.8, sr)
+        left = _apply_biquad(left, "highpass", 28.0, 0.707, sr)
+        right = _apply_biquad(right, "highpass", 28.0, 0.707, sr)
+
+    elif preset == "breakbeat_kit":
+        # Syncopated crisp breakbeat kick + snappy snare + shuffled ghost hats
+        step_sec = beat_sec / 4.0
+        num_steps = int(math.ceil(total_beats * 4.0))
+        kick_steps = {0, 10}
+        snare_steps = {4, 12}
+        ghost_steps = {7, 9, 15}
+        for s in range(num_steps):
+            sub = s % 16
+            swing = (step_sec * 0.09) if (s % 2 == 1) else 0.0
+            start = int(round(s * step_sec * sr + swing * sr))
+            if start >= n:
+                continue
+            if sub in kick_steps:
+                hlen = min(n - start, int(round(0.24 * sr)))
+                ph = 0.0
+                for i in range(hlen):
+                    t = i / float(sr)
+                    ph += 2.0 * math.pi * (50.0 + 115.0 * math.exp(-t * 42.0)) / sr
+                    sig = math.tanh(math.sin(ph) * 1.3) * math.exp(-t * 13.0) * 0.82
+                    left[start + i] += sig
+                    right[start + i] += sig
+            if sub in snare_steps or sub in ghost_steps:
+                is_ghost = sub in ghost_steps
+                vel = 0.34 if is_ghost else 0.78
+                hlen = min(n - start, int(round((0.08 if is_ghost else 0.16) * sr)))
+                for i in range(hlen):
+                    t = i / float(sr)
+                    body = math.sin(2.0 * math.pi * (195.0 - 40.0 * t) * t) * math.exp(-t * 28.0) * 0.48
+                    snap = rng.uniform(-1.0, 1.0) * math.exp(-t * (45.0 if is_ghost else 22.0)) * 0.62
+                    sig = (body + snap) * vel
+                    left[start + i] += sig * 0.96
+                    right[start + i] += sig * 1.02
+            if s % 2 == 0 or sub in (3, 11):
+                hlen = min(n - start, int(round(0.04 * sr)))
+                for i in range(hlen):
+                    t = i / float(sr)
+                    hat = rng.uniform(-1.0, 1.0) * math.exp(-t * 85.0) * 0.24
+                    left[start + i] += hat * 0.85
+                    right[start + i] += hat * 1.05
+        left = _apply_biquad(left, "highpass", 35.0, 0.707, sr)
+        right = _apply_biquad(right, "highpass", 35.0, 0.707, sr)
+
+    elif preset == "house_clap_shaker":
+        # Crisp 909 clap on beats 2 & 4 + rolling swung 16th-note stereo shaker
+        step_sec = beat_sec / 4.0
+        num_steps = int(math.ceil(total_beats * 4.0))
+        for s in range(num_steps):
+            sub = s % 16
+            swing = (step_sec * 0.14) if (s % 2 == 1) else 0.0
+            start = int(round(s * step_sec * sr + swing * sr))
+            if start >= n:
+                continue
+            # Rolling shaker every 16th with organic accent pattern
+            sh_vel = 0.52 if (sub % 4 == 2) else (0.28 if (sub % 2 == 1) else 0.16)
+            sh_len = min(n - start, int(round(0.055 * sr)))
+            p_l = 0.82 if (s % 2 == 0) else 0.56
+            p_r = 0.56 if (s % 2 == 0) else 0.82
+            for i in range(sh_len):
+                t = i / float(sr)
+                env = min(1.0, t / 0.008) * math.exp(-t * 58.0)
+                sig = rng.uniform(-1.0, 1.0) * env * sh_vel
+                left[start + i] += sig * p_l
+                right[start + i] += sig * p_r
+            if sub in (4, 12):
+                cl_len = min(n - start, int(round(0.18 * sr)))
+                for i in range(cl_len):
+                    t = i / float(sr)
+                    burst = 1.0 if (t < 0.005 or (0.011 <= t < 0.016) or (0.022 <= t < 0.028)) else 0.52
+                    env = math.exp(-t * 20.0) * burst
+                    sig = rng.uniform(-1.0, 1.0) * env * 0.68
+                    left[start + i] += sig * 0.95
+                    right[start + i] += sig * 1.02
+        left = _apply_biquad(left, "highpass", 1100.0, 0.75, sr)
+        right = _apply_biquad(right, "highpass", 1100.0, 0.75, sr)
+
+    elif preset == "reese_bass":
+        # Dark detuned stereo Reese bass with slow phase movement & warm analog lowpass
+        f0 = max(41.0, min(65.0, base_hz))
+        ph_l1 = ph_l2 = ph_r1 = ph_r2 = 0.0
+        dur_s = max(1.0, total_beats * beat_sec)
+        for i in range(n):
+            t = i / float(sr)
+            lfo = 0.5 + 0.5 * math.sin(2.0 * math.pi * t / (dur_s * 0.5))
+            det = 0.006 + 0.004 * lfo
+            d1 = (f0 * (1.0 - det)) / sr
+            d2 = (f0 * (1.0 + det)) / sr
+            d3 = (f0 * (1.0 - det * 0.85)) / sr
+            d4 = (f0 * (1.0 + det * 1.15)) / sr
+            ph_l1 = (ph_l1 + d1) % 1.0
+            ph_l2 = (ph_l2 + d2) % 1.0
+            ph_r1 = (ph_r1 + d3) % 1.0
+            ph_r2 = (ph_r2 + d4) % 1.0
+            s_l = (2.0 * ph_l1 - 1.0 - _polyblep(ph_l1, d1)) + (2.0 * ph_l2 - 1.0 - _polyblep(ph_l2, d2))
+            s_r = (2.0 * ph_r1 - 1.0 - _polyblep(ph_r1, d3)) + (2.0 * ph_r2 - 1.0 - _polyblep(ph_r2, d4))
+            sub = math.sin(2.0 * math.pi * f0 * t) * 0.55
+            left[i] = math.tanh((s_l * 0.42 + sub) * 1.15) * 0.65
+            right[i] = math.tanh((s_r * 0.42 + sub) * 1.15) * 0.65
+        left = _apply_biquad(left, "lowpass", 420.0, 1.35, sr)
+        right = _apply_biquad(right, "lowpass", 440.0, 1.35, sr)
+        left = _apply_biquad(left, "highpass", 34.0, 0.707, sr)
+        right = _apply_biquad(right, "highpass", 34.0, 0.707, sr)
+
+    elif preset == "fm_pluck_arp":
+        # Clean glassy 2-operator FM mallet/pluck rhythmic pulse in key (minimal & spacious!)
+        step_sec = beat_sec / 4.0
+        num_steps = int(math.ceil(total_beats * 4.0))
+        pattern = (0, None, 4, None, None, 2, None, 0, None, 4, None, None, 5, None, 2, None)
+        for s in range(num_steps):
+            deg = pattern[s % len(pattern)]
+            if deg is None:
+                continue
+            start = int(round(s * step_sec * sr))
+            hlen = min(n - start, int(round(step_sec * 1.6 * sr)))
+            semi = scale_ivs[deg % len(scale_ivs)]
+            fc = mid_hz * (2.0 ** (semi / 12.0))
+            fm = fc * 2.0
+            pan_l = 0.75 if (s % 4 < 2) else 0.42
+            pan_r = 1.15 - pan_l
+            for i in range(hlen):
+                t = i / float(sr)
+                mod_idx = 2.6 * math.exp(-t * 22.0)
+                amp = math.exp(-t * 9.5) * min(1.0, t / 0.002) * 0.54
+                sig = math.sin(2.0 * math.pi * fc * t + mod_idx * math.sin(2.0 * math.pi * fm * t)) * amp
+                left[start + i] += sig * pan_l
+                right[start + i] += sig * pan_r
+        left = _apply_biquad(left, "highpass", 180.0, 0.707, sr)
+        right = _apply_biquad(right, "highpass", 180.0, 0.707, sr)
+
+    elif preset == "deep_sub_pulse":
+        # Tight offbeat club sub bass pulse (clears kick transient completely!)
+        f0 = max(39.0, min(55.0, base_hz))
+        ph = 0.0
+        for i in range(n):
+            t = i / float(sr)
+            bp = (t / beat_sec) % 1.0
+            env = 0.0 if bp < 0.25 else math.sin(math.pi * min(1.0, (bp - 0.25) / 0.70)) ** 1.3
+            ph += 2.0 * math.pi * f0 / sr
+            sig = math.tanh((math.sin(ph) * 0.85 + math.sin(2.0 * ph) * 0.16) * env * 1.2) * 0.64
+            left[i] = sig
+            right[i] = sig
+        left = _apply_biquad(left, "lowpass", 150.0, 0.707, sr)
+        right = _apply_biquad(right, "lowpass", 150.0, 0.707, sr)
+
+    elif preset == "shimmer_pad":
+        # Wide lush minor-9th atmospheric shimmer pad (HP > 240 Hz, ZERO low hum!)
+        chord_ratios = (1.0, 2.0 ** (3 / 12.0), 2.0 ** (7 / 12.0), 2.0 ** (10 / 12.0), 2.0 ** (14 / 12.0))
+        dur_s = max(1.0, total_beats * beat_sec)
+        for i in range(n):
+            t = i / float(sr)
+            swell = 0.55 + 0.45 * math.sin(2.0 * math.pi * t / dur_s - 0.5 * math.pi)
+            vl = vr = 0.0
+            for idx_c, r in enumerate(chord_ratios):
+                f = mid_hz * r
+                vl += math.sin(2.0 * math.pi * f * (1.0 - 0.002 * (idx_c - 2)) * t) * 0.16
+                vr += math.sin(2.0 * math.pi * f * (1.0 + 0.0022 * (idx_c - 2)) * t) * 0.16
+            left[i] = vl * swell * 0.72
+            right[i] = vr * (1.12 - 0.45 * swell) * 0.72
+        left = _apply_biquad(left, "highpass", 250.0, 0.707, sr)
+        right = _apply_biquad(right, "highpass", 250.0, 0.707, sr)
+        left = _apply_biquad(left, "lowpass", 3600.0, 0.8, sr)
+        right = _apply_biquad(right, "lowpass", 3600.0, 0.8, sr)
+
+    elif preset == "vinyl_foley_air":
+        # Warm analog vinyl hiss + subtle stochastic crackle & dark studio air
+        p_l = p_r = 0.0
+        for i in range(n):
+            p_l = p_l * 0.86 + rng.uniform(-1.0, 1.0) * 0.14
+            p_r = p_r * 0.86 + rng.uniform(-1.0, 1.0) * 0.14
+            pop = rng.uniform(0.35, 0.75) * (1.0 if rng.random() < 0.5 else -1.0) if rng.random() < 0.00055 else 0.0
+            left[i] = p_l * 0.34 + pop * 0.65
+            right[i] = p_r * 0.34 + (pop * 0.45 if rng.random() < 0.5 else 0.0)
+        left = _apply_biquad(left, "highpass", 420.0, 0.707, sr)
+        right = _apply_biquad(right, "highpass", 420.0, 0.707, sr)
+        left = _apply_biquad(left, "lowpass", 7500.0, 0.707, sr)
+        right = _apply_biquad(right, "lowpass", 7500.0, 0.707, sr)
+
+    elif preset == "metallic_bell_hit":
+        # Dark cavernous FM metallic bell/gong accent with long stereo shimmer decay
+        partials = ((1.0, 0.55, 1.2), (2.756, 0.32, 1.8), (5.404, 0.18, 2.9), (8.93, 0.10, 4.2))
+        f0 = mid_hz * 1.0
+        for i in range(n):
+            t = i / float(sr)
+            atk = min(1.0, t / 0.003)
+            vl = vr = 0.0
+            for ratio, amp, dec in partials:
+                vl += math.sin(2.0 * math.pi * f0 * ratio * t) * math.exp(-t * dec) * amp
+                vr += math.sin(2.0 * math.pi * f0 * ratio * 1.003 * t) * math.exp(-t * dec) * amp
+            left[i] = math.tanh(vl * atk * 1.1) * 0.72
+            right[i] = math.tanh(vr * atk * 1.1) * 0.72
+        left = _apply_biquad(left, "highpass", 220.0, 0.707, sr)
+        right = _apply_biquad(right, "highpass", 220.0, 0.707, sr)
+
+    elif preset == "reverse_cymbal_swell":
+        # Smooth metallic reverse crash cymbal sweeping tightly into the final beat
+        metal_freqs = (3120.0, 4490.0, 5810.0, 7340.0, 9120.0)
+        for i in range(n):
+            frac = i / float(max(1, n - 1))
+            t = i / float(sr)
+            tail_fade = 1.0 if i < n - int(0.012 * sr) else max(0.0, (n - 1 - i) / max(1.0, 0.012 * sr))
+            env = (frac ** 2.6) * tail_fade * 0.72
+            m = sum(1.0 if ((mf * t) % 1.0) < 0.5 else -1.0 for mf in metal_freqs) / len(metal_freqs)
+            left[i] = (rng.uniform(-1.0, 1.0) * 0.7 + m * 0.3) * env
+            right[i] = (rng.uniform(-1.0, 1.0) * 0.7 + m * 0.3) * env
+        left = _apply_biquad(left, "highpass", 2600.0, 0.75, sr)
+        right = _apply_biquad(right, "highpass", 2600.0, 0.75, sr)
+
+    elif preset == "tape_stop_downer":
+        # Classic analog reel-to-reel pitch-drop tape stop effect
+        ph1 = ph2 = 0.0
+        f_start = mid_hz * 1.5
+        for i in range(n):
+            frac = i / float(max(1, n - 1))
+            speed = max(0.02, (1.0 - frac) ** 2.2)
+            f1 = f_start * speed
+            f2 = f_start * 1.5 * speed
+            ph1 = (ph1 + f1 / sr) % 1.0
+            ph2 = (ph2 + f2 / sr) % 1.0
+            env = min(1.0, i / max(1.0, 0.01 * sr)) * (1.0 - frac ** 3.0) * 0.65
+            s1 = 2.0 * ph1 - 1.0 - _polyblep(ph1, f1 / sr)
+            s2 = 2.0 * ph2 - 1.0 - _polyblep(ph2, f2 / sr)
+            left[i] = (s1 * 0.6 + s2 * 0.4) * env
+            right[i] = (s1 * 0.55 + s2 * 0.45) * env
+        left = _apply_biquad(left, "lowpass", 2800.0, 0.9, sr)
+        right = _apply_biquad(right, "lowpass", 2800.0, 0.9, sr)
+
     return left, right, role_map[preset]
+
+
+def compute_waveform_peaks(left: list[float], right: list[float], num_bins: int = 128) -> list[int]:
+    """Compute a compact quantized [0..100] peak envelope for instant DAW clip waveforms."""
+    n = min(len(left), len(right))
+    if n <= 0 or num_bins <= 0:
+        return []
+    bins = min(num_bins, n)
+    if _np is not None:
+        arr_l = _np.abs(_np.asarray(left[:n], dtype=_np.float64))
+        arr_r = _np.abs(_np.asarray(right[:n], dtype=_np.float64))
+        mono_pk = _np.maximum(arr_l, arr_r)
+        edges = _np.linspace(0, n, bins + 1, dtype=_np.int64)
+        out = []
+        for i in range(bins):
+            seg = mono_pk[edges[i] : max(edges[i] + 1, edges[i + 1])]
+            pk = float(seg.max()) if seg.size else 0.0
+            out.append(max(0, min(100, int(round(pk * 100.0)))))
+        return out
+    step = n / float(bins)
+    out = []
+    for i in range(bins):
+        s0 = int(i * step)
+        s1 = max(s0 + 1, min(n, int((i + 1) * step)))
+        pk = 0.0
+        for j in range(s0, s1):
+            v = abs(left[j])
+            vr = abs(right[j])
+            if vr > v:
+                v = vr
+            if v > pk:
+                pk = v
+        out.append(max(0, min(100, int(round(pk * 100.0)))))
+    return out
+
+
+def compute_wav_peaks(path: Path, num_bins: int = 128) -> list[int]:
+    """Read a WAV and compute its compact [0..100] peak envelope."""
+    left, right, _ = read_wav_stereo_float(path)
+    return compute_waveform_peaks(left, right, num_bins=num_bins)
 
 
 def prepare_sample(
@@ -1009,6 +1324,7 @@ def prepare_sample(
     rel_out = final_path.relative_to(app_dir).as_posix()
 
     actual_bars = round((wav_info["frames"] / float(sr)) / (4.0 * 60.0 / bpm), 4)
+    peaks = compute_waveform_peaks(left, right, num_bins=128)
     aref_id = "aref-" + uuid.uuid4().hex[:10]
     aref_rec = {
         "id": aref_id,
@@ -1023,6 +1339,7 @@ def prepare_sample(
         "channels": wav_info["channels"],
         "sample_width": wav_info["sample_width"],
         "duration_s": wav_info["duration_s"],
+        "peaks": peaks,
         "dsp_applied": dsp_applied,
     }
     if source_aref_id:
@@ -1124,3 +1441,258 @@ def prepare_sample(
         res["clip_id"] = place_clip_id
         res["track_id"] = place_track_id
     return res
+
+
+def _zero_phase_lowpass_145(samples: list[float], sr: int) -> list[float]:
+    """Forward-backward 2nd-order Butterworth LP at 145 Hz (zero phase, pure stdlib fallback)."""
+    try:
+        from scipy.signal import butter, sosfiltfilt  # type: ignore
+        if _np is not None:
+            sos = butter(4, 145.0, btype="lowpass", fs=sr, output="sos")
+            return sosfiltfilt(sos, _np.asarray(samples, dtype=_np.float64)).tolist()
+    except Exception:
+        pass
+    fwd = _apply_biquad(samples, "lowpass", 145.0, 0.7071, sr)
+    fwd.reverse()
+    bwd = _apply_biquad(fwd, "lowpass", 145.0, 0.7071, sr)
+    bwd.reverse()
+    return bwd
+
+
+def _split_midhi_perc_harm(mid_l: list[float], mid_r: list[float], sr: int) -> tuple[list[float], list[float], list[float], list[float]]:
+    """Exact additive split of mid/high stereo audio into (perc_l, perc_r, harm_l, harm_r)."""
+    n = len(mid_l)
+    try:
+        import librosa  # type: ignore
+        if _np is not None and n >= 2048:
+            out_pl = []
+            out_pr = []
+            for ch_arr, dst in ((mid_l, out_pl), (mid_r, out_pr)):
+                vec = _np.asarray(ch_arr, dtype=_np.float32)
+                stft = librosa.stft(vec, n_fft=2048, hop_length=512)
+                _, mask_p = librosa.decompose.hpss(_np.abs(stft), margin=2.2, mask=True)
+                p_sig = librosa.istft(stft * mask_p, hop_length=512, length=n).astype(_np.float64)
+                dst.extend(p_sig.tolist())
+            harm_l = [mid_l[i] - out_pl[i] for i in range(n)]
+            harm_r = [mid_r[i] - out_pr[i] for i in range(n)]
+            return out_pl, out_pr, harm_l, harm_r
+    except Exception:
+        pass
+    # Pure-stdlib transient/percussive vs sustained/harmonic exact additive fallback
+    # Fast vs slow RMS envelope ratio isolates sharp percussive transients while harm = mid - perc!
+    a_fast = math.exp(-1.0 / max(1.0, 0.004 * sr))
+    a_slow = math.exp(-1.0 / max(1.0, 0.060 * sr))
+    ef = es = 0.0
+    perc_l = [0.0] * n
+    perc_r = [0.0] * n
+    harm_l = [0.0] * n
+    harm_r = [0.0] * n
+    for i in range(n):
+        e = 0.5 * (mid_l[i] * mid_l[i] + mid_r[i] * mid_r[i])
+        ef = a_fast * ef + (1.0 - a_fast) * e
+        es = a_slow * es + (1.0 - a_slow) * e
+        ratio = ef / (ef + es + 1e-12)
+        p_w = max(0.0, min(1.0, (ratio - 0.38) * 2.2))
+        pl = mid_l[i] * p_w
+        pr = mid_r[i] * p_w
+        perc_l[i] = pl
+        perc_r[i] = pr
+        harm_l[i] = mid_l[i] - pl
+        harm_r[i] = mid_r[i] - pr
+    return perc_l, perc_r, harm_l, harm_r
+
+
+def split_audio_to_stems(
+    con: sqlite3.Connection,
+    project: dict[str, Any],
+    args: dict[str, Any],
+    app_dir: Path,
+) -> dict[str, Any]:
+    """Exact additive 3-stem separation (Sub/Kick + Drums/Perc + Harmonic/Synth) placed onto DAW tracks."""
+    pid = str(project["id"])
+    proj_bpm = int(project["bpm"])
+    bpm = args.get("bpm", proj_bpm)
+    if isinstance(bpm, bool) or not isinstance(bpm, int) or not (20 <= bpm <= 320):
+        raise SamplePrepError("sample.bad_field", "bpm must be an integer 20..320")
+
+    source_aref_id = str(args.get("audio_ref_id") or "").strip() or None
+    source_rel = str(args.get("relative_path") or "").strip() or None
+    if bool(source_aref_id) == bool(source_rel):
+        raise SamplePrepError("sample.bad_field", "Provide exactly one of audio_ref_id or relative_path")
+
+    src_name = "Audio"
+    if source_aref_id:
+        row = con.execute(
+            "SELECT record_json FROM daw_records WHERE project_id=? AND section='audio_refs' AND id=?",
+            (pid, source_aref_id),
+        ).fetchone()
+        if row is None:
+            raise SamplePrepError("sample.not_found", f"audio_ref {source_aref_id!r} not found")
+        aref = json.loads(row[0])
+        source_rel = str(aref.get("relative_path") or "").strip()
+        src_name = str(aref.get("name") or source_aref_id)[:40]
+    src_path = _checked_data_file(app_dir, source_rel or "")
+    if not source_aref_id:
+        src_name = src_path.stem[:40]
+
+    start_tick = args.get("start_tick", 0)
+    if isinstance(start_tick, bool) or not isinstance(start_tick, int) or not (0 <= start_tick <= 48_000_000):
+        raise SamplePrepError("sample.bad_field", "start_tick must be a non-negative integer")
+    place_on_tracks = args.get("place_on_tracks", True)
+    if not isinstance(place_on_tracks, bool):
+        raise SamplePrepError("sample.bad_field", "place_on_tracks must be boolean")
+
+    left, right, sr = read_wav_stereo_float(src_path)
+    sub_l = _zero_phase_lowpass_145(left, sr)
+    sub_r = _zero_phase_lowpass_145(right, sr)
+    mid_l = [left[i] - sub_l[i] for i in range(len(left))]
+    mid_r = [right[i] - sub_r[i] for i in range(len(right))]
+    perc_l, perc_r, harm_l, harm_r = _split_midhi_perc_harm(mid_l, mid_r, sr)
+
+    proj_key = hashlib.sha256(pid.encode("utf-8")).hexdigest()[:16]
+    stems_dir = app_dir / "data" / "outputs" / "stems" / proj_key
+    if _is_symlink_or_junction(app_dir / "data"):
+        raise SamplePrepError("sample.symlink_forbidden", "data directory must not be a symlink")
+
+    stem_specs = [
+        ("sub_kick", "Sub & Kick (<=145Hz)", "kick", "#f43f5e", sub_l, sub_r),
+        ("drums_perc", "Drums & Perc", "perc", "#f59e0b", perc_l, perc_r),
+        ("harmonic_synth", "Harmonic & Synth", "synth", "#22d3ee", harm_l, harm_r),
+    ]
+
+    staged_files: list[tuple[Path, Path, dict[str, Any], str, str, str]] = []
+    published_new: list[tuple[Path, str]] = []
+    try:
+        for slug_k, label, role, color, sl, srr in stem_specs:
+            safe_base = re.sub(r"[^A-Za-z0-9._-]+", "_", f"{src_name}_{slug_k}").strip("._-") or slug_k
+            staged = stems_dir / f".stage-{safe_base}-{uuid.uuid4().hex[:8]}.wav"
+            info = write_wav_stereo_pcm16(staged, sl, srr, sr)
+            final_p = stems_dir / f"{safe_base}-{info['sha256'][:12]}.wav"
+            rel_out = final_p.relative_to(app_dir).as_posix()
+            actual_bars = round((info["frames"] / float(sr)) / (4.0 * 60.0 / bpm), 4)
+            peaks = compute_waveform_peaks(sl, srr, num_bins=128)
+            aref_id = f"aref-stem-{uuid.uuid4().hex[:10]}"
+            aref_rec = {
+                "id": aref_id,
+                "name": f"{src_name} · {label}",
+                "role": role,
+                "bpm": bpm,
+                "bars": actual_bars,
+                "relative_path": rel_out,
+                "sha256": info["sha256"],
+                "bytes": info["bytes"],
+                "sample_rate": info["sample_rate"],
+                "channels": info["channels"],
+                "sample_width": info["sample_width"],
+                "duration_s": info["duration_s"],
+                "peaks": peaks,
+                "dsp_applied": [f"stem_split:{slug_k}"],
+            }
+            if source_aref_id:
+                aref_rec["source_audio_ref_id"] = source_aref_id
+            staged_files.append((staged, final_p, aref_rec, slug_k, label, color))
+
+        out_stems: list[dict[str, Any]] = []
+        with db.tx(con):
+            row = con.execute("SELECT revision FROM daw_projects WHERE id=?", (pid,)).fetchone()
+            if row is None:
+                raise SamplePrepError("sample.not_found", f"Project {pid!r} not found")
+            new_rev = int(row[0]) + 1
+            now = time.time_ns()
+            tr_count = con.execute(
+                "SELECT COUNT(*) FROM daw_records WHERE project_id=? AND section='tracks'", (pid,)
+            ).fetchone()[0]
+
+            for idx_s, (staged, final_p, aref_rec, slug_k, label, color) in enumerate(staged_files):
+                existed = final_p.exists()
+                con.execute(
+                    "INSERT OR REPLACE INTO daw_records (project_id, section, id, record_json) VALUES (?,?,?,?)",
+                    (pid, "audio_refs", aref_rec["id"], json.dumps(aref_rec, separators=(",", ":"))),
+                )
+                track_id = None
+                clip_id = None
+                if place_on_tracks:
+                    track_id = f"t-stem-{slug_k}"
+                    has_tr = con.execute(
+                        "SELECT 1 FROM daw_records WHERE project_id=? AND section='tracks' AND id=?",
+                        (pid, track_id),
+                    ).fetchone()
+                    if not has_tr:
+                        tr_rec = {
+                            "id": track_id,
+                            "name": label,
+                            "kind": "audio",
+                            "voice": "drums" if slug_k != "harmonic_synth" else "synth",
+                            "role": aref_rec["role"],
+                            "color": color,
+                            "order": int(tr_count) + idx_s,
+                            "gain": 1.0,
+                            "pan": 0.0,
+                            "mute": False,
+                            "solo": False,
+                        }
+                        con.execute(
+                            "INSERT INTO daw_records (project_id, section, id, record_json) VALUES (?,?,?,?)",
+                            (pid, "tracks", track_id, json.dumps(tr_rec, separators=(",", ":"))),
+                        )
+                    clip_id = f"clip-stem-{uuid.uuid4().hex[:10]}"
+                    clip_len = max(120, int(round(aref_rec["bars"] * 4 * PPQ)))
+                    clip_rec = {
+                        "id": clip_id,
+                        "track_id": track_id,
+                        "kind": "audio",
+                        "name": aref_rec["name"],
+                        "audio_ref_id": aref_rec["id"],
+                        "start_tick": start_tick,
+                        "length_ticks": clip_len,
+                        "loop_enabled": False,
+                        "gain_db": 0.0,
+                        "fade_in_ticks": 0,
+                        "fade_out_ticks": 0,
+                    }
+                    con.execute(
+                        "INSERT INTO daw_records (project_id, section, id, record_json) VALUES (?,?,?,?)",
+                        (pid, "clips", clip_id, json.dumps(clip_rec, separators=(",", ":"))),
+                    )
+                if not existed:
+                    staged.replace(final_p)
+                    published_new.append((final_p, aref_rec["relative_path"]))
+                else:
+                    staged.unlink(missing_ok=True)
+                out_stems.append({
+                    "stem": slug_k,
+                    "audio_ref_id": aref_rec["id"],
+                    "relative_path": aref_rec["relative_path"],
+                    "duration_s": aref_rec["duration_s"],
+                    "bars": aref_rec["bars"],
+                    "track_id": track_id,
+                    "clip_id": clip_id,
+                })
+
+            con.execute(
+                "UPDATE daw_projects SET revision=?, updated_at_ns=? WHERE id=?",
+                (new_rev, now, pid),
+            )
+            db.bump(con, "stem_split", now)
+    except BaseException:
+        for staged, *_ in staged_files:
+            staged.unlink(missing_ok=True)
+        for final_p, rel_out in published_new:
+            try:
+                with db.tx(con):
+                    still_ref = any(
+                        json.loads(r[0]).get("relative_path") == rel_out
+                        for r in con.execute("SELECT record_json FROM daw_records WHERE section='audio_refs'").fetchall()
+                    )
+                    if not still_ref:
+                        final_p.unlink(missing_ok=True)
+            except Exception:
+                pass
+        raise
+
+    return {
+        "project_id": pid,
+        "revision": new_rev,
+        "source_name": src_name,
+        "stems": out_stems,
+    }

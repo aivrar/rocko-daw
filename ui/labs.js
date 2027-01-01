@@ -1,4 +1,4 @@
-import { EFFECTS } from './fx_rack.js';
+import { EFFECTS, FX_LABELS } from './fx_rack.js';
 
 const SOUNDFONT_OPTIONS = [
   ['generaluser_gs', 'GeneralUser GS (32 MB · Permissive)'],
@@ -90,7 +90,7 @@ export function wireLabs({ getProject, getTrack, api, reload, insertChordEvents,
   for (const type of Object.keys(EFFECTS)) {
     const option = document.createElement('option');
     option.value = type;
-    option.textContent = type;
+    option.textContent = FX_LABELS[type] ? `${FX_LABELS[type]} (${type})` : type;
     fxType.append(option);
   }
 
@@ -101,9 +101,21 @@ export function wireLabs({ getProject, getTrack, api, reload, insertChordEvents,
     $('save-fx').disabled = !target;
     for (const [index, effect] of chain.entries()) {
       const block = document.createElement('fieldset');
-      block.className = 'rack-entry';
+      block.className = 'rack-entry' + (effect.enabled === false ? ' fx-bypassed' : '');
       const title = document.createElement('legend');
-      title.textContent = effect.type;
+      title.textContent = `${String.fromCharCode(65 + index)} · ${FX_LABELS[effect.type] || effect.type}`;
+      const bypassRow = document.createElement('label');
+      bypassRow.className = 'inline-check';
+      const bypassCb = document.createElement('input');
+      bypassCb.type = 'checkbox';
+      bypassCb.checked = effect.enabled !== false;
+      bypassCb.addEventListener('change', () => {
+        effect.enabled = bypassCb.checked;
+        block.classList.toggle('fx-bypassed', !effect.enabled);
+      });
+      const bypassLbl = document.createElement('span');
+      bypassLbl.textContent = 'Insert Active (uncheck to Bypass)';
+      bypassRow.append(bypassCb, bypassLbl);
       const fields = document.createElement('div');
       fields.className = 'lab-fields';
       for (const [key, [fallback, min, max, step, label]] of Object.entries(EFFECTS[effect.type])) {
@@ -136,7 +148,7 @@ export function wireLabs({ getProject, getTrack, api, reload, insertChordEvents,
         });
         buttons.append(button);
       }
-      block.append(title, fields, buttons);
+      block.append(title, bypassRow, fields, buttons);
       list.append(block);
     }
   }
@@ -151,7 +163,7 @@ export function wireLabs({ getProject, getTrack, api, reload, insertChordEvents,
     } : null;
     const saved = Array.isArray(track?.fx_chain) ? track.fx_chain : [];
     chain = saved.filter(({ type }) => Object.hasOwn(EFFECTS, type))
-      .map(({ type, params }) => ({ type, params: { ...params } }));
+      .map(({ type, params, enabled }) => ({ type, params: { ...params }, enabled: enabled !== false }));
     $('fx-track').textContent = track?.name || 'Select a track first.';
     fxStatus.textContent = '';
     renderRack();
@@ -166,7 +178,7 @@ export function wireLabs({ getProject, getTrack, api, reload, insertChordEvents,
     if (chain.length >= 6 || !fxForm.reportValidity()) return;
     const type = fxType.value;
     const params = Object.fromEntries(Object.entries(EFFECTS[type]).map(([key, [value]]) => [key, value]));
-    chain.push({ type, params });
+    chain.push({ type, params, enabled: true });
     renderRack();
   });
   fxForm.addEventListener('submit', async (event) => {

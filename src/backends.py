@@ -897,12 +897,34 @@ def _ace_candidate_urls(app_dir: Path) -> list[str]:
     return deduped
 
 
+def _detect_local_omni_ace_step(state_root: Path) -> tuple[str, str]:
+    """Detect Agent Rocko's installed Omni ACE-Step 1.5 GPU runtime (read-only, off C:)."""
+    try:
+        sel_file = state_root / "components" / "runtime" / ".python-env" / "selected.json"
+        omni_srv = Path("/opt/app/engines/omni/server/ace_step_loaders.py")
+        ckpt_dir = state_root / "models" / "ace_step" / "checkpoints"
+        if not (sel_file.is_file() and omni_srv.is_file() and ckpt_dir.is_dir()):
+            return "", ""
+        sel = json.loads(sel_file.read_text(encoding="utf-8"))
+        env_id = str(sel.get("environment") or "").strip()
+        if not env_id or "/" in env_id or "\\" in env_id or ".." in env_id:
+            return "", ""
+        py_bin = state_root / "components" / "runtime" / ".python-env" / env_id / "bin" / "python"
+        if not py_bin.is_file() or is_c_drive_path(py_bin):
+            return "", ""
+        return str(py_bin), str(omni_srv.parent)
+    except Exception:
+        return "", ""
+
+
 def detect_ace_step(app_dir: Path, *, probe_network: bool = True) -> dict:
     app_root = app_dir.resolve()
+    state_root = resolve_state_root(app_root)
     ace_dir = app_root / "data" / "runtime" / "ace_step"
     receipt = _read_json_receipt(ace_dir / "install.json")
     rt_cli = ace_flash.detect_runtime(app_root)
     cli_bin = str(rt_cli.get("binary") or "")
+    omni_py, omni_srv_dir = _detect_local_omni_ace_step(state_root)
 
     live_url = ""
     probe_note = ""
@@ -923,17 +945,21 @@ def detect_ace_step(app_dir: Path, *, probe_network: bool = True) -> dict:
         source = "local_service"
     elif cli_bin:
         source = "app_runtime" if rt_cli.get("source") == "app_runtime" else "system_path"
+    elif omni_py:
+        source = "core_pack"
     elif managed:
         source = "app_runtime"
     else:
         source = "none"
 
-    ready = bool(live_url or cli_bin)
+    ready = bool(live_url or cli_bin or omni_py)
     installed = bool(ready or managed)
     if live_url:
         details = f"Native ACE-Step local service live ({probe_note})."
     elif cli_bin:
         details = f"Local acemusic CLI ready ({cli_bin})."
+    elif omni_py:
+        details = f"ACE-Step 1.5 + 5Hz LM ready via Agent Rocko Omni local GPU runtime ({omni_srv_dir})."
     elif managed:
         details = (
             f"Bridge configured for {primary_url}, but no ACE-Step service is currently running ({probe_note}). "
@@ -955,7 +981,7 @@ def detect_ace_step(app_dir: Path, *, probe_network: bool = True) -> dict:
         "source": source,
         "managed": managed,
         "install_dir": str(ace_dir),
-        "binary_path": cli_bin,
+        "binary_path": cli_bin or omni_py,
         "soundfont_path": "",
         "service_url": live_url or primary_url,
         "version": "1.5" if ready else "",
@@ -1956,6 +1982,62 @@ def ace_flash_render(con: sqlite3.Connection, project: dict, args: dict, app_dir
                 source_used = "acemusic_cli"
                 endpoint_used = cli_bin
 
+        # 3. Fall back to Agent Rocko's installed Omni local GPU ACE-Step 1.5 runtime
+        if not source_used:
+            omni_py, omni_srv_dir = _detect_local_omni_ace_step(resolve_state_root(app_root))
+            if omni_py and omni_srv_dir:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise BackendError("ace_step.timeout", f"ACE-Step render timed out after {timeout_s}s")
+                runner_py = tmp_dir / f"ace-omni-run-{os.getpid()}-{time.time_ns()}.py"
+                req_json = tmp_dir / f"ace-omni-req-{os.getpid()}-{time.time_ns()}.json"
+                runner_code = (
+                    "import base64, json, os, sys\n"
+                    "from pathlib import Path\n"
+                    "sys.path.insert(0, sys.argv[1])\n"
+                    "import ace_step_loaders as asl, config\n"
+                    "cfg = json.loads(Path(sys.argv[2]).read_text(encoding='utf-8'))\n"
+                    "st = asl._AceStepState()\n"
+                    "asl.load_model(st, 'ace-1.5', bf16=True, cpu_offload=False)\n"
+                    "lm_id = next((c for c in ('ace-lm-1.7b','ace-lm-4b','ace-lm-0.6b') if config.ace_step_lm_available_path(c)), None)\n"
+                    "if lm_id: asl.load_lm(st, lm_id, lm_device='cuda:0')\n"
+                    "req = {'prompt': cfg['prompt'], 'lyrics': cfg.get('lyrics') or '[Instrumental]', "
+                    "'duration_s': float(cfg['duration_s']), 'bpm': int(cfg['bpm']), 'timesignature': '4', "
+                    "'steps': 8, 'cfg': 4.0, 'thinking': bool(lm_id), 'use_cot_metas': False, 'use_cot_caption': False, 'use_cot_language': False}\n"
+                    "if cfg.get('seed') is not None: req['seed'] = int(cfg['seed'])\n"
+                    "res = asl.infer_generate(st, req)\n"
+                    "Path(sys.argv[3]).write_bytes(base64.b64decode(res['audio_base64']))\n"
+                )
+                try:
+                    runner_py.write_text(runner_code, encoding="utf-8")
+                    req_json.write_text(
+                        json.dumps({"prompt": prompt, "lyrics": lyrics, "duration_s": duration, "bpm": bpm, "seed": seed}),
+                        encoding="utf-8",
+                    )
+                    gpu_env = dict(env)
+                    gpu_env.setdefault("CUDA_VISIBLE_DEVICES", "0")
+                    proc = subprocess.run(
+                        [omni_py, str(runner_py), omni_srv_dir, str(req_json), str(staging)],
+                        env=gpu_env,
+                        capture_output=True,
+                        text=True,
+                        timeout=max(1.0, remaining),
+                        check=False,
+                    )
+                except subprocess.TimeoutExpired:
+                    raise BackendError("ace_step.timeout", f"ACE-Step local GPU render timed out after {timeout_s}s") from None
+                finally:
+                    runner_py.unlink(missing_ok=True)
+                    req_json.unlink(missing_ok=True)
+                if proc.returncode != 0 or not staging.is_file():
+                    msg = (proc.stderr or proc.stdout).strip()[-240:]
+                    raise BackendError(
+                        "ace_step.render_failed",
+                        f"ACE-Step local GPU failed (exit={proc.returncode}): {msg or 'no WAV produced'}",
+                    )
+                source_used = "core_pack"
+                endpoint_used = omni_py
+
         if not source_used:
             raise BackendError(
                 "runtime_unavailable",
@@ -2040,6 +2122,11 @@ def ace_flash_render(con: sqlite3.Connection, project: dict, args: dict, app_dir
             "source": source_used,
             "endpoint": endpoint_used,
         }
+        try:
+            import sample_prep as _sp
+            aref_rec["peaks"] = _sp.compute_wav_peaks(out_path, num_bins=128)
+        except Exception:
+            pass
         if seed is not None:
             aref_rec["seed"] = seed
         con.execute(

@@ -4,7 +4,6 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
-import re
 import sys
 from tempfile import TemporaryDirectory
 import unittest
@@ -154,7 +153,7 @@ class Wave10DawFixesTests(unittest.TestCase):
         self.assertNotRegex(html, r"\bstyle\s*=")
         self.assertNotRegex(html, r"\bon[a-z]+\s*=")
         manifest = json.loads((ROOT / "rocko-app.json").read_text(encoding="utf-8"))
-        self.assertEqual(manifest["version"], "0.5.0")
+        self.assertEqual(manifest["version"], "1.0.0")
 
 
 if __name__ == "__main__":

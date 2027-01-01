@@ -236,3 +236,27 @@ def validate_clip_record(clip: dict[str, Any]) -> dict[str, Any]:
     if "lp_hz" in out and out["lp_hz"] is not None:
         out["lp_hz"] = round(_finite_number(out["lp_hz"], "clip.lp_hz", 20.0, 20000.0), 2)
     return out
+
+
+MARKER_KINDS = frozenset({"section", "chord", "cue"})
+
+
+def validate_marker_record(marker: dict[str, Any], *, marker_id: str | None = None) -> dict[str, Any]:
+    """Validate a timeline marker or chord flag record."""
+    if not isinstance(marker, dict):
+        raise ValueError("marker record must be an object")
+    rid = str(marker_id if marker_id is not None else marker.get("id") or "").strip()
+    if not (1 <= len(rid) <= 80):
+        raise ValueError("marker.id must be 1..80 characters")
+    name = str(marker.get("name") or "").strip()[:64]
+    if not name:
+        raise ValueError("marker.name is required")
+    tick = _bounded_int(marker.get("tick", 0), "marker.tick", 0, MAX_TIMELINE_TICK)
+    kind = str(marker.get("kind") or "section").strip().lower()
+    if kind not in MARKER_KINDS:
+        raise ValueError(f"marker.kind must be one of {sorted(MARKER_KINDS)}")
+    out = {"id": rid, "tick": tick, "name": name, "kind": kind}
+    color = str(marker.get("color") or "").strip()[:24]
+    if color:
+        out["color"] = color
+    return out
