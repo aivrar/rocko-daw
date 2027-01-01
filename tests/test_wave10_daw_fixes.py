@@ -151,7 +151,7 @@ class Wave10DawFixesTests(unittest.TestCase):
             self.assertFalse(backends.is_c_drive_path(env[key]), key)
             self.assertTrue(Path(env[key]).is_relative_to(self.app / "data"), key)
 
-    def test_strict_csp_meta_and_version_120(self):
+    def test_strict_csp_meta_and_version_130(self):
         html = (ROOT / "ui" / "index.html").read_text(encoding="utf-8")
         self.assertIn('http-equiv="Content-Security-Policy"', html)
         self.assertIn("default-src 'none'", html)
@@ -162,7 +162,7 @@ class Wave10DawFixesTests(unittest.TestCase):
         self.assertNotRegex(html, r"\bstyle\s*=")
         self.assertNotRegex(html, r"\bon[a-z]+\s*=")
         manifest = json.loads((ROOT / "rocko-app.json").read_text(encoding="utf-8"))
-        self.assertEqual(manifest["version"], "1.2.0")
+        self.assertEqual(manifest["version"], "1.3.0")
 
 
 if __name__ == "__main__":
