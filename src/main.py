@@ -3,7 +3,8 @@ from __future__ import annotations
 
 import base64
 from collections import OrderedDict
-from functools import lru_cache
+from functools import lru_cache, partial
+from graphlib import CycleError, TopologicalSorter
 import hashlib
 import json
 from pathlib import Path
@@ -25,6 +26,7 @@ import audio_meter as am  # noqa: E402
 import automation as auto_mod  # noqa: E402
 import backends  # noqa: E402
 import midi_io  # noqa: E402
+import midi_tools  # noqa: E402
 import midi_render as mr  # noqa: E402
 import music_theory as mt  # noqa: E402
 import fx  # noqa: E402
@@ -38,7 +40,7 @@ AUDIO_READ_MAX_CHUNK = 25500
 MAX_AUDIO_IMPORT_BYTES = 96 * 1024 * 1024
 WRITES = frozenset({
     "project_create", "project_edit", "clip_action", "midi_import", "midi_render", "pack_set",
-    "sfx_generate", "fx_chain_set",
+    "sfx_generate", "fx_chain_set", "track_action", "midi_transform",
     "backend_install", "backend_remove", "overtone_enhance", "ace_flash_render", "groova_render",
     "sample_prep", "stem_split", "audio_import_chunk", "automation_set", "arrangement_apply", "arrangement_render",
 })
@@ -221,13 +223,74 @@ def project_read(con: sqlite3.Connection, a: dict) -> dict:
         return result
 
 
+def _tracks_by_id(con, pid):
+    rows = con.execute(
+        "SELECT id, record_json FROM daw_records WHERE project_id=? AND section='tracks' ORDER BY id", (pid,)
+    )
+    return {tid: json.loads(raw) for tid, raw in rows}
+
+
+def _validate_track_record(rec):
+    if rec.get("kind", "midi") not in ("midi", "audio", "bus", "aux", "sampler"):
+        raise DawError("daw.bad_field", "Unknown track kind")
+    for key, low, high in (("gain", 0, 4), ("pan", -1, 1)):
+        value = rec.get(key, 0)
+        if type(value) not in (int, float) or not low <= value <= high:
+            raise DawError("daw.bad_field", f"Track {key} must be a finite number in {low}..{high}")
+    for key in ("output_bus_id", "sidechain_source_track_id", "frozen_audio_ref_id"):
+        if key in rec and not isinstance(rec[key], str):
+            raise DawError("daw.bad_field", f"{key} must be a string")
+    if "frozen" in rec and type(rec["frozen"]) is not bool:
+        raise DawError("daw.bad_field", "frozen must be a boolean")
+    sends = rec.get("sends", [])
+    if not isinstance(sends, list) or len(sends) > 8:
+        raise DawError("daw.bad_field", "sends must be a list of at most eight sends")
+    for send in sends:
+        if (not isinstance(send, dict) or send.keys() != {"bus_id", "level", "pre_fader"}
+                or not isinstance(send["bus_id"], str) or not send["bus_id"].strip()
+                or type(send["level"]) not in (int, float) or not 0 <= send["level"] <= 1.5
+                or type(send["pre_fader"]) is not bool):
+            raise DawError("daw.bad_field", "Each send requires bus_id, level 0..1.5 and boolean pre_fader")
+
+
+def _detect_routing_cycle(tracks_by_id):
+    """A bus depends on its inputs. A sidechain receiver depends on its source."""
+    graph = TopologicalSorter()
+    for tid, track in tracks_by_id.items():
+        if track.get("output_bus_id"):
+            graph.add(track["output_bus_id"], tid)
+        for send in track.get("sends", []):
+            graph.add(send["bus_id"], tid)
+        if track.get("sidechain_source_track_id"):
+            graph.add(tid, track["sidechain_source_track_id"])
+    try:
+        graph.prepare()
+    except CycleError:
+        return True
+    return False
+
+
+def _validate_routing(tracks):
+    for track in tracks.values():
+        source = track.get("sidechain_source_track_id")
+        if source and source not in tracks:
+            raise DawError("daw.dangling_reference", f"Missing sidechain source {source!r}")
+        buses = [send["bus_id"] for send in track.get("sends", [])]
+        output = track.get("output_bus_id")
+        if output and (output in tracks or output.lower() != "master"):
+            buses.append(output)
+        for target in buses:
+            if target not in tracks:
+                raise DawError("daw.dangling_reference", f"Missing routing target {target!r}")
+            if tracks[target].get("kind") not in ("bus", "aux"):
+                raise DawError("daw.bad_field", "Output and send targets must be buses or aux tracks")
+    if _detect_routing_cycle(tracks):
+        raise DawError("daw.routing_cycle", "Track routing would create a feedback loop")
+
+
 def _validate_integrity(con: sqlite3.Connection, pid: str) -> None:
-    track_ids = {
-        r[0]
-        for r in con.execute(
-            "SELECT id FROM daw_records WHERE project_id=? AND section='tracks'", (pid,)
-        )
-    }
+    tracks = _tracks_by_id(con, pid)
+    _validate_routing(tracks)
     audio_ref_ids = {
         r[0]
         for r in con.execute(
@@ -239,7 +302,7 @@ def _validate_integrity(con: sqlite3.Connection, pid: str) -> None:
         "SELECT id, record_json FROM daw_records WHERE project_id=? AND section='clips'", (pid,)
     ):
         clip = json.loads(raw)
-        if clip.get("track_id") not in track_ids:
+        if clip.get("track_id") not in tracks:
             raise DawError(
                 "daw.dangling_reference",
                 f"Clip {cid!r} references missing track {clip.get('track_id')!r}",
@@ -264,7 +327,7 @@ def _validate_integrity(con: sqlite3.Connection, pid: str) -> None:
         "SELECT id, record_json FROM daw_records WHERE project_id=? AND section='automation'", (pid,)
     ):
         lane = json.loads(raw)
-        if lane.get("track_id") not in track_ids:
+        if lane.get("track_id") not in tracks:
             raise DawError(
                 "daw.dangling_reference",
                 f"Automation lane {aid!r} references missing track {lane.get('track_id')!r}",
@@ -344,10 +407,7 @@ def project_edit(con: sqlite3.Connection, a: dict) -> dict:
                     raise DawError("daw.bad_field", "record must be JSON object")
                 rec["id"] = rid
                 if sec == "tracks":
-                    for key, low, high in (("gain", 0, 4), ("pan", -1, 1)):
-                        value = rec.get(key, 0)
-                        if type(value) not in (int, float) or not low <= value <= high:
-                            raise DawError("daw.bad_field", f"Track {key} must be a finite number in {low}..{high}")
+                    _validate_track_record(rec)
                     if "fx_chain" in rec:
                         rec["fx_chain"] = _fx_chain(rec["fx_chain"])
                     else:
@@ -412,6 +472,221 @@ def _put_record(con, pid, section, record):
         "INSERT OR REPLACE INTO daw_records (project_id, section, id, record_json) VALUES (?,?,?,?)",
         (pid, section, record["id"], _record_json(record)),
     )
+
+
+def _project_action(con, a, tool, apply):
+    pid, req_id, expected = a.get("project_id"), a.get("request_id"), a.get("expected_revision")
+    if not isinstance(req_id, str) or not req_id.strip() or type(expected) is not int or expected < 1:
+        raise DawError("daw.bad_field", "request_id and a positive expected_revision are required")
+    with db.tx(con):
+        _, rev = _proj(con, pid)
+        digest, replay = _replay(con, pid, req_id.strip(), tool, a)
+        if replay is not None:
+            return replay
+        if rev != expected:
+            raise DawError("daw.revision_conflict", "Revision conflict", current_revision=rev)
+        result = {"project_id": pid, "action": a.get("action"), **apply(con, a)}
+        # Bounce edits own their revision and watermark. Export leaves the project unchanged.
+        if "revision" not in result:
+            result["revision"] = rev + 1
+            now = time.time_ns()
+            con.execute("UPDATE daw_projects SET revision=?, updated_at_ns=? WHERE id=?", (rev + 1, now, pid))
+            db.bump(con, tool, now)
+        return _remember(con, pid, req_id.strip(), tool, digest, result)
+
+
+_TRACK_NOTES = (
+    "project_id=? AND section='notes' AND json_extract(record_json,'$.clip_id') IN "
+    "(SELECT id FROM daw_records WHERE project_id=? AND section='clips' AND json_extract(record_json,'$.track_id')=?)"
+)
+
+
+def _target_notes(con, pid, *, track_id=None, clip_id=None):
+    if track_id is not None:
+        condition, args = _TRACK_NOTES, (pid, pid, track_id)
+    else:
+        condition = "project_id=? AND section='notes' AND json_extract(record_json,'$.clip_id')=?"
+        args = (pid, clip_id)
+    # Snapshot before inserting copies. Stable ordering also fixes the RNG draw order.
+    rows = con.execute("SELECT record_json FROM daw_records WHERE " + condition + " ORDER BY id", args)
+    return [json.loads(raw) for (raw,) in rows]
+
+
+def _transform_target(con, a):
+    pid = a["project_id"]
+    if ("clip_id" in a) == ("track_id" in a):
+        raise DawError("daw.bad_field", "Provide exactly one of clip_id or track_id")
+    field, section = ("clip_id", "clips") if "clip_id" in a else ("track_id", "tracks")
+    target = a[field]
+    if not isinstance(target, str) or not target.strip():
+        raise DawError("daw.bad_field", f"{field} must be a nonempty string")
+    if not con.execute("SELECT 1 FROM daw_records WHERE project_id=? AND section=? AND id=?",
+                       (pid, section, target)).fetchone():
+        raise DawError("daw.not_found", f"Unknown {field}")
+    notes = _target_notes(con, pid, track_id=a.get("track_id"), clip_id=a.get("clip_id"))
+    try:
+        updated = midi_tools.transform_notes(notes, a.get("action"), a)
+    except midi_tools.MidiToolsError as exc:
+        raise DawError(exc.code, str(exc)) from None
+    modified = 0
+    for old, new in zip(notes, updated):
+        if old != new:
+            _put_record(con, pid, "notes", new)
+            modified += 1
+    return {"notes_modified": modified}
+
+
+def midi_transform(con: sqlite3.Connection, a: dict) -> dict:
+    return _project_action(con, a, "midi_transform", _transform_target)
+
+
+def _track_name(name):
+    if not isinstance(name, str) or not 1 <= len(name.strip()) <= 80:
+        raise DawError("daw.bad_field", "name must be 1..80 characters")
+    return name.strip()
+
+
+def _new_bus(con, pid, a):
+    kind = a.get("kind", "bus")
+    defaults = {"bus": ("Bus", "#38bdf8"), "aux": ("Aux", "#a78bfa"), "sampler": ("Drum Rack", "#f59e0b")}
+    if not isinstance(kind, str) or kind not in defaults:
+        raise DawError("daw.bad_field", "kind must be bus, aux or sampler")
+    name, color = defaults[kind]
+    track = {
+        "id": "t-" + uuid.uuid4().hex, "kind": kind, "name": _track_name(a.get("name", name)),
+        "color": color, "gain": 1.0, "pan": 0.0, "mute": False, "solo": False, "fx_chain": [],
+    }
+    if kind == "aux":
+        track["fx_chain"] = _fx_chain([{"type": "reverb", "params": {"wet": 1.0}}])
+    elif kind == "sampler":
+        rows = con.execute(
+            "SELECT id, json_extract(record_json,'$.role') AS role FROM daw_records "
+            "WHERE project_id=? AND section='audio_refs' ORDER BY id", (pid,)
+        )
+        track["voice"] = "drums"
+        track["drum_pads"] = midi_tools.build_default_drum_pads([dict(row) for row in rows])
+    return track
+
+
+def _duplicate_track(con, pid, source):
+    tid = source["id"]
+    new_id = "t-" + uuid.uuid4().hex
+    name = str(source.get("name") or "Track")[:75] + " Copy"
+    clip_ids = {}
+    rows = con.execute(
+        "SELECT section, record_json FROM daw_records WHERE project_id=? AND section IN ('clips','automation') "
+        "AND json_extract(record_json,'$.track_id')=?", (pid, tid),
+    ).fetchall()
+    for section, raw in rows:
+        rec = json.loads(raw)
+        if section == "clips":
+            rec_id = "clip-" + uuid.uuid4().hex
+            clip_ids[rec["id"]] = rec_id
+        else:
+            rec_id = auto_mod.deterministic_lane_id(new_id, rec["param"])
+        _put_record(con, pid, section, {**rec, "id": rec_id, "track_id": new_id})
+    for note in _target_notes(con, pid, track_id=tid):
+        note.update(id="n-" + uuid.uuid4().hex, clip_id=clip_ids[note["clip_id"]])
+        _put_record(con, pid, "notes", note)
+    return {**source, "id": new_id, "name": name}
+
+
+def _delete_track(con, pid, tid, remaining):
+    con.execute("DELETE FROM daw_records WHERE " + _TRACK_NOTES, (pid, pid, tid))
+    con.execute(
+        "DELETE FROM daw_records WHERE project_id=? AND section IN ('clips','automation') "
+        "AND json_extract(record_json,'$.track_id')=?", (pid, tid),
+    )
+    con.execute("DELETE FROM daw_midi_uploads WHERE project_id=? AND track_id=?", (pid, tid))
+    con.execute("DELETE FROM daw_records WHERE project_id=? AND section='tracks' AND id=?", (pid, tid))
+    for track in remaining:
+        for key in ("output_bus_id", "sidechain_source_track_id"):
+            if track.get(key) == tid:
+                del track[key]
+        if "sends" in track:
+            track["sends"] = [s for s in track["sends"] if s["bus_id"] != tid]
+
+
+def _edit_tracks(con, a):
+    pid, tid, action = a["project_id"], a.get("track_id"), a.get("action")
+    tracks = _tracks_by_id(con, pid)
+    if action != "create_bus":
+        if not isinstance(tid, str) or not tid.strip():
+            raise DawError("daw.bad_field", "track_id is required")
+        if tid not in tracks:
+            raise DawError("daw.not_found", "Unknown track_id")
+        track = tracks[tid]
+    if action in ("rename", "set_routing"):
+        if action == "rename":
+            track["name"] = _track_name(a.get("name"))
+        else:
+            fields = ("output_bus_id", "sends", "sidechain_source_track_id")
+            if not any(k in a for k in fields):
+                raise DawError("daw.bad_field", "Provide at least one routing field")
+            for key in fields:
+                if key in a:
+                    if key != "sends" and a[key] == "":
+                        track.pop(key, None)
+                    else:
+                        track[key] = a[key]
+            _validate_track_record(track)
+            _validate_routing(tracks)
+        _put_record(con, pid, "tracks", track)
+        return {"track_id": tid}
+
+    ordered = sorted(tracks.values(), key=lambda t: t["order"] if type(t.get("order")) is int else 0)
+    if action == "create_bus":
+        track = _new_bus(con, pid, a)
+        ordered.append(track)
+        tid = track["id"]
+    elif action == "duplicate":
+        copy = _duplicate_track(con, pid, track)
+        ordered.insert(ordered.index(track) + 1, copy)
+        tid = copy["id"]
+    elif action == "delete":
+        ordered.remove(track)
+        _delete_track(con, pid, tid, ordered)
+    elif action == "reorder":
+        order = a.get("order")
+        if type(order) is not int or not 0 <= order < len(ordered):
+            raise DawError("daw.bad_field", "order must be a valid zero-based track index")
+        ordered.remove(track)
+        ordered.insert(order, track)
+    else:
+        raise DawError("daw.bad_field", "Invalid track action")
+    for index, rec in enumerate(ordered):
+        _put_record(con, pid, "tracks", {**rec, "order": index})
+    return {"track_id": tid}
+
+
+def _bounce_action(con, a, *, folder):
+    try:
+        import bounce as bounce_mod
+    except ModuleNotFoundError as exc:
+        if exc.name != "bounce":
+            raise
+        raise DawError("daw.not_ready", "Track rendering is unavailable in this installation") from None
+    action, tid = a["action"], a.get("track_id")
+    if action != "export_stems" and (not isinstance(tid, str) or not tid.strip()):
+        raise DawError("daw.bad_field", "track_id is required")
+    project = _load(con, a["project_id"])
+    try:
+        if action == "freeze":
+            return bounce_mod.freeze_track(folder, con, project, tid)
+        if action == "unfreeze":
+            return bounce_mod.unfreeze_track(con, project, tid)
+        if action == "bounce_in_place":
+            return bounce_mod.bounce_track_in_place(folder, con, project, tid)
+        return bounce_mod.export_stems(folder, project, a)
+    except bounce_mod.BounceError as exc:
+        raise DawError(exc.code, str(exc)) from None
+
+
+def track_action(con: sqlite3.Connection, a: dict, folder: Path) -> dict:
+    apply = _edit_tracks
+    if a.get("action") in ("freeze", "unfreeze", "bounce_in_place", "export_stems"):
+        apply = partial(_bounce_action, folder=folder)
+    return _project_action(con, a, "track_action", apply)
 
 
 def _copy_or_split_notes(con, pid, clip, right, cut):
@@ -500,12 +775,7 @@ def clip_action(con: sqlite3.Connection, a: dict) -> dict:
             raise DawError("daw.not_found", f"Unknown {field}")
         res = {"project_id": pid, "revision": rev + 1, "action": action, field: target}
         if clear:
-            affected = con.execute(
-                "DELETE FROM daw_records WHERE project_id=? AND section='notes' "
-                "AND json_extract(record_json,'$.clip_id') IN (SELECT id FROM daw_records "
-                "WHERE project_id=? AND section='clips' AND json_extract(record_json,'$.track_id')=?)",
-                (pid, pid, target),
-            ).rowcount
+            affected = con.execute("DELETE FROM daw_records WHERE " + _TRACK_NOTES, (pid, pid, target)).rowcount
         elif action == "delete":
             affected = con.execute(
                 "DELETE FROM daw_records WHERE project_id=? AND section='notes' "
@@ -1456,7 +1726,7 @@ def invoke(tool: str, arguments: dict, context: dict) -> dict:
                 res = _packs(tool, a, context, con)
             elif tool == "backend_status":
                 res = backend_status(a, folder)
-            elif tool in ("midi_render", "sfx_generate", "backend_install", "backend_remove",
+            elif tool in ("track_action", "midi_render", "sfx_generate", "backend_install", "backend_remove",
                           "overtone_enhance", "ace_flash_render", "groova_render",
                           "sample_prep", "stem_split", "audio_import_chunk", "arrangement_render", "audio_read"):
                 res = globals()[tool](con, a, folder)
@@ -1468,6 +1738,7 @@ def invoke(tool: str, arguments: dict, context: dict) -> dict:
                 "project_read",
                 "project_edit",
                 "clip_action",
+                "midi_transform",
                 "midi_import",
                 "midi_export",
                 "fx_chain_set",
