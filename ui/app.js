@@ -498,7 +498,8 @@ function updateClipInspectorBar() {
     $('active-track-label').textContent = activeTrack ? activeTrack.name : 'Edit Window';
   }
   const readout = $('clip-inspector-readout');
-  const analysis = clipAnalyses.get(clip?.audio_ref_id);
+  const ref = audioRefs.find(r => r.id === clip?.audio_ref_id);
+  const analysis = ref?.analysis ?? clipAnalyses.get(clip?.audio_ref_id);
   readout?.classList.toggle('analyzed', Boolean(analysis));
   if ($('prod-analysis')) {
     $('prod-analysis').textContent = analysis ? analysisText(analysis)
@@ -2795,7 +2796,7 @@ async function buildSession(commit) {
       invalidatePlan();
       out.textContent = result.summary || 'Studio session built.';
     } else {
-      const plan = await api('producer_session', { action: 'plan', project_id: projectId, ...params });
+      const plan = await api('producer_session', { action: 'plan', project_id: projectId, ...params }, { timeoutMs: 600000 });
       if (!isCurrent(projectId)) return;
       if (version !== planVersion || revision !== currentProject.revision) {
         out.textContent = 'Settings or project changed. Preview again.';
@@ -2827,17 +2828,29 @@ function analysisText(data) {
 
 async function analyzeClip() {
   if (!isCurrent(currentProject?.id)) return;
-  const { projectId, revision } = producerContext();
+  const { projectId } = producerContext();
   const clip = clips.find(c => c.id === selectedClipId && c.audio_ref_id);
   if (!clip) return showBanner('Select an audio clip to analyze.', true);
   const { id, audio_ref_id } = clip;
-  const stillSelected = () => isCurrent(projectId) && currentProject.revision === revision
+  const stillSelected = () => isCurrent(projectId)
     && selectedClipId === id && clips.some(c => c.id === id && c.audio_ref_id === audio_ref_id);
   $('btn-analyze-clip').disabled = $('btn-dock-analyze').disabled = true;
   $('prod-analysis').textContent = 'Analyzing…';
   try {
-    const data = await api('media_analyze', { project_id: projectId, audio_ref_id, save_to_ref: true });
-    if (!stillSelected()) return;
+    const data = await enqueueEdit(async () => {
+      if (!stillSelected()) return;
+      try {
+        const result = await api('media_analyze', {
+          project_id: projectId, audio_ref_id, save_to_ref: true,
+          expected_revision: currentProject.revision, request_id: reqId('ana'),
+        }, { timeoutMs: 600000 });
+        if (await reloadProject(projectId)) return result;
+      } catch (err) {
+        if (err.code === 'daw.revision_conflict') await reloadProject(projectId);
+        throw err;
+      }
+    }, projectId);
+    if (!data || !stillSelected()) return;
     clipAnalyses.set(audio_ref_id, data);
     updateClipInspectorBar();
     if (data.key_root && data.key_confidence >= 0.7) {
@@ -2944,7 +2957,7 @@ function renderTakes(projectId, result, activeRef = null) {
       use.disabled = true;
       try {
         const promoted = await producerWrite(projectId, 'promote_take', {
-          clip_id: result.active_clip_id, audio_ref_id: take.audio_ref_id,
+          active_clip_id: result.active_clip_id, audio_ref_id: take.audio_ref_id,
         });
         if (!promoted || !isCurrent(projectId)) return;
         renderTakes(projectId, result, take.audio_ref_id);
@@ -2969,7 +2982,7 @@ async function splitAudio(projectId, clipId, audioRefId, startTick, quality) {
   const result = await api('stem_split', {
     project_id: projectId, mute_source_clip_id: clipId, audio_ref_id: audioRefId,
     start_tick: startTick, place_on_tracks: true, quality_mode: quality,
-  }, { timeoutMs: 300000 });
+  }, { timeoutMs: 600000 });
   if (!await reloadProject(projectId)) return;
   const name = {
     instant_dsp: 'Instant DSP', studio_htdemucs: 'Studio HTDemucs', premium_roformer: 'Premium BS-RoFormer',
@@ -3134,18 +3147,20 @@ function wireEvents() {
   $('btn-dock-ai-gen').addEventListener('click', async () => {
     if (!isCurrent(currentProject?.id) || !$('dock-ai-dur').reportValidity()) return;
     const out = $('dock-ai-out');
-    const prompt = $('dock-ai-prompt').value.trim();
+    const prompt = $('dock-ai-prompt').value.trim().slice(0, 1000);
     if (!prompt) {
       out.textContent = 'Enter a musical prompt first.';
       return;
     }
     const numTakes = Number($('dock-ai-takes').value) || 1;
-    const duration = Number($('dock-ai-dur').value) || 30;
+    const seconds = Number($('dock-ai-dur').value) || 30;
+    const duration = numTakes >= 2 ? Math.max(8, Math.min(120, Math.round(seconds))) : seconds;
+    const bpm = currentProject.bpm || 128;
     const autoSplit = $('dock-ai-autosplit').checked;
     const quality = $('stem-quality-mode').value || 'auto';
     const projectId = currentProject.id;
     const params = {
-      prompt, duration_seconds: duration, bpm: currentProject.bpm || 128,
+      prompt, duration_seconds: duration, bpm,
       start_tick: Math.max(0, Math.round(arrangement.cursorTick || 0)),
     };
     $('btn-dock-ai-gen').disabled = true;
@@ -3156,7 +3171,8 @@ function wireEvents() {
     try {
       if (numTakes > 1) {
         const result = await producerWrite(projectId, 'generate_takes', {
-          ...params, num_takes: numTakes, engine: $('dock-ai-engine').value || 'auto',
+          ...params, bars: Math.max(2, Math.min(16, Math.round(duration / ((4 * 60) / bpm)))),
+          num_takes: numTakes, engine: $('dock-ai-engine').value || 'auto',
           root: $('prod-root').value, scale: $('prod-scale').value,
         });
         if (result && isCurrent(projectId)) renderTakes(projectId, result);

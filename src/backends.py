@@ -360,6 +360,9 @@ def runtime_tmp_env(
         "TORCH_HOME": torch_home, "HF_HOME": hf_home,
         "HF_HUB_CACHE": hf_home / "hub", "HUGGINGFACE_HUB_CACHE": hf_home / "hub",
         "HF_XET_CACHE": hf_home / "xet",
+        "TORCH_EXTENSIONS_DIR": tmp_dir / "torch-extensions", "TRITON_CACHE_DIR": tmp_dir / "triton",
+        "CUDA_CACHE_PATH": tmp_dir / "cuda", "NUMBA_CACHE_DIR": tmp_dir / "numba",
+        "MPLCONFIGDIR": tmp_dir / "mpl", "TORCHINDUCTOR_CACHE_DIR": tmp_dir / "inductor",
     }
     env = dict(os.environ)
     for key in ("PIP_TARGET", "PIP_PREFIX", "PIP_USER", "PIP_ROOT", "PYTHONUSERBASE", "CONDA_PREFIX", "FFREPORT"):
@@ -1844,7 +1847,7 @@ def _try_ace_http_render(
             },
         )
         try:
-            with _LOOPBACK_OPENER.open(req, timeout=max(0.5, remaining)) as resp:
+            with _LOOPBACK_OPENER.open(req, timeout=remaining) as resp:
                 raw = resp.read(MAX_ACE_RESPONSE_BYTES + 1)
                 if len(raw) > MAX_ACE_RESPONSE_BYTES:
                     raise BackendError("ace_step.render_failed", "ACE-Step audio response exceeds 128 MiB limit")
@@ -1879,7 +1882,8 @@ def _try_ace_http_render(
     return None, f"{clean}/infer/ace_generate"
 
 
-def ace_flash_render(con: sqlite3.Connection, project: dict, args: dict, app_dir: Path) -> dict:
+def ace_flash_render(con: sqlite3.Connection, project: dict, args: dict, app_dir: Path, *,
+                     created_files: set[Path] | None = None, deadline: float | None = None) -> dict:
     """Submit real generation to local native ACE-Step / Omni service or acemusic CLI and import WAV."""
     pid = str(project["id"])
     app_root = app_dir.resolve()
@@ -1936,7 +1940,8 @@ def ace_flash_render(con: sqlite3.Connection, project: dict, args: dict, app_dir
     if seed is not None:
         payload["seed"] = seed
 
-    deadline = time.monotonic() + timeout_s
+    render_limit = time.monotonic() + timeout_s
+    deadline = min(deadline, render_limit) if deadline is not None else render_limit
     try:
         # 1. Try local loopback native ACE-Step / Omni service endpoints within a single cumulative deadline
         for cand_url in _ace_candidate_urls(app_root):
@@ -2034,12 +2039,15 @@ def ace_flash_render(con: sqlite3.Connection, project: dict, args: dict, app_dir
                     )
                     gpu_env = dict(env)
                     gpu_env.setdefault("CUDA_VISIBLE_DEVICES", "0")
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise BackendError("ace_step.timeout", "ACE-Step render deadline reached")
                     proc = subprocess.run(
                         [omni_py, str(runner_py), omni_srv_dir, str(req_json), str(staging)],
                         env=gpu_env,
                         capture_output=True,
                         text=True,
-                        timeout=max(1.0, remaining),
+                        timeout=remaining,
                         check=False,
                     )
                 except subprocess.TimeoutExpired:
@@ -2063,6 +2071,8 @@ def ace_flash_render(con: sqlite3.Connection, project: dict, args: dict, app_dir
                 "Start Agent Rocko's native ACE-Step 1.5 worker (or set ROCKO_ACE_URL to a local loopback endpoint).",
             )
 
+        if time.monotonic() >= deadline:
+            raise BackendError("ace_step.timeout", "ACE-Step render deadline reached")
         wav_info = inspect_wav_file(staging)
         project_key = hashlib.sha256(pid.encode("utf-8")).hexdigest()[:16]
         out_dir = app_root / "data" / "outputs" / "ace_step" / project_key
@@ -2070,14 +2080,16 @@ def ace_flash_render(con: sqlite3.Connection, project: dict, args: dict, app_dir
         out_dir.mkdir(parents=True, exist_ok=True)
         safe_slug = re.sub(r"[^A-Za-z0-9_-]+", "_", prompt)[:36].strip("_") or "clip"
         out_path = out_dir / f"ace-{safe_slug}-{wav_info['sha256'][:10]}.wav"
-        if out_path.is_symlink():
-            raise BackendError("backend.symlink_forbidden", "Output WAV path must not be a symlink")
-        staging.replace(out_path)
+        return _publish_ace(con, pid, app_root, staging, out_path, wav_info, start_tick, bpm,
+                            prompt, seed, source_used, endpoint_used, created_files)
     finally:
         staging.unlink(missing_ok=True)
         if lyrics_tmp is not None:
             lyrics_tmp.unlink(missing_ok=True)
 
+
+def _publish_ace(con, pid, app_root, staging, out_path, wav_info, start_tick, bpm,
+                 prompt, seed, source_used, endpoint_used, created_files):
     rel_out = out_path.relative_to(app_root).as_posix()
     tag = wav_info["sha256"][:10]
     aref_id = f"aref-ace-{tag}"
@@ -2086,7 +2098,18 @@ def ace_flash_render(con: sqlite3.Connection, project: dict, args: dict, app_dir
     clip_ticks = max(1920, int(round(wav_info["duration_s"] * (bpm / 60.0) * 480.0)))
     now = time.time_ns()
 
-    with db.tx(con):
+    with db.tx(con) as rollback:
+        _assert_no_symlinks(app_root, out_path, "ACE-Step WAV")
+        if out_path.exists():
+            with out_path.open("rb") as existing:
+                if hashlib.file_digest(existing, "sha256").hexdigest() != wav_info["sha256"]:
+                    raise BackendError("ace_step.hash_mismatch", "Existing ACE-Step WAV has changed")
+        else:
+            staging.replace(out_path)
+            rollback.callback(out_path.unlink, missing_ok=True)
+            if created_files is not None:
+                created_files.add(out_path)
+                rollback.callback(created_files.discard, out_path)
         row = con.execute("SELECT revision FROM daw_projects WHERE id=?", (pid,)).fetchone()
         if row is None:
             raise BackendError("daw.not_found", f"Project {pid!r} not found")

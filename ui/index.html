@@ -445,9 +445,9 @@
                     <option value="3">3</option><option value="4">4</option>
                   </select>
                 </label>
-                <label>Sec<input id="dock-ai-dur" class="field" type="number" min="10" max="240" value="30"></label>
+                <label>Sec<input id="dock-ai-dur" class="field" type="number" min="8" max="240" value="30"></label>
               </div>
-              <textarea id="dock-ai-prompt" class="field" rows="2" aria-label="Musical prompt" placeholder="Describe a track or stem, e.g. crisp 909 kick and rolling sub, no vocals"></textarea>
+              <textarea id="dock-ai-prompt" maxlength="1000" class="field" rows="2" aria-label="Musical prompt" placeholder="Describe a track or stem, e.g. crisp 909 kick and rolling sub, no vocals"></textarea>
               <div class="row row-between">
                 <label id="dock-ai-single" class="inline-check"><input id="dock-ai-autosplit" type="checkbox" checked><span>Auto-Split</span></label>
                 <span id="dock-ai-ranked" class="mono" hidden>Split after choosing a take</span>

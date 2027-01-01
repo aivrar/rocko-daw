@@ -82,6 +82,44 @@ def _is_symlink_or_junction(path: Path) -> bool:
     return False
 
 
+def _check_output(app_dir: Path, path: Path) -> None:
+    data = app_dir / "data"
+    if not path.is_relative_to(data) or ".." in path.parts:
+        raise SamplePrepError("sample.unsafe_path", "Output must stay inside data/")
+    current = app_dir
+    for part in path.relative_to(app_dir).parts:
+        current /= part
+        if _is_symlink_or_junction(current):
+            raise SamplePrepError("sample.symlink_forbidden", f"Refusing linked output component: {part}")
+    if not path.resolve().is_relative_to(app_dir.resolve() / "data") or backends.is_c_drive_path(path):
+        raise SamplePrepError("sample.unsafe_path", "Output must resolve inside non-system data/")
+
+
+def _remove_output(app_dir: Path, path: Path) -> None:
+    try:
+        _check_output(app_dir, path)
+        path.unlink(missing_ok=True)
+    except (OSError, SamplePrepError):
+        # Never follow a redirected path during rollback.
+        pass
+
+
+def _publish_output(app_dir, staged, final, rollback):
+    """Validate both names under the writer lock and undo only new publications."""
+    _check_output(app_dir, staged)
+    _check_output(app_dir, final)
+    if final.exists():
+        staged.unlink()
+    else:
+        staged.replace(final)
+        rollback.callback(_remove_output, app_dir, final)
+
+
+def _check_split_deadline(deadline):
+    if deadline is not None and time.monotonic() >= deadline:
+        raise SamplePrepError("separation.timeout", "Stem separation exceeded 240 seconds")
+
+
 def _checked_data_file(app_dir: Path, relative_path: str) -> Path:
     if not isinstance(relative_path, str) or not relative_path.strip():
         raise SamplePrepError("sample.bad_path", "relative_path is required")
@@ -215,7 +253,7 @@ def _stereo_pcm16(left, right, n: int) -> bytes:
     return pcm
 
 
-def convert_import(source: Path, target: Path, max_bytes: int) -> tuple[dict, list[int]]:
+def convert_import(source: Path, target: Path, max_bytes: int, *, deadline=None) -> tuple[dict, list[int]]:
     """Normalize a full song one waveform bin at a time, independently of the DSP frame limit."""
     try:
         with wave.open(str(source), "rb") as wf:
@@ -229,6 +267,7 @@ def convert_import(source: Path, target: Path, max_bytes: int) -> tuple[dict, li
             with wave.open(str(target), "wb") as out:
                 out.setparams((2, 2, sr, frames, "NONE", "not compressed"))
                 for i in range(bins):
+                    _check_split_deadline(deadline)
                     n = (i + 1) * frames // bins - i * frames // bins
                     raw = wf.readframes(n)
                     if (ch, sw) == (2, 2):
@@ -425,6 +464,11 @@ def _polyblep(phase: float, dt: float) -> float:
     return 0.0
 
 
+def _check_synth_deadline(deadline):
+    if deadline is not None and time.monotonic() >= deadline:
+        raise SamplePrepError("producer.timeout", "Synth Kit render deadline reached")
+
+
 def _synth_techno_loop(
     preset: str,
     *,
@@ -434,6 +478,7 @@ def _synth_techno_loop(
     scale: str,
     seed: int,
     sr: int,
+    deadline: float | None = None,
 ) -> tuple[list[float], list[float], str]:
     """Deterministic Berlin dark hypnotic minimal techno loop/stem synthesizer.
 
@@ -441,6 +486,15 @@ def _synth_techno_loop(
     true reverb-kick sub rumble (zero continuous sine hum), warm minor-9th dub
     techno chords with darkening ping-pong tape delay, and balanced mix headroom.
     """
+    def frame_indices(count):
+        # Keep the normal render loop fast, checking the batch clock once per block.
+        if deadline is None:
+            yield from range(count)
+            return
+        for start in range(0, count, 65536):
+            _check_synth_deadline(deadline)
+            yield from range(start, min(start + 65536, count))
+
     if preset not in SYNTH_PRESETS:
         raise SamplePrepError("sample.bad_preset", f"Unsupported synth_preset {preset!r}")
     beat_sec = 60.0 / float(bpm)
@@ -486,7 +540,7 @@ def _synth_techno_loop(
             start = int(round(b * beat_sec * sr))
             hit_len = min(n - start, int(round(beat_sec * 0.62 * sr)))
             phase = 0.0
-            for i in range(hit_len):
+            for i in frame_indices(hit_len):
                 t = i / float(sr)
                 freq = f_base + 140.0 * math.exp(-t * 44.0) + 45.0 * math.exp(-t * 140.0)
                 phase += 2.0 * math.pi * freq / sr
@@ -516,7 +570,7 @@ def _synth_techno_loop(
                     continue
                 tlen = min(n - start, int(round(step_sec * 1.5 * sr)))
                 ph = rng.uniform(0.0, 2.0 * math.pi)
-                for i in range(tlen):
+                for i in frame_indices(tlen):
                     t = i / float(sr)
                     env = math.sin(math.pi * (i / float(max(1, tlen - 1)))) ** 1.4
                     ph += 2.0 * math.pi * (f_sub + 14.0 * math.exp(-t * 20.0)) / sr
@@ -529,7 +583,7 @@ def _synth_techno_loop(
         right = _apply_biquad(right, "lowpass", 108.0, 0.85, sr)
         left = _apply_biquad(left, "highpass", 38.0, 0.707, sr)
         right = _apply_biquad(right, "highpass", 38.0, 0.707, sr)
-        for i in range(n):
+        for i in frame_indices(n):
             bp = ((i / float(sr)) / beat_sec) % 1.0
             duck = 0.0 if bp < 0.18 else min(1.0, ((bp - 0.18) / 0.24) ** 1.5)
             if bp > 0.92:
@@ -557,7 +611,7 @@ def _synth_techno_loop(
             decay = 19.0 if is_open else 68.0
             pan_l = 0.78 if (s % 2 == 0) else 0.58
             pan_r = 0.58 if (s % 2 == 0) else 0.78
-            for i in range(hlen):
+            for i in frame_indices(hlen):
                 t = i / float(sr)
                 # 909-style metallic square cluster + crisp noise
                 m_sum = 0.0
@@ -593,7 +647,7 @@ def _synth_techno_loop(
                 hlen = min(n - start, int(round(0.085 * sr)))
                 ph = 0.0
                 f0 = 185.0 + (s % 2) * 35.0
-                for i in range(hlen):
+                for i in frame_indices(hlen):
                     t = i / float(sr)
                     f = f0 * (0.55 + 0.85 * math.exp(-t * 55.0))
                     ph += 2.0 * math.pi * f / sr
@@ -603,7 +657,7 @@ def _synth_techno_loop(
                     right[start + i] += sig * pan_r
             elif kind == "rim":
                 hlen = min(n - start, int(round(0.045 * sr)))
-                for i in range(hlen):
+                for i in frame_indices(hlen):
                     t = i / float(sr)
                     env = math.exp(-t * 75.0) * min(1.0, t / 0.0005)
                     click = math.sin(2.0 * math.pi * 1120.0 * t) * 0.45 + rng.uniform(-1.0, 1.0) * 0.55
@@ -612,7 +666,7 @@ def _synth_techno_loop(
                     right[start + i] += sig * pan_r
             else:  # damped dark ghost clap
                 hlen = min(n - start, int(round(0.11 * sr)))
-                for i in range(hlen):
+                for i in frame_indices(hlen):
                     t = i / float(sr)
                     # Triple micro-burst transient + short room wash
                     burst = 1.0 if (t < 0.004 or (0.010 <= t < 0.014) or (0.020 <= t < 0.025)) else 0.45
@@ -652,7 +706,7 @@ def _synth_techno_loop(
                 phases_l = [rng.uniform(0.0, 1.0) for _ in chord_ratios]
                 phases_r = [rng.uniform(0.0, 1.0) for _ in chord_ratios]
                 ic1l = ic2l = ic1r = ic2r = 0.0
-                for i in range(elen):
+                for i in frame_indices(elen):
                     t = i / float(sr)
                     amp_env = math.exp(-t * 5.2) * min(1.0, t / 0.004)
                     flt_env = math.exp(-t * 14.0)
@@ -716,7 +770,7 @@ def _synth_techno_loop(
             base_fc = 165.0
             q_val = 2.4 if accent else 1.4
             k = 1.0 / q_val
-            for i in range(hlen):
+            for i in frame_indices(hlen):
                 t = i / float(sr)
                 # Subtle analog pitch glide
                 cur_freq += (target_freq - cur_freq) * 0.008
@@ -761,7 +815,7 @@ def _synth_techno_loop(
         # Pink-ish filtered noise state for dark warehouse room air
         p_l = p_r = 0.0
         dur_s = max(1.0, total_beats * beat_sec)
-        for i in range(n):
+        for i in frame_indices(n):
             t = i / float(sr)
             breath = 0.55 + 0.45 * math.sin(2.0 * math.pi * t / dur_s - 0.5 * math.pi)
             p_l = p_l * 0.92 + rng.uniform(-1.0, 1.0) * 0.08
@@ -787,7 +841,7 @@ def _synth_techno_loop(
         # Audible, smooth dark warehouse noise sweep peaking into the drop downbeat
         z1_l = z2_l = z1_r = z2_r = 0.0
         b0, b1, b2, a1, a2 = _biquad_coeffs("lowpass", 300.0, 1.8, sr)
-        for i in range(n):
+        for i in frame_indices(n):
             frac = i / float(max(1, n - 1))
             if i % 128 == 0:
                 cutoff = 300.0 * ((7200.0 / 300.0) ** (frac ** 1.35))
@@ -811,7 +865,7 @@ def _synth_techno_loop(
     elif preset == "sub_impact":
         # Clean punchy warehouse drop boom + wide dark airy tail
         phase = 0.0
-        for i in range(n):
+        for i in frame_indices(n):
             t = i / float(sr)
             freq = 36.0 + 95.0 * math.exp(-t * 4.5)
             phase += 2.0 * math.pi * freq / sr
@@ -837,7 +891,7 @@ def _synth_techno_loop(
                 semi = scale_ivs[deg % len(scale_ivs)]
                 f_tgt = max(36.0, min(72.0, base_hz * (2.0 ** (semi / 12.0))))
                 ph = 0.0
-                for i in range(hlen):
+                for i in frame_indices(hlen):
                     t = i / float(sr)
                     f = f_tgt + 78.0 * math.exp(-t * 48.0)
                     ph += 2.0 * math.pi * f / sr
@@ -866,7 +920,7 @@ def _synth_techno_loop(
             if sub in kick_steps:
                 hlen = min(n - start, int(round(0.24 * sr)))
                 ph = 0.0
-                for i in range(hlen):
+                for i in frame_indices(hlen):
                     t = i / float(sr)
                     ph += 2.0 * math.pi * (50.0 + 115.0 * math.exp(-t * 42.0)) / sr
                     sig = math.tanh(math.sin(ph) * 1.3) * math.exp(-t * 13.0) * 0.82
@@ -876,7 +930,7 @@ def _synth_techno_loop(
                 is_ghost = sub in ghost_steps
                 vel = 0.34 if is_ghost else 0.78
                 hlen = min(n - start, int(round((0.08 if is_ghost else 0.16) * sr)))
-                for i in range(hlen):
+                for i in frame_indices(hlen):
                     t = i / float(sr)
                     body = math.sin(2.0 * math.pi * (195.0 - 40.0 * t) * t) * math.exp(-t * 28.0) * 0.48
                     snap = rng.uniform(-1.0, 1.0) * math.exp(-t * (45.0 if is_ghost else 22.0)) * 0.62
@@ -885,7 +939,7 @@ def _synth_techno_loop(
                     right[start + i] += sig * 1.02
             if s % 2 == 0 or sub in (3, 11):
                 hlen = min(n - start, int(round(0.04 * sr)))
-                for i in range(hlen):
+                for i in frame_indices(hlen):
                     t = i / float(sr)
                     hat = rng.uniform(-1.0, 1.0) * math.exp(-t * 85.0) * 0.24
                     left[start + i] += hat * 0.85
@@ -908,7 +962,7 @@ def _synth_techno_loop(
             sh_len = min(n - start, int(round(0.055 * sr)))
             p_l = 0.82 if (s % 2 == 0) else 0.56
             p_r = 0.56 if (s % 2 == 0) else 0.82
-            for i in range(sh_len):
+            for i in frame_indices(sh_len):
                 t = i / float(sr)
                 env = min(1.0, t / 0.008) * math.exp(-t * 58.0)
                 sig = rng.uniform(-1.0, 1.0) * env * sh_vel
@@ -916,7 +970,7 @@ def _synth_techno_loop(
                 right[start + i] += sig * p_r
             if sub in (4, 12):
                 cl_len = min(n - start, int(round(0.18 * sr)))
-                for i in range(cl_len):
+                for i in frame_indices(cl_len):
                     t = i / float(sr)
                     burst = 1.0 if (t < 0.005 or (0.011 <= t < 0.016) or (0.022 <= t < 0.028)) else 0.52
                     env = math.exp(-t * 20.0) * burst
@@ -931,7 +985,7 @@ def _synth_techno_loop(
         f0 = max(41.0, min(65.0, base_hz))
         ph_l1 = ph_l2 = ph_r1 = ph_r2 = 0.0
         dur_s = max(1.0, total_beats * beat_sec)
-        for i in range(n):
+        for i in frame_indices(n):
             t = i / float(sr)
             lfo = 0.5 + 0.5 * math.sin(2.0 * math.pi * t / (dur_s * 0.5))
             det = 0.006 + 0.004 * lfo
@@ -969,7 +1023,7 @@ def _synth_techno_loop(
             fm = fc * 2.0
             pan_l = 0.75 if (s % 4 < 2) else 0.42
             pan_r = 1.15 - pan_l
-            for i in range(hlen):
+            for i in frame_indices(hlen):
                 t = i / float(sr)
                 mod_idx = 2.6 * math.exp(-t * 22.0)
                 amp = math.exp(-t * 9.5) * min(1.0, t / 0.002) * 0.54
@@ -983,7 +1037,7 @@ def _synth_techno_loop(
         # Tight offbeat club sub bass pulse (clears kick transient completely!)
         f0 = max(39.0, min(55.0, base_hz))
         ph = 0.0
-        for i in range(n):
+        for i in frame_indices(n):
             t = i / float(sr)
             bp = (t / beat_sec) % 1.0
             env = 0.0 if bp < 0.25 else math.sin(math.pi * min(1.0, (bp - 0.25) / 0.70)) ** 1.3
@@ -998,7 +1052,7 @@ def _synth_techno_loop(
         # Wide lush minor-9th atmospheric shimmer pad (HP > 240 Hz, ZERO low hum!)
         chord_ratios = (1.0, 2.0 ** (3 / 12.0), 2.0 ** (7 / 12.0), 2.0 ** (10 / 12.0), 2.0 ** (14 / 12.0))
         dur_s = max(1.0, total_beats * beat_sec)
-        for i in range(n):
+        for i in frame_indices(n):
             t = i / float(sr)
             swell = 0.55 + 0.45 * math.sin(2.0 * math.pi * t / dur_s - 0.5 * math.pi)
             vl = vr = 0.0
@@ -1016,7 +1070,7 @@ def _synth_techno_loop(
     elif preset == "vinyl_foley_air":
         # Warm analog vinyl hiss + subtle stochastic crackle & dark studio air
         p_l = p_r = 0.0
-        for i in range(n):
+        for i in frame_indices(n):
             p_l = p_l * 0.86 + rng.uniform(-1.0, 1.0) * 0.14
             p_r = p_r * 0.86 + rng.uniform(-1.0, 1.0) * 0.14
             pop = rng.uniform(0.35, 0.75) * (1.0 if rng.random() < 0.5 else -1.0) if rng.random() < 0.00055 else 0.0
@@ -1031,7 +1085,7 @@ def _synth_techno_loop(
         # Dark cavernous FM metallic bell/gong accent with long stereo shimmer decay
         partials = ((1.0, 0.55, 1.2), (2.756, 0.32, 1.8), (5.404, 0.18, 2.9), (8.93, 0.10, 4.2))
         f0 = mid_hz * 1.0
-        for i in range(n):
+        for i in frame_indices(n):
             t = i / float(sr)
             atk = min(1.0, t / 0.003)
             vl = vr = 0.0
@@ -1046,7 +1100,7 @@ def _synth_techno_loop(
     elif preset == "reverse_cymbal_swell":
         # Smooth metallic reverse crash cymbal sweeping tightly into the final beat
         metal_freqs = (3120.0, 4490.0, 5810.0, 7340.0, 9120.0)
-        for i in range(n):
+        for i in frame_indices(n):
             frac = i / float(max(1, n - 1))
             t = i / float(sr)
             tail_fade = 1.0 if i < n - int(0.012 * sr) else max(0.0, (n - 1 - i) / max(1.0, 0.012 * sr))
@@ -1061,7 +1115,7 @@ def _synth_techno_loop(
         # Classic analog reel-to-reel pitch-drop tape stop effect
         ph1 = ph2 = 0.0
         f_start = mid_hz * 1.5
-        for i in range(n):
+        for i in frame_indices(n):
             frac = i / float(max(1, n - 1))
             speed = max(0.02, (1.0 - frac) ** 2.2)
             f1 = f_start * speed
@@ -1124,6 +1178,8 @@ def prepare_sample(
     project: dict[str, Any],
     args: dict[str, Any],
     app_dir: Path,
+    *,
+    deadline: float | None = None,
 ) -> dict[str, Any]:
     """Condition an existing project sample/WAV or synthesize a BPM-locked loop stem."""
     pid = str(project["id"])
@@ -1194,8 +1250,9 @@ def prepare_sample(
         extra_bars = (loop_ms_f / 1000.0) / (4.0 * 60.0 / bpm) if loop_ms_f > 0 else 0.0
         synth_bars = bars_to_synth + extra_bars if (req_frames + int(round((loop_ms_f / 1000.0) * sr)) <= MAX_SAMPLE_FRAMES) else bars_to_synth
         left, right, inferred_role = _synth_techno_loop(
-            synth_preset, bpm=bpm, bars=synth_bars, root=root, scale=scale, seed=seed, sr=sr
+            synth_preset, bpm=bpm, bars=synth_bars, root=root, scale=scale, seed=seed, sr=sr, deadline=deadline
         )
+        _check_synth_deadline(deadline)
         if len(left) > req_frames:
             extra_tail_l = left[req_frames:]
             extra_tail_r = right[req_frames:]
@@ -1358,15 +1415,15 @@ def prepare_sample(
             right = [x * gain for x in right]
             dsp_applied.append(f"norm:{float(norm_db):.1f}dbfs")
 
-    # Stage output WAV cleanly and publish only after DB transaction commits (zero orphan WAV on rollback!)
+    _check_synth_deadline(deadline)
+    # Stage the WAV before acquiring the SQLite writer lock.
     raw_name = str(args.get("name") or default_name).strip()[:80]
     slug = re.sub(r"[^A-Za-z0-9._-]+", "_", raw_name).strip("._-") or "sample"
     proj_key = hashlib.sha256(pid.encode("utf-8")).hexdigest()[:16]
     samples_dir = app_dir / "data" / "outputs" / "samples" / proj_key
-    if _is_symlink_or_junction(app_dir / "data"):
-        raise SamplePrepError("sample.symlink_forbidden", "data directory must not be a symlink")
-
-    staged_path = samples_dir / f".stage-{slug}-{uuid.uuid4().hex[:8]}.wav"
+    _check_output(app_dir, samples_dir)
+    staged_path = samples_dir / f".stage-{slug}-{uuid.uuid4().hex}.wav"
+    _check_output(app_dir, staged_path)
     wav_info = write_wav_stereo_pcm16(staged_path, left, right, sr)
     final_name = f"{slug}-{wav_info['sha256'][:12]}.wav"
     final_path = samples_dir / final_name
@@ -1397,12 +1454,8 @@ def prepare_sample(
         aref_rec["synth_preset"] = synth_preset
 
     place_clip_id: str | None = None
-    final_existed = True
-    published = False
     try:
-        with db.tx(con):
-            # Inspect final_path existence AFTER acquiring BEGIN IMMEDIATE lock to prevent concurrent unlink race!
-            final_existed = final_path.exists()
+        with db.tx(con) as rollback:
             row = con.execute("SELECT revision FROM daw_projects WHERE id=?", (pid,)).fetchone()
             if row is None:
                 raise SamplePrepError("sample.not_found", f"Project {pid!r} not found")
@@ -1446,28 +1499,9 @@ def prepare_sample(
                 (new_rev, now, pid),
             )
             db.bump(con, "sample_prep", now)
-            # Publish staged file BEFORE COMMIT (if identical content already exists, reuse it safely!)
-            if not final_existed:
-                staged_path.replace(final_path)
-                published = True
-            else:
-                staged_path.unlink(missing_ok=True)
+            _publish_output(app_dir, staged_path, final_path, rollback)
     except BaseException:
-        staged_path.unlink(missing_ok=True)
-        if published and not final_existed:
-            # Re-acquire write lock before unlinking so a concurrent committed writer reusing this WAV is NEVER broken!
-            try:
-                with db.tx(con):
-                    still_ref = any(
-                        json.loads(r[0]).get("relative_path") == rel_out
-                        for r in con.execute(
-                            "SELECT record_json FROM daw_records WHERE section='audio_refs'"
-                        ).fetchall()
-                    )
-                    if not still_ref:
-                        final_path.unlink(missing_ok=True)
-            except Exception:
-                pass
+        _remove_output(app_dir, staged_path)
         raise
 
     res = {
@@ -1508,7 +1542,7 @@ def _zero_phase_lowpass_145(samples: list[float], sr: int) -> list[float]:
     return bwd
 
 
-def _split_midhi_perc_harm(mid_l: list[float], mid_r: list[float], sr: int) -> tuple[list[float], list[float], list[float], list[float]]:
+def _split_midhi_perc_harm(mid_l: list[float], mid_r: list[float], sr: int, *, deadline=None) -> tuple[list[float], list[float], list[float], list[float]]:
     """Exact additive split of mid/high stereo audio into (perc_l, perc_r, harm_l, harm_r)."""
     n = len(mid_l)
     try:
@@ -1537,6 +1571,8 @@ def _split_midhi_perc_harm(mid_l: list[float], mid_r: list[float], sr: int) -> t
     harm_l = [0.0] * n
     harm_r = [0.0] * n
     for i in range(n):
+        if i % 65536 == 0:
+            _check_split_deadline(deadline)
         e = 0.5 * (mid_l[i] * mid_l[i] + mid_r[i] * mid_r[i])
         ef = a_fast * ef + (1.0 - a_fast) * e
         es = a_slow * es + (1.0 - a_slow) * e
@@ -1556,6 +1592,8 @@ def split_audio_to_stems(
     project: dict[str, Any],
     args: dict[str, Any],
     app_dir: Path,
+    *,
+    deadline: float | None = None,
 ) -> dict[str, Any]:
     """Exact additive 3-stem separation (Sub/Kick + Drums/Perc + Harmonic/Synth) placed onto DAW tracks."""
     pid = str(project["id"])
@@ -1594,19 +1632,23 @@ def split_audio_to_stems(
     if not isinstance(place_on_tracks, bool):
         raise SamplePrepError("sample.bad_field", "place_on_tracks must be boolean")
 
+    _check_split_deadline(deadline)
     left, right, sr = read_wav_stereo_float(src_path)
+    _check_split_deadline(deadline)
     sub_l = _zero_phase_lowpass_145(left, sr)
+    _check_split_deadline(deadline)
     sub_r = _zero_phase_lowpass_145(right, sr)
+    _check_split_deadline(deadline)
     mid_l = [left[i] - sub_l[i] for i in range(len(left))]
     mid_r = [right[i] - sub_r[i] for i in range(len(right))]
     del left, right
-    perc_l, perc_r, harm_l, harm_r = _split_midhi_perc_harm(mid_l, mid_r, sr)
+    _check_split_deadline(deadline)
+    perc_l, perc_r, harm_l, harm_r = _split_midhi_perc_harm(mid_l, mid_r, sr, deadline=deadline)
     del mid_l, mid_r
 
     proj_key = hashlib.sha256(pid.encode("utf-8")).hexdigest()[:16]
     stems_dir = app_dir / "data" / "outputs" / "stems" / proj_key
-    if _is_symlink_or_junction(app_dir / "data"):
-        raise SamplePrepError("sample.symlink_forbidden", "data directory must not be a symlink")
+    _check_output(app_dir, stems_dir)
 
     stem_specs = [
         ("sub_kick", "Sub & Kick (<=145Hz)", "kick", "#f43f5e", sub_l, sub_r),
@@ -1615,11 +1657,12 @@ def split_audio_to_stems(
     ]
 
     staged_files: list[tuple[Path, Path, dict[str, Any], str, str, str]] = []
-    published_new: list[tuple[Path, str]] = []
     try:
         for slug_k, label, role, color, sl, srr in stem_specs:
             safe_base = re.sub(r"[^A-Za-z0-9._-]+", "_", f"{src_name}_{slug_k}").strip("._-") or slug_k
-            staged = stems_dir / f".stage-{safe_base}-{uuid.uuid4().hex[:8]}.wav"
+            _check_split_deadline(deadline)
+            staged = stems_dir / f".stage-{safe_base}-{uuid.uuid4().hex}.wav"
+            _check_output(app_dir, staged)
             info = write_wav_stereo_pcm16(staged, sl, srr, sr)
             final_p = stems_dir / f"{safe_base}-{info['sha256'][:12]}.wav"
             rel_out = final_p.relative_to(app_dir).as_posix()
@@ -1646,8 +1689,9 @@ def split_audio_to_stems(
                 aref_rec["source_audio_ref_id"] = source_aref_id
             staged_files.append((staged, final_p, aref_rec, slug_k, label, color))
 
+        _check_split_deadline(deadline)
         out_stems: list[dict[str, Any]] = []
-        with db.tx(con):
+        with db.tx(con) as rollback:
             row = con.execute("SELECT revision FROM daw_projects WHERE id=?", (pid,)).fetchone()
             if row is None:
                 raise SamplePrepError("sample.not_found", f"Project {pid!r} not found")
@@ -1664,8 +1708,10 @@ def split_audio_to_stems(
                     (pid, mute_id),
                 ).fetchone()
                 if source is None:
-                    raise SamplePrepError("sample.not_found", "Source clip not found")
+                    raise SamplePrepError("sample.source_mismatch", "Source clip no longer exists")
                 clip = json.loads(source[0])
+                if source_aref_id and clip.get("audio_ref_id") != source_aref_id:
+                    raise SamplePrepError("sample.source_mismatch", "Source clip changed during separation")
                 if "start_tick" not in args:
                     start_tick = clip.get("start_tick", 0)
                 placement = {key: clip[key] for key in (
@@ -1679,7 +1725,7 @@ def split_audio_to_stems(
                 )
 
             for idx_s, (staged, final_p, aref_rec, slug_k, label, color) in enumerate(staged_files):
-                existed = final_p.exists()
+                _check_split_deadline(deadline)
                 con.execute(
                     "INSERT OR REPLACE INTO daw_records (project_id, section, id, record_json) VALUES (?,?,?,?)",
                     (pid, "audio_refs", aref_rec["id"], json.dumps(aref_rec, separators=(",", ":"))),
@@ -1730,11 +1776,7 @@ def split_audio_to_stems(
                         "INSERT INTO daw_records (project_id, section, id, record_json) VALUES (?,?,?,?)",
                         (pid, "clips", clip_id, json.dumps(clip_rec, separators=(",", ":"))),
                     )
-                if not existed:
-                    staged.replace(final_p)
-                    published_new.append((final_p, aref_rec["relative_path"]))
-                else:
-                    staged.unlink(missing_ok=True)
+                _publish_output(app_dir, staged, final_p, rollback)
                 out_stems.append({
                     "stem": slug_k,
                     "audio_ref_id": aref_rec["id"],
@@ -1750,20 +1792,10 @@ def split_audio_to_stems(
                 (new_rev, now, pid),
             )
             db.bump(con, "stem_split", now)
+            _check_split_deadline(deadline)
     except BaseException:
         for staged, *_ in staged_files:
-            staged.unlink(missing_ok=True)
-        for final_p, rel_out in published_new:
-            try:
-                with db.tx(con):
-                    still_ref = any(
-                        json.loads(r[0]).get("relative_path") == rel_out
-                        for r in con.execute("SELECT record_json FROM daw_records WHERE section='audio_refs'").fetchall()
-                    )
-                    if not still_ref:
-                        final_p.unlink(missing_ok=True)
-            except Exception:
-                pass
+            _remove_output(app_dir, staged)
         raise
 
     return {

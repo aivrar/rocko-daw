@@ -144,7 +144,8 @@ class Wave10DawFixesTests(unittest.TestCase):
 
     def test_runtime_tmp_env_without_extra_cache(self):
         keys = ("TEMP", "TMP", "TMPDIR", "HF_HOME", "HF_HUB_CACHE", "HUGGINGFACE_HUB_CACHE",
-                "HF_XET_CACHE", "TORCH_HOME", "XDG_CACHE_HOME", "PIP_CACHE_DIR")
+                "HF_XET_CACHE", "TORCH_HOME", "XDG_CACHE_HOME", "PIP_CACHE_DIR", "TORCH_EXTENSIONS_DIR",
+                "TRITON_CACHE_DIR", "CUDA_CACHE_PATH", "NUMBA_CACHE_DIR", "MPLCONFIGDIR")
         with patch.dict(os.environ, dict.fromkeys((*keys, "AR_MODEL_ROOT"), r"C:\cache")):
             env, _ = backends.runtime_tmp_env(self.app)
         for key in keys:

@@ -110,7 +110,14 @@ def _source(app, con, proj, args):
     return path, name[:40], ref_id, bpm
 
 
-def _run_cli(app, mode, cli, source, work, env):
+def _remaining(deadline):
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise SeparationError("separation.timeout", "Stem separation exceeded 240 seconds")
+    return remaining
+
+
+def _run_cli(app, mode, cli, source, work, env, deadline, *, auto):
     out = work / "output"
     out.mkdir()
     if mode == "studio_htdemucs":
@@ -122,11 +129,18 @@ def _run_cli(app, mode, cli, source, work, env):
         env["AUDIO_SEPARATOR_MODEL_DIR"] = str(models)
         cmd = [cli, str(source), "--model_filename", _ROFORMER, "--model_file_dir", str(models),
                "--output_dir", str(out), "--output_format", "WAV"]
+    # Reserve time for the next engine and DSP in automatic mode.
+    remaining = _remaining(deadline)
+    timeout = min(remaining, 100) if auto else remaining
     try:
-        proc = subprocess.run(cmd, cwd=work, env=env, timeout=1800, capture_output=True,
+        proc = subprocess.run(cmd, cwd=work, env=env, timeout=timeout, capture_output=True,
                               text=True, encoding="utf-8", errors="replace", check=False)
+    except subprocess.TimeoutExpired as exc:
+        code = "separation.engine_failed" if auto else "separation.timeout"
+        raise SeparationError(code, f"{mode} timed out") from exc
     except (OSError, subprocess.SubprocessError) as exc:
         raise SeparationError("separation.engine_failed", f"{mode} could not run: {exc}") from exc
+    _remaining(deadline)
     if proc.returncode:
         reason = (proc.stderr or proc.stdout or "").strip()[-500:]
         raise SeparationError("separation.engine_failed", f"{mode} exited {proc.returncode}: {reason}")
@@ -149,13 +163,16 @@ def _run_cli(app, mode, cli, source, work, env):
     return files
 
 
-def _stage(mode, files, work, name, ref_id, bpm):
+def _stage(mode, files, work, name, ref_id, bpm, deadline):
     staged = []
     for stem in _ENGINES[mode][2]:
+        _remaining(deadline)
         wav = work / f"{stem}.wav"
         try:
-            info, peaks = sample_prep.convert_import(files[stem], wav, sample_prep.MAX_SAMPLE_BYTES)
+            info, peaks = sample_prep.convert_import(files[stem], wav, sample_prep.MAX_SAMPLE_BYTES,
+                                                     deadline=deadline)
         except sample_prep.SamplePrepError as exc:
+            _remaining(deadline)
             raise SeparationError("separation.engine_failed", f"Invalid {stem} WAV: {exc}") from exc
         frames = info.pop("frames")
         if len(peaks) < 128:
@@ -186,7 +203,7 @@ def _publish(app, wav, ref, rollback):
         rollback.callback(final.unlink, missing_ok=True)
 
 
-def _register(app, con, pid, name, args, staged):
+def _register(app, con, pid, name, args, staged, deadline):
     def insert(section, record):
         con.execute("INSERT INTO daw_records(project_id,section,id,record_json) VALUES(?,?,?,?)",
                     (pid, section, record["id"], json.dumps(record, separators=(",", ":"))))
@@ -200,7 +217,13 @@ def _register(app, con, pid, name, args, staged):
         placement = {}
         mute = args.get("mute_source_clip_id")
         if mute is not None:
-            clip = _record(con, pid, "clips", mute)
+            try:
+                clip = _record(con, pid, "clips", mute)
+            except SeparationError as exc:
+                raise SeparationError("separation.source_mismatch", "Source clip no longer exists") from exc
+            ref_id = staged[0][2].get("source_audio_ref_id")
+            if ref_id and clip.get("audio_ref_id") != ref_id:
+                raise SeparationError("separation.source_mismatch", "Source clip changed during separation")
             placement = {k: clip[k] for k in (
                 "start_tick", "length_ticks", "offset_ticks", "loop_enabled", "loop_length_ticks",
                 "reverse", "gain_db", "fade_in_ticks", "fade_out_ticks",
@@ -213,6 +236,7 @@ def _register(app, con, pid, name, args, staged):
         tracks = {row[0] for row in con.execute(
             "SELECT id FROM daw_records WHERE project_id=? AND section='tracks'", (pid,))}
         for stem, wav, ref in staged:
+            _remaining(deadline)
             _publish(app, wav, ref, rollback)
             insert("audio_refs", ref)
             item = {"stem": stem, "audio_ref_id": ref["id"],
@@ -238,10 +262,14 @@ def _register(app, con, pid, name, args, staged):
         now = time.time_ns()
         con.execute("UPDATE daw_projects SET revision=?, updated_at_ns=? WHERE id=?", (revision, now, pid))
         db.bump(con, "stem_split", now)
+        _remaining(deadline)
     return {"project_id": pid, "revision": revision, "source_name": name, "stems": stems}
 
 
-def separate_audio(app_dir: Path, con: sqlite3.Connection, proj: dict, args: dict) -> dict:
+def separate_audio(app_dir: Path, con: sqlite3.Connection, proj: dict, args: dict, *,
+                   deadline: float | None = None) -> dict:
+    limit = time.monotonic() + 240
+    deadline = min(deadline, limit) if deadline is not None else limit
     requested = str(args.get("quality_mode") or "auto").strip().lower()
     if requested not in QUALITY_MODES:
         raise SeparationError("separation.bad_mode", f"Choose one of {', '.join(QUALITY_MODES)}")
@@ -250,8 +278,9 @@ def separate_audio(app_dir: Path, con: sqlite3.Connection, proj: dict, args: dic
         backends.assert_off_c_drive(app, "app_dir")
         modes = reversed(QUALITY_MODES[1:]) if requested == "auto" else (requested,)
         for mode in modes:
+            _remaining(deadline)
             if mode == "instant_dsp":
-                result = sample_prep.split_audio_to_stems(con, proj, args, app_dir)
+                result = sample_prep.split_audio_to_stems(con, proj, args, app_dir, deadline=deadline)
                 return {**result, "separator_used": mode}
             exe = _ENGINES[mode][0]
             cli = _find_cli(app, exe)
@@ -262,20 +291,19 @@ def separate_audio(app_dir: Path, con: sqlite3.Connection, proj: dict, args: dic
                                       f"Install {exe} in data/runtime/venv or on PATH off C:, or select instant_dsp.")
             source, name, ref_id, bpm = _source(app, con, proj, args)
             env, temp = backends.runtime_tmp_env(app)
-            env.update(PYTHONDONTWRITEBYTECODE="1", NUMBA_CACHE_DIR=str(temp / "numba"),
-                       CUDA_CACHE_PATH=str(temp / "cuda"), TORCHINDUCTOR_CACHE_DIR=str(temp / "inductor"),
-                       MPLCONFIGDIR=str(temp / "mpl"), TRANSFORMERS_CACHE=env["HF_HUB_CACHE"])
+            env.update(PYTHONDONTWRITEBYTECODE="1", TRANSFORMERS_CACHE=env["HF_HUB_CACHE"])
             work = temp / f"split-{uuid.uuid4().hex}"
             work.mkdir()
             try:
                 try:
-                    files = _run_cli(app, mode, cli, source, work, env)
-                    staged = _stage(mode, files, work, name, ref_id, bpm)
+                    files = _run_cli(app, mode, cli, source, work, env, deadline, auto=requested == "auto")
+                    staged = _stage(mode, files, work, name, ref_id, bpm, deadline)
                 except SeparationError as exc:
                     if requested == "auto" and exc.code == "separation.engine_failed":
                         continue
                     raise
-                result = _register(app, con, proj["id"], name, args, staged)
+                _remaining(deadline)
+                result = _register(app, con, proj["id"], name, args, staged, deadline)
                 return {**result, "separator_used": mode}
             finally:
                 shutil.rmtree(work, ignore_errors=True)

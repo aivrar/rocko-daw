@@ -130,6 +130,32 @@ class AnalysisTests(Sandbox):
             run.side_effect = subprocess.CalledProcessError(1, "clap")
             self.assertIsNone(analysis.score_with_clap(self.path, "pad", self.app))
 
+    def test_high_rate_prefix_caps_all_reads_including_seam(self):
+        # Stub only the decoder. Exercise the real WAV header and seeks.
+        with wave.open(str(self.path), "wb") as wav:
+            wav.setparams((1, 1, 192000, 0, "NONE", ""))
+            wav.writeframes(bytes(192000 * 20))
+        with patch.object(sample_prep, "_decode_pcm", return_value=([0, 0], [0, 0], 192000)) as decode:
+            result = analysis.analyze_audio_file(self.path)
+        self.assertEqual(result["duration_s"], 20)
+        self.assertEqual(sum(len(c.args[0]) for c in decode.call_args_list), 2_880_000)
+        self.assertEqual(decode.call_args.args[1], 2)
+
+    def test_read_only_bypasses_installed_clap_and_limits_scoring_timeout(self):
+        with (patch.object(analysis, "_local_clap", return_value=self.data) as checkpoint,
+              patch.object(analysis.backends, "runtime_tmp_env", wraps=analysis.backends.runtime_tmp_env) as env,
+              patch.object(subprocess, "run") as run):
+            result = self.analyze(lambda t: math.sin(440 * t), .1, prompt="bass", read_only=True)
+            self.assertEqual(result["scoring_mode"], "musical_dsp")
+            checkpoint.assert_not_called()
+            env.assert_not_called()
+            run.assert_not_called()
+            self.assertFalse((self.data / "runtime").exists())
+            run.return_value.stdout = "0.1"
+            with patch.object(analysis.time, "monotonic", return_value=479):
+                analysis.score_with_clap(self.path, "bass", self.app, deadline=480)
+            self.assertEqual(run.call_args.kwargs["timeout"], 1)
+
     def test_long_take_reads_only_prefix_and_tail(self):
         with wave.open(str(self.path), "wb") as wav:
             wav.setparams((1, 2, 8000, 0, "NONE", ""))
@@ -242,6 +268,88 @@ class SeparationTests(Sandbox):
                 self.split("studio_htdemucs")
             self.assertEqual(caught.exception.code, "separation.hash_mismatch")
             self.assertEqual(existing.read_bytes(), b"changed")
+
+    def test_publication_rechecks_clip_after_engine_or_dsp_work(self):
+        original_tx = db.tx
+        self.which.return_value = str(self.app / "demucs")
+
+        def swap_then_begin(con):
+            con.execute("UPDATE daw_records SET record_json=json_set(record_json,'$.audio_ref_id','other') "
+                        "WHERE section='clips'")
+            return original_tx(con)
+
+        for mode, prefix in (("instant_dsp", "sample"), ("studio_htdemucs", "separation")):
+            self.con.execute("UPDATE daw_records SET record_json=json_set(record_json,'$.audio_ref_id','src') "
+                             "WHERE section='clips'")
+            with (patch.object(subprocess, "run", side_effect=self.fake_engine),
+                  patch.object(db, "tx", side_effect=swap_then_begin),
+                  self.assertRaises(separation.SeparationError) as caught):
+                self.split(mode, mute_source_clip_id="original")
+            self.assertEqual(caught.exception.code, prefix + ".source_mismatch")
+            self.assertFalse(self.records("clips")["original"]["muted"])
+            with (patch.object(subprocess, "run", side_effect=self.fake_engine),
+                  self.assertRaises(separation.SeparationError) as missing):
+                self.split(mode, mute_source_clip_id="deleted")
+            self.assertEqual(missing.exception.code, prefix + ".source_mismatch")
+            self.assertEqual(len(self.records("audio_refs")), 1)
+            self.assertEqual(list(self.data.rglob("*.wav")), [self.path])
+
+    def test_auto_deadline_includes_neural_attempts_and_dsp(self):
+        self.which.side_effect = lambda exe: str(self.app / exe)
+        now = 0
+        timeouts = []
+
+        def timeout(cmd, **kwargs):
+            nonlocal now
+            timeouts.append(kwargs["timeout"])
+            now += kwargs["timeout"]
+            raise subprocess.TimeoutExpired(cmd, kwargs["timeout"])
+
+        def slow_filter(samples, sr):
+            nonlocal now
+            now += 50
+            return samples
+
+        with (patch.object(separation.time, "monotonic", side_effect=lambda: now),
+              patch.object(subprocess, "run", side_effect=timeout),
+              patch.object(sample_prep, "_zero_phase_lowpass_145", side_effect=slow_filter),
+              self.assertRaises(separation.SeparationError) as caught):
+            self.split("auto", mute_source_clip_id="original")
+        self.assertEqual(caught.exception.code, "separation.timeout")
+        self.assertEqual(len(timeouts), 2)
+        self.assertLessEqual(sum(timeouts), 240)
+        self.assertFalse(self.records("clips")["original"]["muted"])
+        self.assertEqual(list(self.data.rglob("*.wav")), [self.path])
+
+    def test_output_directories_reject_junction_or_symlink_escape(self):
+        outside = self.app / "outside"
+        outside.mkdir()
+        link = self.data / "outputs"
+        if os.name == "nt":
+            import _winapi
+            _winapi.CreateJunction(str(outside), str(link))
+            self.addCleanup(link.rmdir)
+        else:
+            link.symlink_to(outside, target_is_directory=True)
+            self.addCleanup(link.unlink)
+        for render in (sample_prep.prepare_sample, sample_prep.split_audio_to_stems):
+            with self.assertRaises(sample_prep.SamplePrepError) as caught:
+                render(self.con, self.proj, {"audio_ref_id": "src"}, self.app)
+            self.assertEqual(caught.exception.code, "sample.symlink_forbidden")
+            self.assertFalse(list(outside.iterdir()))
+
+    def test_output_checks_cover_staging_and_final_files(self):
+        for render in (sample_prep.prepare_sample, sample_prep.split_audio_to_stems):
+            for staged in (True, False):
+                def linked(path):
+                    return path.suffix == ".wav" and "outputs" in path.parts and path.name.startswith(".stage") == staged
+
+                with (patch.object(sample_prep, "_is_symlink_or_junction", side_effect=linked),
+                      self.assertRaises(sample_prep.SamplePrepError) as caught):
+                    render(self.con, self.proj, {"audio_ref_id": "src"}, self.app)
+                self.assertEqual(caught.exception.code, "sample.symlink_forbidden")
+                self.assertEqual(list(self.data.rglob("*.wav")), [self.path])
+                self.assertEqual(len(self.records("audio_refs")), 1)
 
     def test_partial_output_only_falls_back_in_auto(self):
         self.which.side_effect = lambda exe: str(self.app / exe)

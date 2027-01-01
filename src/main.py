@@ -486,7 +486,7 @@ def _put_record(con, pid, section, record):
 
 def _check_action(con, a, tool):
     pid, req_id, expected = a.get("project_id"), a.get("request_id"), a.get("expected_revision")
-    if not isinstance(req_id, str) or not req_id.strip() or type(expected) is not int or expected < 1:
+    if not isinstance(req_id, str) or not req_id.strip() or len(req_id) > 128 or type(expected) is not int or expected < 1:
         raise DawError("daw.bad_field", "request_id and a positive expected_revision are required")
     _, rev = _proj(con, pid)
     digest, replay = _replay(con, pid, req_id.strip(), tool, a)
@@ -1382,6 +1382,7 @@ def arrangement_apply(con: sqlite3.Connection, a: dict) -> dict:
 
 
 def stem_split(con: sqlite3.Connection, a: dict, folder: Path) -> dict:
+    deadline = time.monotonic() + 240
     pid = a.get("project_id")
     row, rev = _proj(con, pid)
     proj = {"id": row["id"], "name": row["name"], "bpm": int(row["bpm"]), "revision": rev}
@@ -1389,17 +1390,17 @@ def stem_split(con: sqlite3.Connection, a: dict, folder: Path) -> dict:
         try:
             import separation
         except ImportError:
-            result = sp.split_audio_to_stems(con, proj, a, folder)
+            result = sp.split_audio_to_stems(con, proj, a, folder, deadline=deadline)
             result["separator_used"] = "instant_dsp"
         else:
             try:
-                result = separation.separate_audio(folder, con, proj, a)
+                result = separation.separate_audio(folder, con, proj, a, deadline=deadline)
             except separation.SeparationError as exc:
                 raise DawError(exc.code, str(exc)) from None
         for stem in result["stems"]:
             digest = stem.pop("sha256", None)
             if digest:
-                _warm_preview_cache(folder, folder / stem["relative_path"], digest)
+                _warm_preview_cache(folder, folder / stem["relative_path"], digest, deadline=deadline)
         return result
     except sp.SamplePrepError as exc:
         raise DawError(exc.code, str(exc)) from None
@@ -1563,12 +1564,16 @@ def arrangement_render(con: sqlite3.Connection, a: dict, folder: Path) -> dict:
         raise DawError(exc.code, str(exc)) from None
 
 
-def _encode_preview_ogg_opus(path: Path, folder: Path) -> bytes | None:
+def _encode_preview_ogg_opus(path: Path, folder: Path, *, deadline=None) -> bytes | None:
     """Transcode a WAV deterministically to compact 48 kbps stereo Ogg Opus in RAM (~25x smaller)."""
     ffmpeg_bin = shutil.which("ffmpeg")
     if not ffmpeg_bin:
         return None
     try:
+        env = backends.runtime_tmp_env(folder, create_dirs=False)[0]
+        timeout = 60 if deadline is None else min(60, deadline - time.monotonic())
+        if timeout <= 0:
+            return None
         proc = _run_preview(
             [
                 ffmpeg_bin, "-hide_banner", "-loglevel", "error",
@@ -1578,8 +1583,8 @@ def _encode_preview_ogg_opus(path: Path, folder: Path) -> bytes | None:
             ],
             stdin=DEVNULL,
             capture_output=True,
-            timeout=60,
-            env=backends.runtime_tmp_env(folder, create_dirs=False)[0],
+            timeout=timeout,
+            env=env,
         )
         if proc.returncode == 0 and proc.stdout and len(proc.stdout) < path.stat().st_size:
             return proc.stdout
@@ -1595,7 +1600,7 @@ def _media_digest(path: Path, inode: int, size: int, mtime_ns: int) -> str:
         return hashlib.file_digest(fh, "sha256").hexdigest()
 
 
-def _warm_preview_cache(folder: Path, wav_path: Path, sha256: str) -> None:
+def _warm_preview_cache(folder: Path, wav_path: Path, sha256: str, *, deadline=None) -> None:
     """Best-effort atomic publication after a successful audio write."""
     cache = folder / "data" / "cache" / "previews"
     target = cache / f"{sha256}.ogg"
@@ -1603,7 +1608,9 @@ def _warm_preview_cache(folder: Path, wav_path: Path, sha256: str) -> None:
         backends._assert_no_symlinks(folder / "data", target, "preview cache")
         if target.is_file() and target.stat().st_size:
             return
-        encoded = _encode_preview_ogg_opus(wav_path, folder)
+        if deadline is not None and time.monotonic() >= deadline:
+            return
+        encoded = _encode_preview_ogg_opus(wav_path, folder, deadline=deadline)
         if not encoded:
             return
         cache.mkdir(parents=True, exist_ok=True)
@@ -1716,7 +1723,7 @@ def audio_meter(a: dict, folder: Path, ctx: dict) -> dict:
         raise DawError(exc.code, str(exc)) from None
 
 
-def media_analyze(con, a, folder):
+def media_analyze(con, a, folder, *, ro=False):
     import producer
 
     pid, rid = a.get("project_id"), a.get("audio_ref_id")
@@ -1727,11 +1734,12 @@ def media_analyze(con, a, folder):
         raise DawError("daw.bad_field", "target_bpm must be an integer in 20..320")
     if rid:
         with db.read_tx(con):
-            _, rev = _proj(con, pid)
-            if save and ("expected_revision" in a or "request_id" in a):
-                _, _, replay = _check_action(con, a, "media_analyze")
+            if save:
+                rev, _, replay = _check_action(con, a, "media_analyze")
                 if replay is not None:
                     return replay
+            else:
+                _, rev = _proj(con, pid)
             row = con.execute("SELECT record_json FROM daw_records WHERE project_id=? AND section='audio_refs' AND id=?",
                               (pid, rid)).fetchone()
             if row is None:
@@ -1739,7 +1747,8 @@ def media_analyze(con, a, folder):
             ref = json.loads(row[0])
     else:
         ref = {"relative_path": a["relative_path"]}
-    metrics = producer.analyze(folder, ref, a.get("prompt", ""), a.get("target_bpm"), a.get("target_key"))
+    metrics = producer.analyze(folder, ref, a.get("prompt", ""), a.get("target_bpm"), a.get("target_key"),
+                               read_only=bool(ro or not save))
     if not rid:
         return metrics
     result = dict(metrics, audio_ref_id=rid)
@@ -1751,9 +1760,8 @@ def media_analyze(con, a, folder):
         _put_record(con, pid, "audio_refs", ref)
         return result
 
-    # A plain save still checks the revision observed before metering.
-    command = {"expected_revision": rev, "request_id": uuid.uuid4().hex, **a}
-    return _project_action(con, command, "media_analyze", persist)
+    # Recheck the request and revision under the writer lock after metering.
+    return _project_action(con, a, "media_analyze", persist)
 
 
 def producer_session(con, a, folder):
@@ -1818,7 +1826,7 @@ def invoke(tool: str, arguments: dict, context: dict) -> dict:
         if write and backends.is_c_drive_path(db_path):
             raise DawError("daw.output_failed", "Writes require an app workspace off the system drive")
         folder = db_path.parent.parent
-        con = db.connect(context["db_path"], not write, no_sidecars=tool == "audio_read")
+        con = db.connect(context["db_path"], not write, no_sidecars=tool in ("audio_read", "media_analyze"))
         try:
             if tool in ("pack_list", "pack_set", "pack_update_plan"):
                 res = _packs(tool, a, context, con)
@@ -1827,7 +1835,7 @@ def invoke(tool: str, arguments: dict, context: dict) -> dict:
             elif tool in ("producer_session", "media_analyze"):
                 import producer
                 try:
-                    res = globals()[tool](con, a, folder)
+                    res = media_analyze(con, a, folder, ro=ro) if tool == "media_analyze" else producer_session(con, a, folder)
                 except (producer.ProducerError, sp.SamplePrepError, am.AudioMeterError) as exc:
                     raise DawError(exc.code, str(exc)) from None
             elif tool in ("track_action", "midi_render", "sfx_generate", "backend_install", "backend_remove",

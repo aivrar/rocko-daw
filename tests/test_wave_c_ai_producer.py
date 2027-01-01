@@ -178,12 +178,12 @@ class ProducerTests(unittest.TestCase):
     def test_concurrent_edit_wins_during_render(self):
         render = main.sp.prepare_sample
 
-        def edit_during_render(con, proj, args, folder):
+        def edit_during_render(con, proj, args, folder, **kwargs):
             if args["seed"] == 1:
                 edited = call(self.ctx, "project_edit", project_id=self.pid, expected_revision=self.rev,
                               request_id="manual", edits=[put("tracks", dict(id="hand", kind="audio"))])
                 self.assertTrue(edited["ok"], edited)
-            return render(con, proj, args, folder)
+            return render(con, proj, args, folder, **kwargs)
 
         with patch.object(main.sp, "prepare_sample", side_effect=edit_during_render):
             result = self.invoke(action="generate_takes", engine="synth_kit", num_takes=2, preset="minimal_hats",
@@ -225,6 +225,88 @@ class ProducerTests(unittest.TestCase):
         self.assertEqual(len(tracks), 2)
         self.assertIn(target, tracks)
 
+    def test_ace_commit_failures_remove_only_new_wavs(self):
+        source = self.folder / "data/source.wav"
+        main.sp.write_wav_stereo_pcm16(source, [.2] * 1600, [.2] * 1600, 16000)
+        outputs = self.folder / "data/outputs/ace_step"
+        bump = main.db.bump
+
+        def deny_commit(con, label, now):
+            result = bump(con, label, now)
+            if label == failing_tool:
+                def authorize(action, arg, *_):
+                    if action == sqlite3.SQLITE_TRANSACTION and arg == "COMMIT":
+                        return sqlite3.SQLITE_DENY
+                    return sqlite3.SQLITE_OK
+                con.set_authorizer(authorize)
+            return result
+
+        with patch.object(main.backends, "_try_ace_http_render", return_value=(source.read_bytes(), "local")):
+            for failing_tool in ("ace_flash_render", "producer_session"):
+                with patch.object(main.db, "bump", side_effect=deny_commit):
+                    if failing_tool == "ace_flash_render":
+                        result = self.invoke("ace_flash_render", prompt="test")
+                    else:
+                        result = self.invoke(action="generate_takes", engine="ace_step", num_takes=2,
+                                             expected_revision=self.rev, request_id="failed", prompt="test")
+                self.assertFalse(result["ok"], result)
+                self.assertIn("authorized", result["error"]["message"])
+                self.assertFalse(list(outputs.rglob("*.wav")))
+                self.assertFalse(records(self.ctx, self.pid, "audio_refs"))
+                self.assertEqual(self.invoke(action="plan")["revision"], self.rev)
+
+            saved = self.invoke("ace_flash_render", prompt="test")
+            self.assertTrue(saved["ok"], saved)
+            failing_tool = "ace_flash_render"
+            with patch.object(main.db, "bump", side_effect=deny_commit):
+                self.assertFalse(self.invoke("ace_flash_render", prompt="test")["ok"])
+            self.assertEqual((self.folder / saved["relative_path"]).read_bytes(), source.read_bytes())
+
+    def test_synth_timeout_interrupts_generation_before_publication(self):
+        synth = main.sp._synth_techno_loop
+        now = 0
+
+        def expire(*args, **kwargs):
+            nonlocal now
+            self.assertEqual(kwargs["deadline"], 480)
+            now = 481
+            return synth(*args, **kwargs)
+
+        with (patch.object(producer.time, "monotonic", side_effect=lambda: now),
+              patch.object(main.sp, "_synth_techno_loop", side_effect=expire),
+              patch.object(main.sp, "write_wav_stereo_pcm16") as write):
+            result = self.invoke(action="generate_takes", engine="synth_kit", bars=2,
+                                 expected_revision=self.rev, request_id="timeout", preset="minimal_hats")
+        self.assertEqual(result["error"]["code"], "producer.timeout")
+        write.assert_not_called()
+        self.assertFalse(records(self.ctx, self.pid, "audio_refs"))
+
+    def test_scoring_consumes_same_budget_as_all_ace_renders(self):
+        now = 0
+        budgets = []
+
+        def render(seed, **options):
+            nonlocal now
+            budgets.append(options["timeout_seconds"])
+            now += options["timeout_seconds"]
+            return dict(id=str(seed), relative_path="data/test.wav")
+
+        def score(*args, deadline):
+            nonlocal now
+            self.assertEqual(deadline, 480)
+            now += 50
+            return dict.fromkeys(producer.METRICS, 1)
+
+        with (patch.object(producer.time, "monotonic", side_effect=lambda: now),
+              patch.object(producer._Renders, "render", side_effect=render),
+              patch.object(producer, "analyze", side_effect=score) as analyze):
+            result = self.invoke(action="generate_takes", engine="ace_step", num_takes=2,
+                                 expected_revision=self.rev, request_id="timeout", prompt="test")
+        self.assertEqual(result["error"]["code"], "producer.timeout")
+        self.assertEqual(budgets, [240, 190])
+        self.assertEqual(analyze.call_count, 1)
+        self.assertFalse(records(self.ctx, self.pid, "audio_refs"))
+
     def test_host_entrypoint_revision_error(self):
         spec = importlib.util.spec_from_file_location("rocko_app_entry", ROOT / "src" / "main.py")
         entry = importlib.util.module_from_spec(spec)
@@ -234,11 +316,43 @@ class ProducerTests(unittest.TestCase):
         self.assertEqual(res["error"]["code"], "daw.revision_conflict")
         self.assertEqual(res["error"]["current_revision"], self.rev)
 
+    def test_analysis_save_guards_and_concurrent_revision(self):
+        wav = call(self.ctx, "sample_prep", project_id=self.pid, synth_preset="minimal_hats", target_bars=.25)
+        req = dict(audio_ref_id=wav["audio_ref_id"], save_to_ref=True)
+        revision = wav["revision"]
+        with patch.object(producer, "analyze") as analyze:
+            for extra in ({}, {"request_id": "save"}, {"expected_revision": revision}):
+                self.assertEqual(self.invoke("media_analyze", **req, **extra)["error"]["code"], "daw.bad_field")
+            self.assertEqual(self.invoke("media_analyze", **req, request_id="r1",
+                                         expected_revision=revision)["error"]["code"], "daw.request_conflict")
+            self.assertEqual(self.invoke("media_analyze", **req, request_id="stale",
+                                         expected_revision=revision - 1)["error"]["code"], "daw.revision_conflict")
+            analyze.assert_not_called()
+
+        def edit(*args, **kwargs):
+            self.assertFalse(kwargs["read_only"])
+            changed = call(self.ctx, "project_edit", project_id=self.pid, expected_revision=revision,
+                           request_id="race", edits=[put("markers", dict(id="m", name="New", tick=0))])
+            self.assertTrue(changed["ok"], changed)
+            return dict.fromkeys(producer.SUMMARY_FIELDS, 0)
+
+        with patch.object(producer, "analyze", side_effect=edit):
+            result = self.invoke("media_analyze", **req, request_id="late", expected_revision=revision)
+        self.assertEqual(result["error"]["code"], "daw.revision_conflict")
+        self.assertNotIn("analysis", records(self.ctx, self.pid, "audio_refs")[0])
+        with closing(sqlite3.connect(self.ctx["db_path"])) as con:
+            self.assertIsNone(con.execute("SELECT 1 FROM daw_requests WHERE request_id='late'").fetchone())
+
     def test_analysis_read_save_replay_and_stems(self):
         wav = call(self.ctx, "sample_prep", project_id=self.pid, synth_preset="minimal_hats", target_bars=1)
         self.assertTrue(wav["ok"], wav)
         by_id = dict(audio_ref_id=wav["audio_ref_id"])
-        analysis = self.invoke("media_analyze", read=True, **by_id)
+        with (patch("audio_analysis._local_clap", return_value=self.folder),
+              patch.object(main.backends, "runtime_tmp_env") as env):
+            for read in (True, False):
+                analysis = self.invoke("media_analyze", read=read, prompt="hats", **by_id)
+                self.assertEqual(analysis["scoring_mode"], "musical_dsp")
+            env.assert_not_called()
         self.assertTrue(analysis["ok"], analysis)
         self.assertIn("integrated_lufs", analysis)
         self.assertNotIn("analysis", records(self.ctx, self.pid, "audio_refs")[0])
@@ -246,7 +360,11 @@ class ProducerTests(unittest.TestCase):
         self.assertEqual(self.invoke("media_analyze", read=True, **cmd)["error"]["code"], "daw.read_only")
         saved = self.invoke("media_analyze", **cmd)
         self.assertTrue(saved["ok"], saved)
-        self.assertEqual(saved, self.invoke("media_analyze", **cmd))
+        with patch.object(producer, "analyze") as analyze:
+            self.assertEqual(saved, self.invoke("media_analyze", **cmd))
+            other = self.invoke("media_analyze", **cmd, prompt="different")
+            self.assertEqual(other["error"]["code"], "daw.request_conflict")
+            analyze.assert_not_called()
         ref = records(self.ctx, self.pid, "audio_refs")[0]
         self.assertEqual(ref["analysis"], {k: saved[k] for k in producer.SUMMARY_FIELDS})
         self.assertEqual(saved["revision"], wav["revision"] + 1)
@@ -257,6 +375,10 @@ class ProducerTests(unittest.TestCase):
 
 def test_manifest_limit_and_host():
     assert MANIFEST.stat().st_size <= 58000
+    schema = SCHEMAS["media_analyze"]["input_schema"]
+    assert schema["properties"]["expected_revision"] == {"type": "integer", "minimum": 1}
+    assert schema["properties"]["request_id"] == {"type": "string", "maxLength": 128}
+    assert not {"request_id", "expected_revision"}.intersection(schema.get("required", []))
     assert json.loads(MANIFEST.read_text(encoding="utf-8"))["version"] == "1.3.0"
     if load_manifest_file:
         assert load_manifest_file(MANIFEST, expected_app_id="rocko-daw").version == "1.3.0"

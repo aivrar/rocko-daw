@@ -579,7 +579,7 @@ test('Wave C ranked generation orders cards and promotes the chosen ref on the o
   assert.deepEqual(generation, {
     tool: 'producer_session', action: 'generate_takes', project_id: 'p', expected_revision: 1,
     prompt: 'tight drums', engine: 'synth_kit', num_takes: 2, start_tick: 721,
-    duration_seconds: 16, root: 'F', scale: 'minor', bpm: 128,
+    duration_seconds: 16, bars: 9, root: 'F', scale: 'minor', bpm: 128,
   });
   assert.equal(run('undoStack.length + redoStack.length'), 0);
   assert.equal(run('selectedClipId'), 'comp');
@@ -594,9 +594,34 @@ test('Wave C ranked generation orders cards and promotes the chosen ref on the o
   assert.ok(promotionId && promotionId !== request_id);
   assert.deepEqual(promotion, {
     tool: 'producer_session', action: 'promote_take', project_id: 'p', expected_revision: 2,
-    clip_id: 'comp', audio_ref_id: 'second',
+    active_clip_id: 'comp', audio_ref_id: 'second',
   });
   assert.match(get('dock-ai-out').textContent, /Using #2/);
+});
+
+test('Wave C bounds ranked durations, maps tempo to bars and limits prompts on both engines', async () => {
+  assert.match(source('index.html'), /id="dock-ai-prompt"[^>]*maxlength="1000"/);
+  const calls = [];
+  const { get, run } = appHarness((tool, args, options) => {
+    calls.push({ tool, ...args, timeout: options.timeoutMs });
+    return tool === 'producer_session' ? rankedResult : { clip_id: 'c' };
+  });
+  get('dock-ai-prompt').value = 'a'.repeat(1100);
+  get('dock-ai-engine').value = 'synth_kit';
+  for (const [takes, seconds, bpm, duration, bars] of [
+    [2, 240, 120, 120, 16], [3, 5, 40, 8, 2], [4, 12, 100, 12, 5], [1, 240, 120, 240, undefined],
+  ]) {
+    run(`currentProject.bpm = ${bpm}`);
+    get('dock-ai-takes').value = String(takes);
+    get('dock-ai-dur').value = String(seconds);
+    await get('btn-dock-ai-gen').click();
+    const call = calls.shift();
+    assert.equal(call.tool, takes === 1 ? 'ace_flash_render' : 'producer_session');
+    assert.equal(call.timeout, 600000);
+    assert.equal(call.duration_seconds, duration);
+    assert.equal(call.bars, bars);
+    assert.equal(call.prompt, 'a'.repeat(1000));
+  }
 });
 
 test('Wave C audition is read-only, replaces the old source, and Stop cancels a pending load', async () => {
@@ -650,14 +675,41 @@ test('Wave C analysis saves only the selected audio ref and respects key confide
   assert.equal(calls.length, 0);
   run("selectedClipId = 'beat'");
   await get('btn-analyze-clip').click();
-  assert.deepEqual(calls[0], { tool: 'media_analyze', project_id: 'p', audio_ref_id: 'wav', save_to_ref: true });
+  const { request_id, ...save } = calls[0];
+  assert.match(request_id, /^ana-/);
+  assert.deepEqual(save, { tool: 'media_analyze', project_id: 'p', audio_ref_id: 'wav',
+    save_to_ref: true, expected_revision: 1 });
+  assert.equal(run('currentProject.revision'), 2);
   assert.equal(get('clip-inspector-readout').textContent, '128 BPM · F min · drums · -11.4 LUFS');
   assert.equal(get('lcd-key').textContent, 'F MIN');
   await get('btn-dock-analyze').click();
+  assert.equal(calls[1].expected_revision, 2);
+  assert.notEqual(calls[1].request_id, request_id);
   assert.equal(get('lcd-key').textContent, 'F MIN');
   assert.match(get('clip-inspector-readout').textContent, /0\.0 LUFS/);
   run("selectedClipId = 'midi'; updateClipInspectorBar()");
   assert.doesNotMatch(get('clip-inspector-readout').textContent, /LUFS/);
+});
+
+test('Wave C loads saved badges and resolves analysis revisions after queued edits', async () => {
+  const calls = [];
+  const { get, run } = appHarness((tool, args) => {
+    calls.push(args);
+    return { ok: false, error: { code: 'daw.revision_conflict', message: 'Conflict' } };
+  });
+  run(`
+    clips = [{id: 'beat', audio_ref_id: 'wav'}];
+    audioRefs = [{id: 'wav', analysis: {bpm_estimate: 111, predicted_role: 'bass'}}];
+    selectedClipId = 'beat';
+    updateClipInspectorBar();
+    enqueueEdit(async () => { currentProject.revision = 6; });
+  `);
+  assert.equal(get('clip-inspector-readout').textContent, '111 BPM \u00b7 bass');
+  assert.equal(get('prod-analysis').textContent, '111 BPM \u00b7 bass');
+  await get('btn-dock-analyze').click();
+  assert.equal(calls[0].expected_revision, 6);
+  assert.equal(run('currentProject.revision'), 7);
+  assert.equal(get('banner').textContent, 'Conflict');
 });
 
 test('Wave C ignores a stale plan, analysis and late generation after switching projects', async () => {
@@ -671,6 +723,7 @@ test('Wave C ignores a stale plan, analysis and late generation after switching 
   assert.equal(get('prod-plan-preview').hidden, true);
   run("clips = [{id: 'beat', audio_ref_id: 'wav'}]; selectedClipId = 'beat'");
   const analysis = get('btn-analyze-clip').click();
+  await new Promise(resolve => setImmediate(resolve));
   run("selectedClipId = 'other'");
   respond(metrics);
   await analysis;
@@ -690,9 +743,9 @@ test('Wave C ignores a stale plan, analysis and late generation after switching 
 
 test('Wave C forwards the selected separator to manual and automatic splits and reports the one used', async () => {
   const splits = [];
-  const { get, run } = appHarness((tool, args) => {
+  const { get, run } = appHarness((tool, args, options) => {
     if (tool === 'ace_flash_render') return { clip_id: 'generated', audio_ref_id: 'new', start_tick: 99 };
-    splits.push({ tool, ...args });
+    splits.push({ tool, ...args, timeout: options.timeoutMs });
     return { stems: [1, 2, 3, 4], separator_used: 'studio_htdemucs' };
   });
   run("clips = [{id: 'beat', audio_ref_id: 'wav', start_tick: 480}]; selectedClipId = 'beat'");
@@ -709,6 +762,7 @@ test('Wave C forwards the selected separator to manual and automatic splits and 
   const render = get('btn-dock-ai-gen').click();
   get('stem-quality-mode').value = 'instant_dsp';
   await render;
+  assert.deepEqual(splits.map(s => s.timeout), [600000, 600000]);
   assert.equal(splits[1].quality_mode, 'auto');
   assert.equal(splits[1].mute_source_clip_id, 'generated');
   assert.match(get('banner').textContent, /Studio HTDemucs/);

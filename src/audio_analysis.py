@@ -7,6 +7,7 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+import time
 import wave
 
 import audio_meter
@@ -32,29 +33,34 @@ def _unit(x):
 
 
 def _read_prefix(path, seconds):
-    # The public reader decodes the entire file. Use its PCM decoder directly
-    # for long takes, retaining only two additional frames for the real seam.
+    # Include the two real seam frames in the decode budget even at 192 kHz.
+    max_frames = 2_880_000
     with wave.open(str(path), "rb") as wav:
         channels, width, rate, frames = wav.getparams()[:4]
         if channels not in (1, 2) or width not in (1, 2, 3, 4) or not 8000 <= rate <= 192000:
             raise AudioAnalysisError("analysis.bad_wav", "Expected mono or stereo PCM at 8–192 kHz")
-        limit = seconds * rate
+        if frames <= 0:
+            raise AudioAnalysisError("analysis.bad_wav", "Empty WAV")
+        limit = min(frames, seconds * rate, max_frames)
         if frames > limit:
-            left, right, _ = sample_prep._decode_pcm(wav.readframes(limit), limit, channels, width, rate)
+            limit = min(limit, max_frames - 2)
+        left, right, _ = sample_prep._decode_pcm(wav.readframes(limit), limit, channels, width, rate)
+        if frames > limit:
             wav.setpos(frames - 2)
             end_l, end_r, _ = sample_prep._decode_pcm(wav.readframes(2), 2, channels, width, rate)
             return left, right, rate, frames, channels, end_l, end_r
-    left, right, rate = sample_prep.read_wav_stereo_float(path)
     return left, right, rate, frames, channels, left[-2:], right[-2:]
 
 
-def _levels(left, right, rate, channels):
+def _levels(left, right, rate, channels, *, deadline=None):
     # Feed the DAW's continuous BS.1770 and 4x peak meter from decoded PCM.
     meter = audio_meter._ProgramMeter(rate, channels)
     peak = energy = 0.0
     envelope = []
     hop = round(rate / 100)
     for start in range(0, len(left), hop):
+        if deadline is not None and time.monotonic() >= deadline:
+            raise AudioAnalysisError("producer.timeout", "Take scoring timed out")
         a, b = left[start:start + hop], right[start:start + hop]
         power = (math.sumprod(a, a) + math.sumprod(b, b)) / 2
         envelope.append(power / len(a))
@@ -297,7 +303,7 @@ def _clap_inference(path, prompt, checkpoint):
         return torch.nn.functional.cosine_similarity(a, b).item()
 
 
-def score_with_clap(wav_path, prompt, app_dir):
+def score_with_clap(wav_path, prompt, app_dir, *, deadline=None):
     """Return normalized similarity or None. No implicit model or tokenizer downloads."""
     if not app_dir or not prompt.strip():
         return None
@@ -310,12 +316,14 @@ def score_with_clap(wav_path, prompt, app_dir):
             return None
         env, tmp = backends.runtime_tmp_env(app)
         env.update(HF_HUB_OFFLINE="1", TRANSFORMERS_OFFLINE="1", HF_HUB_DISABLE_TELEMETRY="1",
-                   TORCH_FORCE_WEIGHTS_ONLY_LOAD="1", CUDA_CACHE_PATH=str(tmp / "cuda"),
-                   TRANSFORMERS_CACHE=env["HF_HUB_CACHE"], PYTHONDONTWRITEBYTECODE="1",
-                   NUMBA_CACHE_DIR=str(tmp / "numba"), MPLCONFIGDIR=str(tmp / "mpl"))
+                   TORCH_FORCE_WEIGHTS_ONLY_LOAD="1",
+                   TRANSFORMERS_CACHE=env["HF_HUB_CACHE"], PYTHONDONTWRITEBYTECODE="1")
+        timeout = 60 if deadline is None else min(60, deadline - time.monotonic())
+        if timeout <= 0:
+            return None
         proc = subprocess.run(
             [sys.executable, str(Path(__file__).resolve()), str(Path(wav_path).resolve()), str(checkpoint)],
-            cwd=tmp, env=env, timeout=60, input=prompt, encoding="utf-8", capture_output=True, check=True,
+            cwd=tmp, env=env, timeout=timeout, input=prompt, encoding="utf-8", capture_output=True, check=True,
         )
         similarity = float(proc.stdout.strip().splitlines()[-1])
         if math.isfinite(similarity):
@@ -381,7 +389,8 @@ def score_candidate(analysis, target_bpm=None, target_key=None, clap_score=None)
 
 
 def analyze_audio_file(wav_path: Path, prompt: str = "", target_bpm: float | None = None,
-                       target_key: str | None = None, app_dir: Path | None = None) -> dict:
+                       target_key: str | None = None, app_dir: Path | None = None, *,
+                       read_only: bool = False, deadline: float | None = None) -> dict:
     """Analyze at most a minute. Duration and bar count describe the whole take."""
     path = Path(wav_path)
     if backends.is_c_drive_path(path):
@@ -392,7 +401,7 @@ def analyze_audio_file(wav_path: Path, prompt: str = "", target_bpm: float | Non
         left, right, rate, frames, channels, end_l, end_r = _read_prefix(path, 60)
     except (OSError, EOFError, wave.Error, ValueError, sample_prep.SamplePrepError) as exc:
         raise AudioAnalysisError("analysis.bad_wav", f"Cannot analyze WAV: {exc}") from exc
-    energy, levels = _levels(left, right, rate, channels)
+    energy, levels = _levels(left, right, rate, channels, deadline=deadline)
     bpm, confidence, offset = _tempo(energy, rate / round(rate / 100), target_bpm)
     bands, zcr, chroma = _spectrum(left, right, rate)
     root, mode, key_confidence = _key(chroma)
@@ -406,7 +415,9 @@ def analyze_audio_file(wav_path: Path, prompt: str = "", target_bpm: float | Non
 
     jump = max(discontinuity(left, end_l), discontinuity(right, end_r))
     seam = _unit(1 - jump / max(0.01, levels["peak_linear"]))
-    clap = None if levels["is_silent"] else score_with_clap(path, prompt, app_dir)
+    clap = None
+    if not read_only and not levels["is_silent"]:
+        clap = score_with_clap(path, prompt, app_dir, deadline=deadline)
     result = {
         **levels, "duration_s": round(frames / rate, 4), "sample_rate": rate,
         "bpm_estimate": bpm, "bpm_confidence": confidence, "downbeat_offset_s": offset,

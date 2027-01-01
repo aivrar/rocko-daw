@@ -7,6 +7,7 @@ import hashlib
 import json
 from pathlib import Path
 import sqlite3
+import time
 import uuid
 
 import audio_meter
@@ -159,7 +160,8 @@ class _Renders:
     Only selected records reach the live DB. A concurrent edit or replay can
     discard all provisional WAVs without unlinking another session's media.
     """
-    def __init__(self, scratch, folder, settings):
+    def __init__(self, scratch, folder, settings, deadline):
+        self.deadline = deadline
         self.con, self.folder, self.settings = scratch, folder, settings
         self.project = {"id": _id("batch"), "bpm": settings["bpm"]}
         scratch.row_factory = sqlite3.Row
@@ -173,6 +175,7 @@ class _Renders:
         bpm = self.settings["bpm"]
         if preset:
             render = sp.prepare_sample
+            render_kwargs = {"deadline": self.deadline} if self.deadline is not None else {}
             options.update(synth_preset=preset, target_bars=bars, root=self.settings["root"],
                            scale=self.settings["scale"], seamless_loop_ms=6, fade_in_ms=1, fade_out_ms=3)
             if variation:
@@ -180,19 +183,28 @@ class _Renders:
                 options.update(pitch_semitones=((seed % 7) - 3) * .018, lowpass_hz=11500 + (seed * 997 % 8200))
         else:
             render = backends.ace_flash_render
-        result = render(self.con, self.project, dict(options, seed=seed, bpm=bpm), self.folder)
+            render_kwargs = {"created_files": self.files, "deadline": self.deadline}
+        result = render(self.con, self.project, dict(options, seed=seed, bpm=bpm), self.folder, **render_kwargs)
         row = self.con.execute("SELECT record_json FROM daw_records WHERE section='audio_refs' AND id=?",
                                (result["audio_ref_id"],)).fetchone()
         ref = json.loads(row[0])
         path = sp._checked_data_file(self.folder, ref["relative_path"])
-        self.files.add(path)
         ref.update(id=_id("aref"), seed=seed)
         if preset:
+            self.files.add(path)
             ref.update(root=self.settings["root"], scale=self.settings["scale"])
         return ref
 
 
+def _take_budget(deadline):
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise ProducerError("producer.timeout", "Take generation and scoring exceeded 480 seconds")
+    return remaining
+
+
 def _produce(folder, con, proj, args, builder):
+    deadline = time.monotonic() + 480 if builder is _takes else None
     folder = folder.resolve()
     pid = proj["id"]
     args = {"project_id": pid, "action": "generate_takes" if builder is _takes else "commit", **args}
@@ -205,7 +217,7 @@ def _produce(folder, con, proj, args, builder):
     settings = _settings(args, proj, takes=builder is _takes)
     backends._assert_no_symlinks(folder / "data", folder / "data" / "outputs" / "samples", "samples")
     with closing(sqlite3.connect(":memory:", isolation_level=None)) as scratch:
-        batch = _Renders(scratch, folder, settings)
+        batch = _Renders(scratch, folder, settings, deadline)
         keep = set()
         try:
             records, receipt = builder(batch, proj, args)
@@ -222,6 +234,8 @@ def _produce(folder, con, proj, args, builder):
                         con.execute("INSERT INTO daw_records (project_id, section, id, record_json) VALUES (?,?,?,?)",
                                     (pid, section, row["id"], main._record_json(row)))
                 main._validate_integrity(con, pid)
+                if deadline is not None:
+                    _take_budget(deadline)
                 published = True
                 return receipt
 
@@ -230,7 +244,8 @@ def _produce(folder, con, proj, args, builder):
             if published:
                 keep = {folder / ref["relative_path"] for ref in records["audio_refs"]}
                 for ref in records["audio_refs"]:
-                    main._warm_preview_cache(folder, folder / ref["relative_path"], ref["sha256"])
+                    main._warm_preview_cache(folder, folder / ref["relative_path"], ref["sha256"],
+                                             deadline=deadline)
             return result
         finally:
             for path in batch.files - keep:
@@ -322,7 +337,7 @@ METRICS = SUMMARY_FIELDS + ("score", "scoring_mode", "peak_dbfs", "rms_dbfs", "d
                             "band_energies", "notes", "clap_score")
 
 
-def analyze(app_dir, ref, prompt="", target_bpm=None, target_key=None):
+def analyze(app_dir, ref, prompt="", target_bpm=None, target_key=None, *, read_only=False, deadline=None):
     path = sp._checked_data_file(app_dir, ref.get("relative_path"))
     try:
         import audio_analysis
@@ -339,7 +354,8 @@ def analyze(app_dir, ref, prompt="", target_bpm=None, target_key=None):
     else:
         try:
             levels = audio_analysis.analyze_audio_file(path, prompt=prompt, target_bpm=target_bpm,
-                                                       target_key=target_key, app_dir=app_dir)
+                                                       target_key=target_key, app_dir=app_dir,
+                                                       read_only=read_only, deadline=deadline)
             if "score" not in levels or "scoring_mode" not in levels:
                 levels.update(audio_analysis.score_candidate(levels, target_bpm, target_key))
         except audio_analysis.AudioAnalysisError as exc:
@@ -348,6 +364,7 @@ def analyze(app_dir, ref, prompt="", target_bpm=None, target_key=None):
 
 
 def _takes(batch, proj, args):
+    deadline = batch.deadline
     settings = batch.settings
     count = _integer(args, "num_takes", 3, 2, 4)
     duration = _integer(args, "duration_seconds", 16, 8, 120)
@@ -381,18 +398,25 @@ def _takes(batch, proj, args):
     mode = "minor" if theory.SCALES[settings["scale"]][2] == 3 else "major"
     target_key = f"{settings['root']} {mode}"
     for i in range(count):
+        remaining = _take_budget(deadline)
+        if engine == "ace_step" and remaining < 10:
+            raise ProducerError("producer.timeout", "Insufficient time for another ACE-Step take")
         seed = (base + i) % 2**32
         try:
             if engine == "synth_kit":
                 ref = batch.render(seed, preset=preset, bars=settings["bars"], variation=True)
             else:
-                ref = batch.render(seed, prompt=prompt, duration_seconds=duration, timeout_seconds=480 // count)
-            metrics = analyze(batch.folder, ref, prompt, settings["bpm"], target_key)
+                timeout = min(480 // count, int(remaining))
+                ref = batch.render(seed, prompt=prompt, duration_seconds=duration, timeout_seconds=timeout)
+            _take_budget(deadline)
+            metrics = analyze(batch.folder, ref, prompt, settings["bpm"], target_key, deadline=deadline)
+            _take_budget(deadline)
             ref.update(take_group_id=group, analysis=metrics)
             candidate = {k: metrics[k] for k in (*SUMMARY_FIELDS[:-1], "score", "scoring_mode")}
             candidate.update(seed=seed, audio_ref_id=ref["id"], relative_path=ref["relative_path"])
             ranked.append((candidate, ref))
         except (backends.BackendError, sp.SamplePrepError, audio_meter.AudioMeterError, ProducerError, OSError) as exc:
+            _take_budget(deadline)
             errors.append(f"Seed {seed}: {str(exc)[:160]}")
     if not ranked:
         raise ProducerError("producer.render_failed", errors[0])
