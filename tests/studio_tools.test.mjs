@@ -4,7 +4,9 @@ import { fileURLToPath } from 'node:url';
 import { spawnSync } from 'node:child_process';
 import { DawAudioEngine } from '../ui/audio_engine.js';
 import { ProPianoRoll, patternTick, STEP_TICKS } from '../ui/piano_roll.js';
-import { buildRack } from '../ui/fx_rack.js';
+import { ArrangementTimeline } from '../ui/arrangement.js';
+import { MasterScopeVisualizer, drawEqSpectrumOverlay } from '../ui/scope.js';
+import { buildRack, defaultParamsFor } from '../ui/fx_rack.js';
 import * as showcase from '../ui/showcase.js';
 import test from 'node:test';
 import { runInNewContext } from 'node:vm';
@@ -106,7 +108,11 @@ function appHarness(invoke) {
     value: '', dataset: {}, classList: { toggle() {}, add() {}, remove() {} },
     addEventListener(name, fn) { this[name] = fn; },
     focus() { document.activeElement = this; }, select() {},
-    append() {}, replaceChildren() {}, appendChild() {},
+    children: [], add(item) { this.append(item); }, get lastChild() { return this.children.at(-1); },
+    reportValidity: () => true, setAttribute(key, value) { this[key] = value; },
+    append(...items) { this.children.push(...items); },
+    replaceChildren(...items) { this.children = items; }, appendChild(item) { this.append(item); },
+    replaceWith(item) { this.replacement = item; },
   });
   const get = id => {
     if (!nodes.has(id)) nodes.set(id, element());
@@ -117,10 +123,12 @@ function appHarness(invoke) {
   const stub = class {};
   const app = source('app.js');
   const context = {
-    ...showcase, DawAudioEngine, patternTick, STEP_TICKS, TICKS_PER_BAR: 1920,
+    ...showcase, DawAudioEngine, defaultParamsFor, drawEqSpectrumOverlay,
+    Option: class { constructor(text, value) { this.text = text; this.value = value; } },
+    patternTick, STEP_TICKS, TICKS_PER_BAR: 1920,
     document, window, requestAnimationFrame() {}, connect: () => ({ invoke }),
     MasterScopeVisualizer: stub, LedMeterState: stub, ArrangementTimeline: stub, ProPianoRoll: stub,
-    wireLabs: () => ({ setLastWav() {}, updateRack() {} }), Blob, atob,
+    wireLabs: () => ({ setLastWav() {}, updateRack() {} }), Blob, atob, setTimeout, clearTimeout,
   };
   const run = code => runInNewContext(code, context);
   run(app.slice(app.indexOf('const APP_ID')) + `
@@ -545,4 +553,408 @@ test('filter Q uses dB and limiter curve caps both polarities', () => {
   assert.equal(filters[1].Q.value, 20 * Math.log10(0.5));
   assert.ok(Math.abs(cap.curve.at(-1) - 10 ** (-6 / 20)) < 1e-7);
   assert.equal(cap.curve[0], -cap.curve.at(-1));
+});
+
+// Wave B3. Inspect graph edges as well as settings so a parallel master path
+// or a stale send after a routing change fails the regression.
+function graphHarness() {
+  const { engine, starts } = audioHarness();
+  const ctx = engine.ctx;
+  const node = extra => ({
+    outputs: new Set(),
+    connect(dest, channel = 0) { this.outputs.add(dest); dest.channel = channel; return dest; },
+    disconnect(dest) { if (dest) this.outputs.delete(dest); else this.outputs.clear(); },
+    ...extra,
+  });
+  const createGain = ctx.createGain;
+  ctx.createGain = () => node({ gain: createGain().gain });
+  ctx.createChannelSplitter = () => node();
+  ctx.createAnalyser = () => node({
+    getFloatTimeDomainData(out) { out.fill(this.channel ? 0.25 : 0); },
+    getByteFrequencyData(out) { out.fill(88); },
+  });
+  engine.masterGain = ctx.createGain();
+  return { engine, ctx, starts };
+}
+
+test('group output, shared pre/post aux sends, mute, solo and live re-routing', () => {
+  const { engine, ctx } = graphHarness();
+  const track = { id: 't', output_bus_id: 'group', solo: true, gain: 0, sends: [
+    { bus_id: 'aux', level: 0.6, pre_fader: true },
+    { bus_id: 'aux', level: 0.3, pre_fader: false },
+  ] };
+  const buses = [{ id: 'group', kind: 'bus' }, { id: 'aux', kind: 'aux' }];
+  engine.setTrackRacks([track, ...buses]);
+  const input = engine.trackOutput(ctx, 't');
+  const strip = engine.trackStrips.get('t');
+  const group = engine.trackStrips.get('group');
+  const aux = engine.trackStrips.get('aux');
+  const [pre, post] = strip.sends;
+  assert.deepEqual([...strip.output.outputs], [group.input, post.node]);
+  assert.ok(group.output.outputs.has(engine.masterGain));
+  assert.ok(group.mixGain.gain.value > 0 && aux.mixGain.gain.value > 0);
+  assert.ok(strip.autoGain.outputs.has(pre.node));
+  assert.equal(pre.node.gain.value, 0.6);
+  assert.equal(post.node.gain.value, 0.3);
+  for (const send of [pre, post]) assert.deepEqual([...send.node.outputs], [aux.input]);
+  engine.setTrackRacks([{ ...track, mute: true }, ...buses]);
+  assert.equal(pre.node.gain.value, 0);
+  engine.setTrackRacks([{ id: 't', output_bus_id: 'gone' }]);
+  assert.equal(engine.trackOutput(ctx, 't'), input);
+  assert.deepEqual([...strip.output.outputs], [engine.masterGain]);
+  assert.ok(!strip.autoGain.outputs.has(pre.node));
+  assert.equal(pre.node.outputs.size + post.node.outputs.size, 0);
+});
+
+test('routing rejects self, indirect output and mixed aux feedback cycles', () => {
+  const { engine, ctx } = graphHarness();
+  engine.setTrackRacks([
+    { id: 'a', output_bus_id: 'b', sends: [{ bus_id: 'a' }] },
+    { id: 'b', output_bus_id: 'c' },
+    { id: 'c', output_bus_id: 'a', sends: [{ bus_id: 'b' }, { bus_id: 'd' }] },
+    { id: 'd', sends: [{ bus_id: 'a' }] },
+  ]);
+  engine.trackOutput(ctx, 'a');
+  const [a, b, c, d] = ['a', 'b', 'c', 'd'].map(id => engine.trackStrips.get(id));
+  assert.ok(a.output.outputs.has(b.input) && b.output.outputs.has(c.input));
+  assert.ok(c.output.outputs.has(engine.masterGain));
+  assert.equal(c.sends.length, 1);
+  assert.ok(c.sends[0].node.outputs.has(d.input));
+  assert.equal(a.sends.length + d.sends.length, 0);
+});
+
+test('strip meter reads split PCM, FFT attaches lazily and switches EQ sides cleanly', () => {
+  const { engine, ctx } = graphHarness();
+  engine.setTrackRacks([{ id: 't', fx_chain: [{ type: 'eq3' }] }]);
+  engine.trackOutput(ctx, 't');
+  assert.deepEqual(engine.getTrackMeter('t'), { l: 0, r: 0.6 });
+  assert.equal(engine._fftTap, null);
+  const bins = new Uint8Array(512);
+  assert.ok(engine.getTrackFftSpectrum('t', bins, 'pre'));
+  assert.equal(bins[10], 88);
+  const before = engine._fftTap;
+  assert.equal(before.analyser.fftSize, 1024);
+  assert.equal(before.source, engine.racks.get('t').eqInput);
+  engine.getTrackFftSpectrum('t', bins);
+  assert.equal(engine._fftTap.source, engine.racks.get('t').eqOutput);
+  assert.ok(!before.source.outputs.has(before.analyser));
+  engine.releaseTrackFft();
+  assert.equal(engine._fftTap, null);
+  const simple = audioHarness().engine;
+  simple.trackOutput(simple.ctx, 't');
+  assert.deepEqual(simple.getTrackMeter('t'), { l: 0, r: 0 });
+  assert.equal(simple.getTrackFftSpectrum('t', bins), false);
+});
+
+test('Pro-EQ 3 combines exact biquad magnitudes in dB and tolerates mock nodes', () => {
+  const { engine: { ctx } } = audioHarness();
+  const rack = buildRack(ctx, [{ type: 'eq3' }, { type: 'eq3', enabled: false }]);
+  const hz = Float32Array.of(60, 1000, 12000);
+  assert.equal(rack.getEqFrequencyResponse(hz), null);
+  assert.deepEqual(rack.eqFilters.map(f => f.type), ['lowshelf', 'peaking', 'highshelf']);
+  rack.eqFilters.forEach((f, i) => {
+    f.getFrequencyResponse = (freqs, mag, phase) => {
+      assert.equal(freqs, hz);
+      assert.equal(phase.length, hz.length);
+      mag.set([[2, 1, 1], [0.5, 2, 1], [1, 2, 0.5]][i]);
+    };
+  });
+  const db = rack.getEqFrequencyResponse(hz);
+  assert.ok(db instanceof Float32Array);
+  assert.deepEqual(Array.from(db, v => Math.round(v * 100)), [0, 1204, -602]);
+});
+
+test('marquee selects active notes only, group moves on a triplet grid and deletes by ID', () => {
+  const canvas = {
+    style: {}, getBoundingClientRect: () => ({ left: 0, top: 0 }),
+    addEventListener(type, fn) { this[type] = fn; },
+  };
+  let moves, removed, inserted;
+  const roll = new ProPianoRoll({
+    gridCanvas: canvas, onMoveNotes: m => { moves = m; }, onDeleteNotes: ids => { removed = ids; },
+    onToggleNote: (pitch, step) => { inserted = step * STEP_TICKS; },
+  });
+  roll.draw = roll._syncSizes = () => {};
+  const clips = ['c', 'ghost'].map(id => ({ id, track_id: 't', length_ticks: 1920, offset_ticks: 30 }));
+  const notes = [60, 62, 60].map((pitch, i) => ({
+    id: String(i), clip_id: i === 2 ? 'ghost' : 'c', start_tick: i === 1 ? 270 : 150, pitch, length_ticks: 120,
+  }));
+  roll.setData({ tracks: [{ id: 't' }], clips, notes, selectedTrackId: 't' });
+  for (const ticks of [120, 240, 160, 60, 80]) {
+    roll.setGridDivision(ticks);
+    assert.equal(roll.gridTicks, ticks);
+    assert.equal(Math.round(roll._gridStep(roll.stepW * ticks / 120 + 1) * 120), ticks);
+  }
+  const ptr = (clientX, pitch, shiftKey = false) => ({
+    button: 0, clientX, clientY: (roll.maxPitch - pitch + 0.5) * roll.rowH, shiftKey,
+  });
+  canvas.pointerdown(ptr(10, 63, true));
+  canvas.pointermove(ptr(65, 59));
+  canvas.pointerup();
+  assert.deepEqual([...roll.selectedNoteIds], ['0', '1']);
+  canvas.pointerdown(ptr(44, 62));
+  canvas.pointermove(ptr(58, 64));
+  canvas.pointerup();
+  assert.deepEqual(moves, [{ id: '0', start_tick: 230, pitch: 62 }, { id: '1', start_tick: 350, pitch: 64 }]);
+  assert.ok(roll.deleteSelectedNotes());
+  assert.deepEqual(removed, ['0', '1']);
+  assert.equal(roll.deleteSelectedNotes(), false);
+  canvas.pointerdown(ptr(14, 65));
+  assert.equal(inserted, 80);
+});
+
+test('timeline reaches 960 px/bar and Alt-click cycles the exact unsnapped breakpoint', () => {
+  const canvas = { getBoundingClientRect: () => ({ left: 0, top: 0 }), addEventListener(k, fn) { this[k] = fn; } };
+  const point = { tick: 213, value: 0, curve: 'linear' };
+  const timeline = new ArrangementTimeline(canvas, null, {
+    onEditAutomation: event => {
+      assert.equal(event.tick, 213);
+      assert.equal(event.value, 0);
+      point.curve = event.curve;
+    },
+  });
+  timeline.draw = () => {};
+  timeline.setZoom(2000);
+  assert.equal(timeline.barWidth, 960);
+  timeline.tracks = [{ id: 't' }];
+  timeline.trackViews.set('t', 'pan');
+  timeline.automation = [{ track_id: 't', param: 'pan', points: [point] }];
+  for (const curve of ['exp', 'step', 'linear']) {
+    canvas.pointerdown({ button: 0, clientX: 106.5, clientY: 140, altKey: true });
+    assert.equal(point.curve, curve);
+  }
+});
+
+test('pad samples start on the audio clock, record on the selected track and replay through the sampler', () => {
+  const { engine, starts } = graphHarness();
+  engine.ctx.currentTime = 0.5;
+  engine.triggerSamplerPad('t', 36, 'a', 90);
+  assert.equal(starts[0].buffer, engine.audioBuffers.get('a').buffer);
+  assert.equal(starts[0].when, 0.5);
+  const { run, get, window } = appHarness(() => {});
+  assert.equal(get('pad-grid').children.length, 16);
+  run(`
+    tracks[0].kind = 'midi';
+    recording = engine.playing = dockOpen = true;
+    armedTrackIds.add('other');
+    engine.ctx = { currentTime: 0 };
+    engine.triggerSamplerPad = (...args) => { globalThis.hit = args; };
+    dockTab = 'pads';
+    padAssignments.set('t', new Map([[36, 'a']]));
+  `);
+  window.keydown({ code: 'Digit1', key: '1', preventDefault() {} });
+  assert.equal(run('hit.join()'), 't,36,a,104');
+  assert.equal(run('recordedNotesBuffer[0].trackId'), 't');
+  run(`
+    const ev = recordedNotesBuffer[0];
+    clips = [ev.newClip];
+    notes = [{id: ev.id, pitch: ev.pitch, start_tick: 0, clip_id: ev.clipId}];
+    rebuildMidiStepIndex();
+  `);
+  assert.equal(run('scheduleForStep(0)[0].samplerPad'), true);
+  assert.equal(run('scheduleForStep(0)[0].audioRefId'), 'a');
+});
+
+test('inline rename commits once, Escape cancels, transforms and stems use current revisions', async () => {
+  const calls = [];
+  const { run, get } = appHarness((tool, args) => { calls.push({ tool, ...args }); return {}; });
+  run(`
+    tracks[0].name = 'Old';
+    const label = document.createElement('span');
+    wireTrackName(label, tracks[0]);
+    label.dblclick();
+    label.replacement.value = '  Lead  ';
+    label.replacement.keydown({ key: 'Enter', stopPropagation() {}, preventDefault() {} });
+    label.replacement.blur();
+    label.dblclick();
+    label.replacement.keydown({ key: 'Escape', stopPropagation() {}, preventDefault() {} });
+    clips = [{ id: 'c', track_id: 't' }];
+  `);
+  get('roll-grid').value = '80';
+  get('roll-swing').value = '40';
+  await get('btn-quantize').click();
+  await get('btn-oct-down').click();
+  get('arr-render-depth').value = '24';
+  await get('btn-export-stems').click();
+  assert.deepEqual(calls.map(c => c.action), ['rename', 'quantize', 'transpose', 'export_stems']);
+  assert.deepEqual(calls.map(c => c.expected_revision), [1, 2, 3, 4]);
+  assert.ok(calls.every(c => c.request_id && c.project_id === 'p'));
+  assert.equal(calls[0].name, 'Lead');
+  assert.equal(calls[1].tool, 'midi_transform');
+  assert.equal(calls[1].grid_ticks, 80);
+  assert.equal(calls[1].swing, 0.4);
+  assert.equal(calls[1].clip_id, 'c');
+  assert.equal(calls[2].semitones, -12);
+  assert.equal(calls[3].bit_depth, 24);
+  assert.equal(calls[3].tool, 'track_action');
+});
+
+test('loudness cells accept real zero values and clear when optional measurements disappear', async t => {
+  const get = labsHarness(t);
+  const readings = { integrated_lufs: -13.38, true_peak_dbtp: 0, stereo_correlation: -0.37 };
+  wireLabs({ api: async () => ({ peak_dbfs: -1, rms_dbfs: -2, headroom_db: 1, crest_factor_db: 1, ...readings }) });
+  get('meter-wav-path').value = 'song.wav';
+  await get('meter-form').submit({ preventDefault() {} });
+  assert.equal(get('meter-lufs').textContent, '-13.4 LUFS');
+  assert.equal(get('meter-true-peak').textContent, '0.0 dBTP');
+  assert.equal(get('meter-correlation').textContent, '-0.37');
+  readings.stereo_correlation = null;
+  await get('meter-form').submit({ preventDefault() {} });
+  assert.equal(get('meter-correlation').textContent, '—');
+});
+
+test('Wave B3 dock and track tools stay under strict external-only CSP', () => {
+  const html = source('index.html');
+  for (const id of ['dock-tab-pads', 'dock-panel-pads', 'pad-grid', 'track-actions', 'btn-export-stems', 'roll-grid']) {
+    assert.match(html, new RegExp('id="' + id + '"'));
+  }
+  assert.match(html, /style-src 'self'/);
+  assert.doesNotMatch(html, /<style\b|\s(?:style|on\w+)\s*=/i);
+  assert.match(source('daw.css'), /\.roll-wrap \[hidden\]/);
+  for (const file of readdirSync(new URL('../ui/', import.meta.url)).filter(f => f.endsWith('.js'))) {
+    assert.doesNotMatch(source(file), /window\.(?:prompt|alert|confirm)\s*\(/);
+  }
+});
+
+
+function canvasFixture(t) {
+  const old = globalThis.window;
+  globalThis.window = { devicePixelRatio: 1 };
+  t.after(() => {
+    if (old === undefined) delete globalThis.window;
+    else globalThis.window = old;
+  });
+  const strokes = [];
+  let path;
+  const ctx = {
+    setTransform() {}, save() {}, restore() {}, scale() {}, fillRect() {}, strokeRect() {},
+    beginPath() { path = []; }, lineTo(x, y) { path.push([x, y]); }, moveTo(x, y) { path.push([x, y]); },
+    stroke() { strokes.push({ color: this.strokeStyle, path }); },
+    createLinearGradient: () => ({ addColorStop() {} }),
+    closePath() {}, fill() {}, rect() {}, arc() {}, clip() {}, fillText() {}, setLineDash() {},
+  };
+  return { ctx, strokes, canvas: {
+    addEventListener() {}, style: {}, getContext: () => ctx,
+    getBoundingClientRect: () => ({ width: 320, height: 96 }),
+  } };
+}
+
+test('scope stays flat in silence, detects right-only audio and maps overlay bins to Hz', t => {
+  const { canvas, ctx, strokes } = canvasFixture(t);
+  const tag = { classList: { toggle() {} } };
+  const scope = new MasterScopeVisualizer(canvas, tag);
+  const engine = { playing: true, getScopeBuffers: () => true };
+  scope.render(engine, 200);
+  assert.equal(tag.textContent, 'STANDBY');
+  const standby = strokes.length;
+  engine.getScopeBuffers = (l, bins, r) => { r.fill(0.25); bins.fill(35); return true; };
+  scope.render(engine, 500);
+  assert.equal(tag.textContent, 'LIVE DSP');
+  assert.equal(strokes.length - standby, standby + 2);
+  assert.notEqual(strokes.at(-1).path[0][1], strokes.at(-2).path[0][1]);
+  const freqs = [];
+  drawEqSpectrumOverlay(ctx, new Uint8Array(512), 48000, 320, 96, hz => { freqs.push(hz); return hz; });
+  assert.equal(freqs[0], 48000 / 1024);
+  assert.ok(freqs.at(-1) <= 20000);
+});
+
+test('only overlapping audio on a shared lane draws a pair of equal-power curves', t => {
+  const { canvas, strokes } = canvasFixture(t);
+  const timeline = new ArrangementTimeline(canvas, null);
+  const audio = { track_id: 't', audio_ref_id: 'audio', start_tick: 0, length_ticks: 1920 };
+  timeline.setState({
+    tracks: [{ id: 't' }, { id: 'other' }],
+    clips: [
+      { ...audio, id: 'a' }, { ...audio, id: 'b', start_tick: 960 },
+      { ...audio, id: 'c', track_id: 'other' }, { ...audio, id: 'd', audio_ref_id: null },
+    ],
+  });
+  const curves = strokes.filter(s => ['#a5f3fc', '#fde68a'].includes(s.color));
+  assert.equal(curves.length, 2);
+  const [rise, fall] = curves.map(c => c.path);
+  const floor = rise[0][1];
+  const height = floor - fall[0][1];
+  assert.ok(height > 0);
+  for (let i = 0; i < rise.length; i++) {
+    const power = ((floor - rise[i][1]) / height) ** 2 + ((floor - fall[i][1]) / height) ** 2;
+    assert.ok(Math.abs(power - 1) < 1e-6);
+  }
+});
+
+test('management menu confirms deletion before dispatch and uses separate bus/aux kinds', async () => {
+  const calls = [];
+  const { run, get } = appHarness((tool, args) => { calls.push(args); return {}; });
+  run("tracks[0].name = 'Kit'; tracks[0].frozen = true; syncTrackTools()");
+  await get('track-freeze').click();
+  await get('btn-add-bus').click();
+  await get('btn-add-aux').click();
+  const chooseDelete = () => get('track-actions').change({ target: { value: 'delete' } });
+  chooseDelete();
+  assert.equal(get('track-delete-pill').hidden, false);
+  get('track-delete-cancel').click();
+  assert.equal(calls.length, 3);
+  chooseDelete();
+  await get('track-delete-confirm').click();
+  assert.deepEqual(calls.map(c => c.action), ['unfreeze', 'create_bus', 'create_bus', 'delete']);
+  assert.equal(calls[1].kind, 'bus');
+  assert.equal(calls[2].kind, 'aux');
+  assert.equal(calls[3].track_id, 't');
+});
+
+
+test('EQ reads only with the dock open and a Mid wheel burst commits one Q change', async () => {
+  const calls = [];
+  const { run, get } = appHarness((tool, args) => calls.push({ tool, args }));
+  const canvas = get('visual-eq-canvas');
+  canvas.getBoundingClientRect = () => ({ left: 0, top: 0, width: 460, height: 148 });
+  canvas.getContext = () => ({
+    setTransform() {}, fillRect() {}, beginPath() {}, moveTo() {}, lineTo() {}, stroke() {},
+    fillText() {}, closePath() {}, fill() {}, arc() {},
+  });
+  run(`
+    let reads = 0;
+    engine.getTrackFftSpectrum = () => { reads++; return false; };
+    tracks[0].fx_chain = [{ type: 'eq3', params: { mid_q: 1 } }];
+    drawVisualEqCurve();
+  `);
+  assert.equal(run('reads'), 0);
+  get('dock-tab-fx').click();
+  run('drawVisualEqCurve()');
+  assert.equal(run('reads'), 1);
+  for (let i = 0; i < 2; i++) canvas.wheel({
+    clientX: run('freqToEqX(1000, 460)'), clientY: run('dbToEqY(0, 148)'), deltaY: -1, preventDefault() {},
+  });
+  assert.match(get('eq-readout').textContent, /Q 1\.2/);
+  await canvas.pointerup();
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].args.chain[0].params.mid_q, 1.2);
+  get('dock-tab-fx').click();
+  assert.equal(run('const before = reads; drawVisualEqCurve(); reads === before'), true);
+});
+
+test('mix selectors omit self, route to a bus and key from another track', async () => {
+  const calls = [];
+  const { run } = appHarness((tool, args) => { calls.push(args); });
+  const controls = run(`
+    tracks.push({ id: 'bus', kind: 'bus', name: 'Group' }, { id: 's', kind: 'midi', name: 'Synth' });
+    buildRoutingControls(tracks[0]);
+  `);
+  const output = controls.children[0].lastChild;
+  const key = controls.children[1].lastChild;
+  assert.equal(output.children.map(o => o.value).join(), ',bus');
+  assert.equal(key.children.map(o => o.value).join(), ',bus,s');
+  output.value = 'bus';
+  await output.change();
+  key.value = 's';
+  await key.change();
+  const [target, tap, amount] = controls.children[2].children;
+  target.value = 'bus';
+  target.change();
+  tap.value = 'pre';
+  amount.value = '35';
+  await amount.change();
+  assert.ok(calls.every(c => c.action === 'set_routing' && c.track_id === 't'));
+  assert.equal(calls[0].output_bus_id, 'bus');
+  assert.equal(calls[1].sidechain_source_track_id, 's');
+  assert.deepEqual(JSON.parse(JSON.stringify(calls[2].sends)), [{ bus_id: 'bus', level: 0.35, pre_fader: true }]);
 });

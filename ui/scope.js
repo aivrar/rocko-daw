@@ -5,15 +5,15 @@ export class MasterScopeVisualizer {
     this.canvas = canvas;
     this.ctx = canvas.getContext('2d');
     this.modeTagEl = modeTagEl;
-    this.timeBuf = new Float32Array(1024);
+    this.timeBuf = new Float32Array(256);
+    this.rightBuf = new Float32Array(256);
     this.freqBuf = new Uint8Array(512);
     this.barCount = 32;
     this.barPeaks = new Float32Array(this.barCount);
     this.barSmooth = new Float32Array(this.barCount);
-    this.phase = 0;
   }
 
-  render(engine, nowMs) {
+  render(engine) {
     const canvas = this.canvas;
     if (!canvas) return;
     const dpr = Math.min(2, window.devicePixelRatio || 1);
@@ -45,22 +45,22 @@ export class MasterScopeVisualizer {
     }
     ctx.stroke();
 
-    const hasAudio = engine.getScopeBuffers(this.timeBuf, this.freqBuf);
-    let signalEnergy = 0;
-    if (hasAudio) {
-      for (let i = 0; i < this.timeBuf.length; i += 8) {
-        signalEnergy += Math.abs(this.timeBuf[i]);
-      }
-      signalEnergy /= (this.timeBuf.length / 8);
-    }
-    const isLive = hasAudio && (engine.playing || signalEnergy > 0.0025);
+    const hasAudio = engine.getScopeBuffers(this.timeBuf, this.freqBuf, this.rightBuf);
+    const isLive = hasAudio && (this.timeBuf.some(hasSignal) || this.rightBuf.some(hasSignal));
 
     if (this.modeTagEl) {
       this.modeTagEl.textContent = isLive ? 'LIVE DSP' : 'STANDBY';
       this.modeTagEl.classList.toggle('live', isLive);
     }
 
-    const t = nowMs * 0.001;
+    if (!isLive) {
+      this.barSmooth.fill(0);
+      this.barPeaks.fill(0);
+      ctx.fillStyle = '#286070';
+      ctx.fillRect(5, Math.floor(h / 2), w - 10, 1);
+      ctx.restore();
+      return;
+    }
     const barGap = 2;
     const padX = 6;
     const topPad = 12; // Reserve clean headroom for OLED tags
@@ -70,22 +70,11 @@ export class MasterScopeVisualizer {
 
     // 1. FFT Frequency Spectrum Layer
     for (let i = 0; i < this.barCount; i += 1) {
-      let target = 0;
-      if (isLive) {
-        // Logarithmic bin mapping across 512 FFT bins
-        const startBin = Math.floor(Math.pow(i / this.barCount, 1.55) * 240);
-        const endBin = Math.max(startBin + 1, Math.floor(Math.pow((i + 1) / this.barCount, 1.55) * 240));
-        let sum = 0;
-        for (let b = startBin; b < endBin; b += 1) sum += this.freqBuf[b];
-        target = Math.min(1, (sum / (endBin - startBin) / 255) * 1.25);
-      } else {
-        // Subtle breathing standby spectral preview
-        const norm = i / this.barCount;
-        const bell = Math.exp(-Math.pow((norm - 0.34) * 3.1, 2));
-        const bell2 = 0.55 * Math.exp(-Math.pow((norm - 0.68) * 4.2, 2));
-        const ripple = 0.14 * Math.sin(t * 2.1 + i * 0.45) + 0.08 * Math.cos(t * 1.3 - i * 0.28);
-        target = Math.max(0.06, Math.min(0.56, (bell + bell2) * 0.38 + ripple * 0.32));
-      }
+      const startBin = Math.floor(Math.pow(i / this.barCount, 1.55) * 240);
+      const endBin = Math.max(startBin + 1, Math.floor(Math.pow((i + 1) / this.barCount, 1.55) * 240));
+      let sum = 0;
+      for (let b = startBin; b < endBin; b += 1) sum += this.freqBuf[b];
+      const target = Math.min(1, (sum / (endBin - startBin) / 255) * 1.25);
 
       this.barSmooth[i] += (target - this.barSmooth[i]) * (target > this.barSmooth[i] ? 0.45 : 0.16);
       this.barPeaks[i] = Math.max(this.barPeaks[i] - 0.014, this.barSmooth[i]);
@@ -95,13 +84,13 @@ export class MasterScopeVisualizer {
       const y = h - 3 - barH;
       const frac = i / this.barCount;
       const hue = 188 + frac * 92; // Electric cyan -> cobalt -> violet
-      const alpha = isLive ? 0.54 : 0.3;
+      const alpha = 0.54;
       ctx.fillStyle = `hsla(${hue}, 92%, 58%, ${alpha})`;
       ctx.fillRect(x, y, barW, barH);
 
       // Peak-hold micro LED cap
       const peakY = h - 4 - this.barPeaks[i] * usableH;
-      ctx.fillStyle = `hsla(${hue}, 98%, 74%, ${isLive ? 0.92 : 0.5})`;
+      ctx.fillStyle = `hsla(${hue}, 98%, 74%, 0.92)`;
       ctx.fillRect(x, Math.max(topPad, peakY), barW, 1.5);
     }
 
@@ -109,55 +98,49 @@ export class MasterScopeVisualizer {
     const midY = topPad + usableH * 0.48;
     const ampScale = usableH * 0.46;
 
-    // Secondary R-channel soft violet trace
-    ctx.beginPath();
-    ctx.lineWidth = 1.25;
-    ctx.strokeStyle = isLive ? 'rgba(168, 85, 247, 0.72)' : 'rgba(168, 85, 247, 0.42)';
-    const samples = 96;
-    for (let i = 0; i < samples; i += 1) {
-      const px = padX + (i / (samples - 1)) * usableW;
-      let val;
-      if (isLive) {
-        const idx = Math.floor((i / samples) * (this.timeBuf.length - 16)) + 12;
-        val = this.timeBuf[idx] * 1.45;
-      } else {
-        const u = (i / (samples - 1)) * Math.PI * 2;
-        const env = Math.sin((i / (samples - 1)) * Math.PI);
-        val = (0.36 * Math.sin(u * 2.0 - t * 2.2) + 0.18 * Math.sin(u * 5.0 + t * 1.6)) * env;
+    for (const samples of [this.rightBuf, this.timeBuf]) {
+      ctx.beginPath();
+      ctx.lineWidth = 1.3;
+      ctx.shadowColor = ctx.strokeStyle = samples === this.timeBuf ? '#22d3ee' : '#c084fc';
+      ctx.shadowBlur = 5;
+      for (let i = 0; i < samples.length; i++) {
+        const x = padX + i * usableW / (samples.length - 1);
+        const y = midY - Math.max(-1, Math.min(1, samples[i] * 1.5)) * ampScale;
+        if (i === 0) ctx.moveTo(x, y);
+        else ctx.lineTo(x, y);
       }
-      const py = midY - Math.max(-1, Math.min(1, val)) * ampScale;
-      if (i === 0) ctx.moveTo(px, py);
-      else ctx.lineTo(px, py);
+      ctx.stroke();
     }
-    ctx.stroke();
-
-    // Primary L-channel bright electric cyan glowing trace
-    ctx.save();
-    ctx.beginPath();
-    ctx.lineWidth = 1.65;
-    ctx.strokeStyle = isLive ? '#22d3ee' : 'rgba(34, 211, 238, 0.78)';
-    ctx.shadowColor = '#22d3ee';
-    ctx.shadowBlur = isLive ? 8 : 5;
-    for (let i = 0; i < samples; i += 1) {
-      const px = padX + (i / (samples - 1)) * usableW;
-      let val;
-      if (isLive) {
-        const idx = Math.floor((i / samples) * this.timeBuf.length);
-        val = this.timeBuf[idx] * 1.55;
-      } else {
-        const u = (i / (samples - 1)) * Math.PI * 2;
-        const env = Math.sin((i / (samples - 1)) * Math.PI);
-        val = (0.44 * Math.sin(u * 3.0 + t * 2.7) + 0.2 * Math.cos(u * 6.0 - t * 1.9)) * env;
-      }
-      const py = midY - Math.max(-1, Math.min(1, val)) * ampScale;
-      if (i === 0) ctx.moveTo(px, py);
-      else ctx.lineTo(px, py);
-    }
-    ctx.stroke();
-    ctx.restore();
-
     ctx.restore();
   }
+}
+
+function hasSignal(sample) {
+  return Math.abs(sample) > 0.0001;
+}
+
+export function drawEqSpectrumOverlay(ctx, freqBins, sampleRate, w, h, freqToXFn) {
+  if (!freqBins?.length || !sampleRate) return;
+  ctx.save();
+  const fill = ctx.createLinearGradient(0, 0, 0, h);
+  fill.addColorStop(0, 'rgba(103,232,249,0.42)');
+  fill.addColorStop(1, 'rgba(56,189,248,0.04)');
+  ctx.beginPath();
+  ctx.moveTo(0, h);
+  for (let i = 1; i < freqBins.length; i++) {
+    const hz = i * sampleRate / (2 * freqBins.length);
+    if (hz > 20000) break;
+    ctx.lineTo(freqToXFn(hz, w), h * (1 - freqBins[i] / 255));
+  }
+  ctx.lineTo(w, h);
+  ctx.fillStyle = fill;
+  ctx.fill();
+  ctx.lineWidth = 1;
+  ctx.shadowBlur = 4;
+  ctx.shadowColor = '#38bdf8';
+  ctx.strokeStyle = 'rgba(125,211,252,0.6)';
+  ctx.stroke();
+  ctx.restore();
 }
 
 // Reusable Horizontal Stereo Segmented LED VU Peak Meter renderer
