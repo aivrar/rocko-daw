@@ -394,7 +394,7 @@ def _prepare_core(
             if not isinstance(item, dict) or not str(item.get("audio_ref_id") or "").strip():
                 raise ArrangementPlanError("arrangement.bad_field", "Each sample_bank entry requires audio_ref_id")
             r = str(item.get("role") or "other").strip().lower()
-            if r not in SAMPLE_ROLES:
+            if r not in SAMPLE_ROLES and r != "stem":
                 r = "other"
             bars_val = item.get("bars", 2.0)
             bars_f = float(bars_val) if isinstance(bars_val, (int, float)) and not isinstance(bars_val, bool) and float(bars_val) > 0 else 2.0
@@ -412,7 +412,7 @@ def _prepare_core(
         for (raw_json,) in rows:
             rec = json.loads(raw_json)
             r = str(rec.get("role") or "other").strip().lower()
-            if r not in SAMPLE_ROLES:
+            if r not in SAMPLE_ROLES and r != "stem":
                 r = "other"
             bars_f = float(rec.get("bars") or 0.0)
             if bars_f <= 0 and rec.get("duration_s"):
@@ -426,7 +426,9 @@ def _prepare_core(
 
     by_role: dict[str, list[dict[str, Any]]] = {}
     for entry in bank_entries:
-        by_role.setdefault(entry["role"], []).append(entry)
+        # Full mixes and unclassified AI stems can play on the harmonic bed.
+        role = "pad" if entry["role"] in ("other", "stem") else entry["role"]
+        by_role.setdefault(role, []).append(entry)
 
     bar_seconds = 4.0 * 60.0 / float(bpm)
     max_allowed_bars = max(4, int(math.floor(MAX_DURATION_SECONDS / bar_seconds)))
@@ -495,6 +497,11 @@ def _prepare_core(
         if cur_bar >= total_bars:
             break
 
+    if set(by_role) == {"pad"}:
+        # Even a short intro-only plan needs an audible layer.
+        for section in sections:
+            if "pad" not in section["active_roles"]:
+                section["active_roles"].append("pad")
     active_lane_defs = [ld for ld in LANE_DEFS if ld["role"] in by_role]
     if not active_lane_defs:
         active_lane_defs = list(LANE_DEFS)
@@ -626,7 +633,7 @@ def build_plan(
             "duration_s": core["duration_s"],
             "total_sections": len(sections),
             "section_offset": sec_offset,
-            "next_section_offset": next_off,
+            **({"next_section_offset": next_off} if next_off is not None else {}),
             "sample_roles_available": sorted(core["by_role"].keys()),
             "recommended_missing_roles": sorted({"kick", "rumble", "hats", "perc", "synth", "pad", "riser", "impact"} - set(core["by_role"])),
             "sections": [

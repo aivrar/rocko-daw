@@ -29,6 +29,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import uuid
 import wave
 
 import ace_flash
@@ -331,51 +332,38 @@ def runtime_tmp_env(app_dir: Path, *, extra_cache_dir: Path | None = None) -> tu
     rt = _runtime_dir(app_dir)
     tmp_dir = rt / ".tmp"
     pip_cache = tmp_dir / "pip-cache"
-    tmp_dir.mkdir(parents=True, exist_ok=True)
-    pip_cache.mkdir(parents=True, exist_ok=True)
-    _assert_no_symlinks(rt, tmp_dir, "runtime tmp dir")
-    _assert_no_symlinks(rt, pip_cache, "pip cache dir")
+    cache = extra_cache_dir if extra_cache_dir is not None else tmp_dir / "xdg-cache"
+    for path in (pip_cache, cache):
+        _assert_no_symlinks(app_dir.resolve(), path, "runtime cache")
+        _assert_no_symlinks(rt, path, "runtime cache")
+        path.mkdir(parents=True, exist_ok=True)
 
-    env = dict(os.environ)
-    env["TMPDIR"] = str(tmp_dir)
-    env["TEMP"] = str(tmp_dir)
-    env["TMP"] = str(tmp_dir)
-    env["PIP_CACHE_DIR"] = str(pip_cache)
-    env["PIP_DISABLE_PIP_VERSION_CHECK"] = "1"
-    env["PYTHONNOUSERSITE"] = "1"
     shared_hf, shared_torch = _resolve_shared_hf_home()
-    if extra_cache_dir is not None:
-        extra_cache_dir.mkdir(parents=True, exist_ok=True)
-        _assert_no_symlinks(rt, extra_cache_dir, "backend cache dir")
-        hf_home = extra_cache_dir
-        if shared_hf is not None:
+
+    def shared_or_local(shared: Path | None, fallback: Path) -> Path:
+        if shared is not None:
             try:
-                shared_hf.mkdir(parents=True, exist_ok=True)
-                hf_home = shared_hf
-            except OSError:
-                hf_home = extra_cache_dir
-        env["HF_HOME"] = str(hf_home)
-        env["HUGGINGFACE_HUB_CACHE"] = str(hf_home / "hub")
-        env["XDG_CACHE_HOME"] = str(extra_cache_dir)
-        torch_home = extra_cache_dir / "torch"
-        if shared_torch is not None:
-            try:
-                shared_torch.mkdir(parents=True, exist_ok=True)
-                torch_home = shared_torch
-            except OSError:
-                torch_home = extra_cache_dir / "torch"
-        env["TORCH_HOME"] = str(torch_home)
-    else:
-        xdg = tmp_dir / "xdg-cache"
-        xdg.mkdir(parents=True, exist_ok=True)
-        env["XDG_CACHE_HOME"] = str(xdg)
-        if shared_hf is not None:
-            try:
-                shared_hf.mkdir(parents=True, exist_ok=True)
-                env["HF_HOME"] = str(shared_hf)
-                env["HUGGINGFACE_HUB_CACHE"] = str(shared_hf / "hub")
+                shared.mkdir(parents=True, exist_ok=True)
+                return shared
             except OSError:
                 pass
+        return fallback
+
+    hf_home = shared_or_local(shared_hf, cache)
+    torch_home = shared_or_local(shared_torch, cache / "torch")
+    paths = {
+        "TMPDIR": tmp_dir, "TEMP": tmp_dir, "TMP": tmp_dir,
+        "PIP_CACHE_DIR": pip_cache, "XDG_CACHE_HOME": cache,
+        "TORCH_HOME": torch_home, "HF_HOME": hf_home,
+        "HF_HUB_CACHE": hf_home / "hub", "HUGGINGFACE_HUB_CACHE": hf_home / "hub",
+        "HF_XET_CACHE": hf_home / "xet",
+    }
+    env = dict(os.environ)
+    for key, path in paths.items():
+        assert_off_c_drive(path, key)
+        env[key] = str(path)
+    env["PIP_DISABLE_PIP_VERSION_CHECK"] = "1"
+    env["PYTHONNOUSERSITE"] = "1"
     return env, tmp_dir
 
 
@@ -561,8 +549,8 @@ def _backend_lock(app_dir: Path, backend: str):
     """Acquire a cross-process per-backend exclusive lock (POSIX fcntl / Windows msvcrt)."""
     rt = _runtime_dir(app_dir)
     locks_dir = rt / "_locks"
-    locks_dir.mkdir(parents=True, exist_ok=True)
     _assert_no_symlinks(rt, locks_dir, "backend locks dir")
+    locks_dir.mkdir(parents=True, exist_ok=True)
     lock_path = locks_dir / f"{backend}.lock"
     if lock_path.is_symlink():
         raise BackendError("backend.symlink_forbidden", f"Lock path {lock_path} must not be a symlink")
@@ -1678,11 +1666,8 @@ def overtone_enhance(con: sqlite3.Connection, project: dict, args: dict, app_dir
 
     project_key = hashlib.sha256(pid.encode("utf-8")).hexdigest()[:16]
     out_dir = app_root / "data" / "outputs" / "mastered" / project_key
-    out_dir.mkdir(parents=True, exist_ok=True)
     _assert_no_symlinks(app_root / "data", out_dir, "mastered output dir")
-    out_path = out_dir / f"{out_stem}.wav"
-    if out_path.is_symlink():
-        raise BackendError("backend.symlink_forbidden", "Output WAV path must not be a symlink")
+    out_dir.mkdir(parents=True, exist_ok=True)
 
     cache_dir = _runtime_dir(app_root) / "overtone" / "cache"
     env, tmp_dir = runtime_tmp_env(app_root, extra_cache_dir=cache_dir)
@@ -1732,7 +1717,15 @@ def overtone_enhance(con: sqlite3.Connection, project: dict, args: dict, app_dir
                 f"Overtone failed (exit={proc.returncode}): {msg or 'no output WAV produced'}",
             )
         wav_info = inspect_wav_file(staging)
-        staging.replace(out_path)
+        out_path = out_dir / f"{out_stem}-{wav_info['sha256'][:12]}.wav"
+        with _backend_lock(app_root, "overtone-publish"):
+            _assert_no_symlinks(out_dir, out_path, "mastered WAV")
+            if out_path.exists():
+                with out_path.open("rb") as existing:
+                    if hashlib.file_digest(existing, "sha256").hexdigest() != wav_info["sha256"]:
+                        raise BackendError("overtone.output_conflict", "Existing mastered file has different content")
+            else:
+                staging.replace(out_path)
     finally:
         staging.unlink(missing_ok=True)
 
@@ -1891,6 +1884,9 @@ def ace_flash_render(con: sqlite3.Connection, project: dict, args: dict, app_dir
     lyrics = str(args.get("lyrics") or "").strip()
     if len(lyrics) > 8000:
         raise BackendError("backend.bad_field", "lyrics exceeds 8000 characters")
+    start_tick = args.get("start_tick", 0)
+    if type(start_tick) is not int or not 0 <= start_tick <= 48_000_000:
+        raise BackendError("backend.bad_field", "start_tick must be an integer 0..48000000")
     duration = args.get("duration_seconds", 30)
     if type(duration) is not int or not (5 <= duration <= 360):
         raise BackendError("backend.bad_field", "duration_seconds must be an integer 5..360")
@@ -1961,18 +1957,33 @@ def ace_flash_render(con: sqlite3.Connection, project: dict, args: dict, app_dir
                     lyrics_tmp = tmp_dir / f"ace-lyrics-{os.getpid()}-{time.time_ns()}.txt"
                     lyrics_tmp.write_text(lyrics, encoding="utf-8")
                     cmd.extend(["--lyrics-file", str(lyrics_tmp)])
-                cmd.extend(["--", prompt])
-                try:
-                    proc = subprocess.run(
-                        cmd,
-                        env=env,
-                        capture_output=True,
-                        text=True,
-                        timeout=max(1.0, remaining),
-                        check=False,
-                    )
-                except subprocess.TimeoutExpired:
-                    raise BackendError("ace_step.timeout", f"acemusic timed out after {timeout_s}s") from None
+                flags = {"--bpm": bpm, "--duration": duration}
+                if seed is not None:
+                    flags["--seed"] = seed
+                # Older CLI builds reject some of these switches. Retry only explicit option errors.
+                while True:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise BackendError("ace_step.timeout", f"acemusic timed out after {timeout_s}s")
+                    options = [item for key, value in flags.items() for item in (key, str(value))]
+                    try:
+                        proc = subprocess.run(
+                            [*cmd, *options, "--", prompt],
+                            env=env,
+                            capture_output=True,
+                            text=True,
+                            timeout=remaining,
+                            check=False,
+                        )
+                    except subprocess.TimeoutExpired:
+                        raise BackendError("ace_step.timeout", f"acemusic timed out after {timeout_s}s") from None
+                    if proc.returncode == 0 or staging.exists():
+                        break
+                    error = (proc.stderr or proc.stdout or "").lower()
+                    rejected = next((k for k in flags if k in error), None)
+                    if not rejected or not re.search(r"unknown|unrecognized|no such option|unexpected argument", error):
+                        break
+                    del flags[rejected]
                 if proc.returncode != 0 or not staging.is_file():
                     msg = (proc.stderr or proc.stdout).strip()[:240]
                     raise BackendError(
@@ -2048,8 +2059,8 @@ def ace_flash_render(con: sqlite3.Connection, project: dict, args: dict, app_dir
         wav_info = inspect_wav_file(staging)
         project_key = hashlib.sha256(pid.encode("utf-8")).hexdigest()[:16]
         out_dir = app_root / "data" / "outputs" / "ace_step" / project_key
-        out_dir.mkdir(parents=True, exist_ok=True)
         _assert_no_symlinks(app_root / "data", out_dir, "ace_step output dir")
+        out_dir.mkdir(parents=True, exist_ok=True)
         safe_slug = re.sub(r"[^A-Za-z0-9_-]+", "_", prompt)[:36].strip("_") or "clip"
         out_path = out_dir / f"ace-{safe_slug}-{wav_info['sha256'][:10]}.wav"
         if out_path.is_symlink():
@@ -2064,7 +2075,7 @@ def ace_flash_render(con: sqlite3.Connection, project: dict, args: dict, app_dir
     tag = wav_info["sha256"][:10]
     aref_id = f"aref-ace-{tag}"
     track_id = "t-ace-step"
-    clip_id = f"clip-ace-{tag}"
+    clip_id = f"clip-ace-{uuid.uuid4().hex}"
     clip_ticks = max(1920, int(round(wav_info["duration_s"] * (bpm / 60.0) * 480.0)))
     now = time.time_ns()
 
@@ -2101,7 +2112,7 @@ def ace_flash_render(con: sqlite3.Connection, project: dict, args: dict, app_dir
         clip_rec = {
             "id": clip_id,
             "track_id": track_id,
-            "start_tick": 0,
+            "start_tick": start_tick,
             "length_ticks": clip_ticks,
             "name": f"ACE-Step ({bpm} BPM)",
             "audio_ref_id": aref_id,
@@ -2130,7 +2141,7 @@ def ace_flash_render(con: sqlite3.Connection, project: dict, args: dict, app_dir
         if seed is not None:
             aref_rec["seed"] = seed
         con.execute(
-            "INSERT OR REPLACE INTO daw_records (project_id, section, id, record_json) VALUES (?,?,?,?)",
+            "INSERT INTO daw_records (project_id, section, id, record_json) VALUES (?,?,?,?)",
             (pid, "clips", clip_id, json.dumps(clip_rec, separators=(",", ":"))),
         )
         con.execute(
@@ -2148,6 +2159,7 @@ def ace_flash_render(con: sqlite3.Connection, project: dict, args: dict, app_dir
         "audio_ref_id": aref_id,
         "track_id": track_id,
         "clip_id": clip_id,
+        "start_tick": start_tick,
         "revision": new_rev,
         "relative_path": rel_out,
         "sha256": wav_info["sha256"],

@@ -57,8 +57,8 @@ SYNTH_PRESETS = frozenset({
     "tape_stop_downer",
 })
 
-MAX_SAMPLE_BYTES = 64 * 1024 * 1024
-MAX_SAMPLE_FRAMES = 48_000 * 120  # 120 s max single sample/loop clip
+MAX_SAMPLE_BYTES = 96 * 1024 * 1024
+MAX_SAMPLE_FRAMES = 18_000_000  # 375 seconds at 48 kHz
 DEFAULT_SAMPLE_RATE = 44_100
 PPQ = 480
 
@@ -133,6 +133,10 @@ def read_wav_stereo_float(path: Path) -> tuple[list[float], list[float], int]:
     except Exception as exc:
         raise SamplePrepError("sample.bad_wav", f"Failed to read WAV: {exc}") from None
 
+    return _decode_pcm(raw, nframes, ch, sw, sr)
+
+
+def _decode_pcm(raw: bytes, nframes: int, ch: int, sw: int, sr: int):
     expected_bytes = nframes * ch * sw
     if len(raw) < expected_bytes:
         raise SamplePrepError("sample.bad_wav", "WAV PCM payload is truncated")
@@ -194,14 +198,7 @@ def read_wav_stereo_float(path: Path) -> tuple[list[float], list[float], int]:
     return left, right, sr
 
 
-def write_wav_stereo_pcm16(path: Path, left: list[float], right: list[float], sr: int) -> dict[str, Any]:
-    """Atomically write stereo 16-bit PCM WAV and return technical metadata."""
-    if backends.is_c_drive_path(path):
-        raise SamplePrepError("sample.unsafe_path", "Sample output requires a non-system drive")
-    n = min(len(left), len(right))
-    if n <= 0:
-        raise SamplePrepError("sample.empty", "Processed sample has zero frames")
-
+def _stereo_pcm16(left, right, n: int) -> bytes:
     if _np is not None:
         buf = _np.empty((n, 2), dtype=_np.float64)
         buf[:, 0] = _np.clip(_np.asarray(left[:n], dtype=_np.float64), -1.0, 1.0)
@@ -215,7 +212,59 @@ def write_wav_stereo_pcm16(path: Path, left: list[float], right: list[float], sr
             pcm_arr.append(int(round(lval * 32767.0)))
             pcm_arr.append(int(round(rval * 32767.0)))
         pcm = pcm_arr.tobytes()
+    return pcm
 
+
+def convert_import(source: Path, target: Path, max_bytes: int) -> tuple[dict, list[int]]:
+    """Normalize a full song one waveform bin at a time, independently of the DSP frame limit."""
+    try:
+        with wave.open(str(source), "rb") as wf:
+            ch, sw, sr, frames = wf.getparams()[:4]
+            if ch not in (1, 2) or sw not in (1, 2, 3, 4) or not 8000 <= sr <= 192000 or frames <= 0:
+                raise SamplePrepError("sample.bad_wav", "Unsupported WAV format or empty audio")
+            if frames * 4 + 44 > max_bytes:
+                raise SamplePrepError("daw.too_large", "Converted stereo WAV exceeds the import limit")
+            peaks = []
+            bins = min(frames, 128)
+            with wave.open(str(target), "wb") as out:
+                out.setparams((2, 2, sr, frames, "NONE", "not compressed"))
+                for i in range(bins):
+                    n = (i + 1) * frames // bins - i * frames // bins
+                    raw = wf.readframes(n)
+                    if (ch, sw) == (2, 2):
+                        # Browser uploads already have the desired format. Preserve PCM exactly.
+                        if len(raw) != n * 4:
+                            raise SamplePrepError("sample.bad_wav", "WAV PCM payload is truncated")
+                        if _np is not None:
+                            samples = _np.frombuffer(raw, dtype="<i2")
+                            peak = max(-int(samples.min()), int(samples.max()))
+                        else:
+                            peak = max(map(abs, memoryview(raw).cast("h")))
+                        peaks.append(round(peak * 100 / 32768))
+                        out.writeframesraw(raw)
+                    else:
+                        left, right, _ = _decode_pcm(raw, n, ch, sw, sr)
+                        peaks.extend(compute_waveform_peaks(left, right, 1))
+                        out.writeframesraw(_stereo_pcm16(left, right, n))
+    except (wave.Error, EOFError) as exc:
+        raise SamplePrepError("sample.bad_wav", f"Failed to read WAV: {exc}") from None
+    with target.open("rb") as fh:
+        digest = hashlib.file_digest(fh, "sha256").hexdigest()
+    return {
+        "sha256": digest, "bytes": target.stat().st_size, "sample_rate": sr, "channels": 2,
+        "sample_width": 2, "frames": frames, "duration_s": round(frames / float(sr), 4),
+    }, peaks
+
+
+def write_wav_stereo_pcm16(path: Path, left: list[float], right: list[float], sr: int) -> dict[str, Any]:
+    """Atomically write stereo 16-bit PCM WAV and return technical metadata."""
+    if backends.is_c_drive_path(path):
+        raise SamplePrepError("sample.unsafe_path", "Sample output requires a non-system drive")
+    n = min(len(left), len(right))
+    if n <= 0:
+        raise SamplePrepError("sample.empty", "Processed sample has zero frames")
+
+    pcm = _stereo_pcm16(left, right, n)
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp: Path | None = None
     try:
@@ -1140,7 +1189,7 @@ def prepare_sample(
             raise SamplePrepError("sample.bad_field", "sample_rate must be 44100 or 48000")
         req_frames = int(round(bars_to_synth * 4.0 * (60.0 / bpm) * sr))
         if req_frames > MAX_SAMPLE_FRAMES:
-            raise SamplePrepError("sample.too_long", f"Requested {bars_to_synth} bars at {bpm} BPM exceeds 120s sample limit")
+            raise SamplePrepError("sample.too_long", f"Requested {bars_to_synth} bars at {bpm} BPM exceeds {MAX_SAMPLE_FRAMES} frame limit")
         # Synthesize slightly beyond the bar boundary when seamless loop wrap is enabled so overlap-add has true tail continuity!
         extra_bars = (loop_ms_f / 1000.0) / (4.0 * 60.0 / bpm) if loop_ms_f > 0 else 0.0
         synth_bars = bars_to_synth + extra_bars if (req_frames + int(round((loop_ms_f / 1000.0) * sr)) <= MAX_SAMPLE_FRAMES) else bars_to_synth
@@ -1225,7 +1274,7 @@ def prepare_sample(
     if target_bars is not None:
         exact_frames = max(64, int(round(target_bars * 4.0 * (60.0 / bpm) * sr)))
         if exact_frames > MAX_SAMPLE_FRAMES:
-            raise SamplePrepError("sample.too_long", f"Requested {target_bars} bars at {bpm} BPM exceeds 120s sample limit")
+            raise SamplePrepError("sample.too_long", f"Requested {target_bars} bars at {bpm} BPM exceeds {MAX_SAMPLE_FRAMES} frame limit")
         if len(left) > exact_frames:
             if extra_tail_l is None:
                 extra_tail_l = left[exact_frames:]
@@ -1538,6 +1587,9 @@ def split_audio_to_stems(
     start_tick = args.get("start_tick", 0)
     if isinstance(start_tick, bool) or not isinstance(start_tick, int) or not (0 <= start_tick <= 48_000_000):
         raise SamplePrepError("sample.bad_field", "start_tick must be a non-negative integer")
+    mute_id = args.get("mute_source_clip_id")
+    if mute_id is not None and (not isinstance(mute_id, str) or not mute_id.strip()):
+        raise SamplePrepError("sample.bad_field", "mute_source_clip_id must be a clip ID")
     place_on_tracks = args.get("place_on_tracks", True)
     if not isinstance(place_on_tracks, bool):
         raise SamplePrepError("sample.bad_field", "place_on_tracks must be boolean")
@@ -1547,7 +1599,9 @@ def split_audio_to_stems(
     sub_r = _zero_phase_lowpass_145(right, sr)
     mid_l = [left[i] - sub_l[i] for i in range(len(left))]
     mid_r = [right[i] - sub_r[i] for i in range(len(right))]
+    del left, right
     perc_l, perc_r, harm_l, harm_r = _split_midhi_perc_harm(mid_l, mid_r, sr)
+    del mid_l, mid_r
 
     proj_key = hashlib.sha256(pid.encode("utf-8")).hexdigest()[:16]
     stems_dir = app_dir / "data" / "outputs" / "stems" / proj_key
@@ -1602,6 +1656,20 @@ def split_audio_to_stems(
             tr_count = con.execute(
                 "SELECT COUNT(*) FROM daw_records WHERE project_id=? AND section='tracks'", (pid,)
             ).fetchone()[0]
+
+            if mute_id is not None:
+                source = con.execute(
+                    "SELECT record_json FROM daw_records WHERE project_id=? AND section='clips' AND id=?",
+                    (pid, mute_id),
+                ).fetchone()
+                if source is None:
+                    raise SamplePrepError("sample.not_found", "Source clip not found")
+                clip = json.loads(source[0])
+                clip["muted"] = True
+                con.execute(
+                    "UPDATE daw_records SET record_json=? WHERE project_id=? AND section='clips' AND id=?",
+                    (json.dumps(clip, separators=(",", ":")), pid, mute_id),
+                )
 
             for idx_s, (staged, final_p, aref_rec, slug_k, label, color) in enumerate(staged_files):
                 existed = final_p.exists()
@@ -1665,8 +1733,7 @@ def split_audio_to_stems(
                     "relative_path": aref_rec["relative_path"],
                     "duration_s": aref_rec["duration_s"],
                     "bars": aref_rec["bars"],
-                    "track_id": track_id,
-                    "clip_id": clip_id,
+                    **({"track_id": track_id, "clip_id": clip_id} if place_on_tracks else {}),
                 })
 
             con.execute(

@@ -334,7 +334,7 @@ class V05LoopsAutomationRenderTests(unittest.TestCase):
                         self.assertTrue(plan["ok"], f"long={use_long} limit={sec_limit} offset={offset}: {plan}")
                         self.assertLess(len(json.dumps(plan)), 36000)
                         clips_seen.extend((c["id"], c["audio_ref_id"]) for c in plan["clips"])
-                        if plan["next_section_offset"] is None:
+                        if plan.get("next_section_offset") is None:
                             break
                         self.assertGreater(plan["next_section_offset"], offset)
                         offset = plan["next_section_offset"]
@@ -407,6 +407,9 @@ class V05LoopsAutomationRenderTests(unittest.TestCase):
             genre="dark_minimal_techno",
             duration_minutes=180.0,
             bpm=130,
+            root="F",
+            scale="phrygian",
+            seed=42,
         )
         self.assertEqual(r3h, r3h_replay)
         self.rev = r3h["revision"]
