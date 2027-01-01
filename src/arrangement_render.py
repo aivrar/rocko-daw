@@ -25,6 +25,7 @@ from array import array
 import bisect
 from contextlib import contextmanager, nullcontext
 from functools import lru_cache, partial
+from graphlib import CycleError, TopologicalSorter
 import hashlib
 import json
 import math
@@ -102,6 +103,8 @@ def _is_symlink_or_junction(path: Path) -> bool:
 
 def _prepare_renders_dir(app_dir: Path) -> Path:
     app_root = app_dir.resolve()
+    if backends.is_c_drive_path(app_root):
+        raise ArrangementRenderError("render.unsafe_path", "Render outputs require a non-system drive")
     data_dir = app_dir / "data"
     if _is_symlink_or_junction(data_dir):
         raise ArrangementRenderError("render.symlink_forbidden", "data directory must not be a symlink")
@@ -864,6 +867,10 @@ def _mix_audio_clip_into(
             fo_mask = rem < c_fo
             if _np.any(fo_mask):
                 env[fo_mask] *= _np.maximum(0.0, rem[fo_mask] / float(c_fo))
+        for start, end, incoming in c.get("crossfades", ()):
+            mask = (rel >= start) & (rel < end)
+            angle = (rel[mask] - start) * (math.pi / 2 / max(1, end - start - 1))
+            env[mask] *= _np.sin(angle) if incoming else _np.cos(angle)
         if blen <= _WINDOW_FRAMES and _np.all(valid):
             bl, br = window(0)
             tr_l[dst0:dst1] += bl[src_idx] * env
@@ -879,6 +886,7 @@ def _mix_audio_clip_into(
         return True
 
     # Resolve the LRU only when crossing a page boundary.
+    crossfades = c.get("crossfades", ())
     base = limit = -1
     for af in range(ov0, ov1):
         rel_f = af - c_start
@@ -893,6 +901,10 @@ def _mix_audio_clip_into(
             env *= rel_f / float(c_fi)
         if c_fo > 0 and (c_len - 1 - rel_f) < c_fo:
             env *= max(0.0, (c_len - 1 - rel_f) / float(c_fo))
+        for start, end, incoming in crossfades:
+            if start <= rel_f < end:
+                angle = (rel_f - start) * (math.pi / 2 / max(1, end - start - 1))
+                env *= math.sin(angle) if incoming else math.cos(angle)
         li = af - abs_f0
         if not base <= src_idx < limit:
             page = src_idx // _WINDOW_FRAMES
@@ -1052,9 +1064,9 @@ def _sha256_file_streaming(path: Path) -> tuple[str, int]:
     return hasher.hexdigest(), total
 
 
-def _write_wav_header(fh: Any, data_bytes: int, sr: int) -> None:
+def _write_wav_header(fh: Any, data_bytes: int, sr: int, width: int = 2) -> None:
     riff_size = 36 + data_bytes
-    byte_rate = sr * 4
+    byte_rate = sr * 2 * width
     fh.seek(0)
     fh.write(
         struct.pack(
@@ -1068,8 +1080,8 @@ def _write_wav_header(fh: Any, data_bytes: int, sr: int) -> None:
             2,  # Stereo
             sr,
             byte_rate,
-            4,  # Block align
-            16,  # Bits per sample
+            2 * width,  # Block align
+            8 * width,  # Bits per sample
             b"data",
             data_bytes,
         )
@@ -1160,6 +1172,142 @@ def _job_lock(jobs_dir: Path, jid: str):
         lock.unlink(missing_ok=True)
 
 
+def _frozen(track: dict) -> bool:
+    return bool(track.get("frozen") and track.get("frozen_audio_ref_id"))
+
+
+class _Routing:
+    """Compile audio and detector dependencies once, independent of record order."""
+
+    def __init__(self, tracks, capture=None):
+        by_id = {str(t["id"]): t for t in tracks}
+        buses = {k for k, t in by_id.items() if t.get("kind") in ("bus", "aux")}
+        self.routes = {k: [] for k in by_id}
+        self.keys = {}
+        inputs = {k: [] for k in by_id}
+        for tid, t in by_id.items():
+            dest = str(t.get("output_bus_id") or "")
+            if dest and dest not in buses and dest.lower() != "master":
+                raise ArrangementRenderError("render.bad_field", f"Unknown output bus {dest!r}")
+            self.routes[tid].append((dest if dest in buses else None, 1.0, False))
+            sends = t.get("sends") or []
+            if not isinstance(sends, list):
+                raise ArrangementRenderError("render.bad_field", f"Invalid sends on {tid!r}")
+            for send in sends:
+                if not isinstance(send, dict) or not isinstance(send.get("bus_id"), str) or send["bus_id"] not in buses:
+                    raise ArrangementRenderError("render.bad_field", f"Invalid send on {tid!r}")
+                level = _safe_level(send.get("level"), 0, 1.5, 1.0)
+                self.routes[tid].append((send["bus_id"], level, bool(send.get("pre_fader"))))
+            for dest, _, _ in self.routes[tid]:
+                if dest is not None:
+                    inputs[dest].append(tid)
+            key = str(t.get("sidechain_source_track_id") or "")
+            if key:
+                if key not in by_id:
+                    raise ArrangementRenderError("render.bad_field", f"Unknown sidechain source {key!r}")
+                self.keys[tid] = key
+
+        deps = {k: list(v) for k, v in inputs.items()}
+        for tid, key in self.keys.items():
+            deps[tid].append(key)
+        try:
+            order = list(TopologicalSorter(deps).static_order())
+        except CycleError as exc:
+            raise ArrangementRenderError("render.routing_cycle", "Routing cycle: " + " -> ".join(exc.args[1])) from None
+
+        enabled = {k for k, t in by_id.items() if not (t.get("mute") or t.get("muted"))}
+        frozen = {k for k, t in by_id.items() if _frozen(t)}
+        if capture is not None:
+            enabled.add(capture)
+            selected = {capture}
+        else:
+            selected = {k for k, t in by_id.items() if t.get("solo")} or enabled.copy()
+        audible = selected & enabled
+        if capture is None:
+            # A soloed source still needs its downstream groups and returns.
+            for tid in order:
+                if tid in audible:
+                    audible.update(d for d, _, _ in self.routes[tid] if d in enabled)
+
+        # Explicitly selected buses and detector sources need all of their inputs.
+        # A downstream return in solo mode must receive only the soloed feeds.
+        full_inputs = set(selected)
+        active = audible.copy()
+        for tid in reversed(order):
+            if tid not in active or tid in frozen:
+                continue
+            if tid in full_inputs:
+                for source in inputs[tid]:
+                    if source in enabled:
+                        full_inputs.add(source)
+                        active.add(source)
+            key = self.keys.get(tid)
+            if key in enabled:
+                active.add(key)
+                full_inputs.add(key)
+        for tid in active:
+            if tid == capture:
+                self.routes[tid] = [(None, 1.0, False)]
+                continue
+            outputs = []
+            for dest, level, pre in self.routes[tid]:
+                if dest is None:
+                    if capture is None and tid in audible:
+                        outputs.append((None, level, pre))
+                elif dest in active and dest not in frozen and level and (tid in audible or dest in full_inputs):
+                    outputs.append((dest, level, pre))
+            self.routes[tid] = outputs
+        self.tracks = [by_id[k] for k in order if k in active]
+        self.key_sources = {key for k, key in self.keys.items() if k in active and k not in frozen}
+
+
+def _keyed_inserts(chain, left, right, peaks):
+    """Replace only compressor detection, retaining rack order and checkpoint state."""
+    if _np is not None:
+        # Match TrackFxChain's Python-float arithmetic and serializable state.
+        xl, xr = left.tolist(), right.tolist()
+    else:
+        xl, xr = left, right
+    for slot in chain.slots:
+        if len(slot) == 2:
+            slot[0].process(xl)
+            slot[1].process(xr)
+            continue
+        processor = slot[0]
+        if processor.limiter:
+            processor.process(xl, xr)
+            continue
+        level = processor.envelope
+        for i in range(len(xl)):
+            peak = float(peaks[i]) if peaks is not None else 0.0
+            pole = processor.attack if peak > level else processor.release
+            level = peak + pole * (level - peak)
+            if level > processor.threshold:
+                gain = (processor.threshold / level) ** processor.slope
+                xl[i] *= gain
+                xr[i] *= gain
+        processor.envelope = level
+    if _np is not None:
+        left[:], right[:] = xl, xr
+
+
+def _stereo_buffer(size):
+    if _np is not None:
+        return _np.zeros(size), _np.zeros(size)
+    return [0.0] * size, [0.0] * size
+
+
+def _accumulate(dest, left, right, start, end, gl, gr):
+    dl, dr = dest
+    if _np is not None:
+        dl[start:end] += left[start:end] * gl
+        dr[start:end] += right[start:end] * gr
+    else:
+        for i in range(start, end):
+            dl[i] += left[i] * gl
+            dr[i] += right[i] * gr
+
+
 def render_arrangement(
     app_dir: Path,
     project: dict[str, Any],
@@ -1199,7 +1347,14 @@ def render_arrangement(
         return _render(app_dir, project, args, jobs_dir, jid, job_meta)
 
 
-def _render(app_dir: Path, project: dict, args: dict, jobs_dir: Path, jid: str | None, job_meta: dict | None) -> dict:
+def render_track(app_dir: Path, project: dict, track_id: str, args: dict, *, pre_fader: bool) -> dict:
+    """Single-shot isolated track tap for freeze, bounce and stem files."""
+    jobs = _prepare_jobs_dir(_prepare_renders_dir(app_dir))
+    return _render(app_dir, project, args, jobs, None, None, capture=track_id, pre_fader=pre_fader)
+
+
+def _render(app_dir: Path, project: dict, args: dict, jobs_dir: Path, jid: str | None,
+            job_meta: dict | None, *, capture: str | None = None, pre_fader: bool = False) -> dict:
     t_wall_start = time.monotonic()
     pid = str(project["id"])
     rev = int(project["revision"])
@@ -1232,6 +1387,12 @@ def _render(app_dir: Path, project: dict, args: dict, jobs_dir: Path, jid: str |
         end_sec = 0.0
         target_name = ""
 
+    depth = (job_meta if job_meta is not None else args).get("bit_depth", 16)
+    if type(depth) is not int or depth not in (16, 24) or (depth == 24 and fmt != "wav"):
+        raise ArrangementRenderError("render.bad_field", "bit_depth must be 16 or 24 (24 requires WAV)")
+    width = depth // 8
+    frame_bytes = width * 2
+    full_scale = (1 << (depth - 1)) - 1
     ffmpeg_bin = shutil.which("ffmpeg") if fmt == "flac" else None
     if fmt == "flac" and not ffmpeg_bin:
         raise ArrangementRenderError("render.missing_ffmpeg", "FLAC export requires ffmpeg on PATH (use format='wav' instead)")
@@ -1242,11 +1403,9 @@ def _render(app_dir: Path, project: dict, args: dict, jobs_dir: Path, jid: str |
     audio_refs = {str(r["id"]): r for r in (project.get("audio_refs") or []) if isinstance(r, dict) and r.get("id")}
     automation_records = list(project.get("automation") or [])
 
-    any_solo = any(bool(t.get("solo")) for t in tracks)
-    active_tracks = [
-        t for t in tracks
-        if not t.get("mute") and not t.get("muted") and (not any_solo or t.get("solo"))
-    ]
+    routing = _Routing(tracks, capture)
+    active_tracks = routing.tracks
+    frozen = {str(t["id"]): t for t in active_tracks if _frozen(t)}
     active_track_ids = {str(t["id"]) for t in active_tracks}
     ticks_per_sec = (bpm / 60.0) * PPQ
 
@@ -1260,7 +1419,7 @@ def _render(app_dir: Path, project: dict, args: dict, jobs_dir: Path, jid: str |
         if not isinstance(c, dict) or not c.get("id"):
             continue
         tid = str(c.get("track_id") or "")
-        if tid not in active_track_ids or c.get("muted"):
+        if tid not in active_track_ids or tid in frozen or c.get("muted"):
             continue
         cid = str(c["id"])
         active_clips_by_id[cid] = c
@@ -1318,7 +1477,19 @@ def _render(app_dir: Path, project: dict, args: dict, jobs_dir: Path, jid: str |
             "notes": c_notes,
         })
 
-    if max_tick <= 0:
+    for tid, track in frozen.items():
+        aid = str(track["frozen_audio_ref_id"])
+        ref = audio_refs.get(aid)
+        if not ref or not ref.get("relative_path"):
+            raise ArrangementRenderError("sample.not_found", f"Missing frozen audio reference {aid!r}")
+        length = int(ref.get("length_ticks") or 0)
+        if not length:
+            source = _WavSource(_source_path(app_dir, ref["relative_path"]), sr, False, None, None)
+            length = max(1, round(source.length * ticks_per_sec / sr))
+        audio_clips_by_track[tid] = [{"audio_ref_id": aid, "length_ticks": length}]
+        max_tick = max(max_tick, length)
+
+    if max_tick <= 0 and not (capture and args.get("end_seconds")):
         raise ArrangementRenderError("render.empty_project", "Project has no active audio clips or MIDI notes to render")
 
     project_duration_s = max_tick / ticks_per_sec
@@ -1354,12 +1525,14 @@ def _render(app_dir: Path, project: dict, args: dict, jobs_dir: Path, jid: str |
                 raw_label = f"{pid}-r{rev}-slice-f{req_start_f}-f{req_end_f}-{sr}hz{gain_tag}"
             else:
                 raw_label = f"{pid}-r{rev}-arrangement-{sr}hz{gain_tag}"
+        if depth == 24 and not args.get("output_name"):
+            raw_label += "-24bit"
         target_name = "".join(ch if (ch.isalnum() or ch in "._-") else "_" for ch in raw_label).strip("._-") or f"{pid}-r{rev}-mix"
     else:
         render_duration_s = end_sec - start_sec
 
     total_frames = max(1, int(round(render_duration_s * sr)))
-    if fmt == "wav" and (44 + total_frames * 4) > MAX_RIFF_WAV_BYTES:
+    if fmt == "wav" and (44 + total_frames * frame_bytes) > MAX_RIFF_WAV_BYTES:
         raise ArrangementRenderError(
             "render.wav_limit",
             "Output exceeds 4 GiB RIFF WAV limit; use format='flac' for >5.5-hour renders",
@@ -1384,6 +1557,10 @@ def _render(app_dir: Path, project: dict, args: dict, jobs_dir: Path, jid: str |
     pages = max(1, MAX_SAMPLE_CACHE_BYTES // (8 * _WINDOW_FRAMES))
     read_window = lru_cache(maxsize=pages)(_WavSource.window)
     lanes_by_track = _precompute_lanes(automation_records)
+    for tid in frozen:
+        # All pre-fader processing was printed. Pan remains a live fader control.
+        lanes = lanes_by_track.get(tid, {})
+        lanes_by_track[tid] = {"pan": lanes["pan"]} if "pan" in lanes else {}
 
     # Compile overlapping audio clips with per-clip reverse + HP/LP filters + rational loop period
     compiled_clips: dict[str, list[dict[str, Any]]] = {}
@@ -1431,6 +1608,23 @@ def _render(app_dir: Path, project: dict, args: dict, jobs_dir: Path, jid: str |
                 "window": partial(read_window, source),
                 "buf_len": buf_len,
             })
+        cc_list.sort(key=lambda clip: clip["start"])
+        for earlier, later in zip(cc_list, cc_list[1:]):
+            overlap = min(earlier["end"], later["end"]) - later["start"]
+            if overlap <= 0:
+                continue
+            # A contained take fades back into the underlying clip at its end.
+            contained = later["end"] < earlier["end"]
+            span = overlap // 2 if contained else overlap
+            offset = later["start"] - earlier["start"]
+            if contained or not earlier["fade_out"]:
+                earlier.setdefault("crossfades", []).append((offset, offset + span, False))
+            if not later["fade_in"]:
+                later.setdefault("crossfades", []).append((0, span, True))
+            if contained:
+                earlier.setdefault("crossfades", []).append((offset + span, offset + overlap, True))
+                if not later["fade_out"]:
+                    later.setdefault("crossfades", []).append((span, overlap, False))
         compiled_clips[tid] = cc_list
 
     # Build track metadata + continuous DSP state
@@ -1442,10 +1636,10 @@ def _render(app_dir: Path, project: dict, args: dict, jobs_dir: Path, jid: str |
         ordered_tids.append(tid)
         track_meta[tid] = {
             "track": t,
-            "base_gain": _safe_level(t.get("gain"), 0, 4, 0.8),
+            "base_gain": _safe_level(t.get("gain"), 0, 4, 1.0 if t.get("kind") in ("bus", "aux") else 0.8),
             "base_pan": _safe_level(t.get("pan"), -1, 1, 0.0),
         }
-        dsp_states[tid] = _TrackDspState(sr, bpm, t)
+        dsp_states[tid] = _TrackDspState(sr, bpm, {} if tid in frozen else t)
 
     chunk_frames_cap = max(SUBBLOCK_FRAMES, int(round(CHUNK_SECONDS * sr)) // SUBBLOCK_FRAMES * SUBBLOCK_FRAMES)
     beat_frames = (60.0 / float(bpm)) * sr
@@ -1453,13 +1647,9 @@ def _render(app_dir: Path, project: dict, args: dict, jobs_dir: Path, jid: str |
     # Helper to process one timeline-aligned chunk [abs_f0, abs_f1)
     def _process_chunk(abs_f0: int, cf: int) -> tuple[Any, Any]:
         abs_f1 = abs_f0 + cf
-        if _np is not None:
-            mix_l: Any = _np.zeros(cf, dtype=_np.float64)
-            mix_r: Any = _np.zeros(cf, dtype=_np.float64)
-        else:
-            mix_l = [0.0] * cf
-            mix_r = [0.0] * cf
-
+        master = _stereo_buffer(cf)
+        pending = {}
+        detectors = {}
         for t in active_tracks:
             tid = str(t["id"])
             t_clips = compiled_clips.get(tid) or []
@@ -1468,14 +1658,8 @@ def _render(app_dir: Path, project: dict, args: dict, jobs_dir: Path, jid: str |
             meta = track_meta[tid]
             state = dsp_states[tid]
 
-            if _np is not None:
-                tr_l: Any = _np.zeros(cf, dtype=_np.float64)
-                tr_r: Any = _np.zeros(cf, dtype=_np.float64)
-            else:
-                tr_l = [0.0] * cf
-                tr_r = [0.0] * cf
-            has_signal = False
-
+            has_signal = tid in pending
+            tr_l, tr_r = pending.pop(tid) if has_signal else _stereo_buffer(cf)
             for c in t_clips:
                 if _mix_audio_clip_into(c, tr_l, tr_r, abs_f0, abs_f1):
                     has_signal = True
@@ -1487,7 +1671,18 @@ def _render(app_dir: Path, project: dict, args: dict, jobs_dir: Path, jid: str |
                 continue
 
             # Feed silent chunks too, preserving echoes, release and LFO phase.
-            state.inserts.process_block(tr_l, tr_r)
+            if tid in routing.keys:
+                _keyed_inserts(state.inserts, tr_l, tr_r, detectors.get(routing.keys[tid]))
+            else:
+                state.inserts.process_block(tr_l, tr_r)
+            destinations = []
+            for dest, level, pre in routing.routes[tid]:
+                if dest is not None and dest not in pending:
+                    pending[dest] = _stereo_buffer(cf)
+                destinations.append((master if dest is None else pending[dest], level, pre or (tid == capture and pre_fader)))
+            detector = None
+            if tid in routing.key_sources:
+                detector = detectors[tid] = _np.zeros(cf) if _np is not None else array("d", [0.0]) * cf
             # Timeline-aligned subblocks (coalesced up to 1536 frames when all track params are steady!)
             sb0 = 0
             while sb0 < cf:
@@ -1546,34 +1741,34 @@ def _render(app_dir: Path, project: dict, args: dict, jobs_dir: Path, jid: str |
                 if rev_wet > 1e-4 or state.reverb.active:
                     state.reverb.process_subblock(tr_l, tr_r, sb0, sb1, rev_wet)
 
-                lin_gain = meta["base_gain"] * (10.0 ** (gain_db / 20.0))
+                trim = 10.0 ** (gain_db / 20.0)
+                if sc_depth > 1e-4:
+                    if _np is not None:
+                        frames = _np.arange(abs_sb0, abs_f0 + sb1, dtype=_np.float64)
+                        sc = _sidechain_envelope_np(frames, beat_frames, sc_depth)
+                        tr_l[sb0:sb1] *= sc
+                        tr_r[sb0:sb1] *= sc
+                    else:
+                        for i in range(sb0, sb1):
+                            sc = _sidechain_envelope_scalar(((abs_f0 + i) / beat_frames) % 1.0, sc_depth)
+                            tr_l[i] *= sc
+                            tr_r[i] *= sc
+                if detector is not None:
+                    if _np is not None:
+                        detector[sb0:sb1] = trim * _np.maximum(abs(tr_l[sb0:sb1]), abs(tr_r[sb0:sb1]))
+                    else:
+                        for i in range(sb0, sb1):
+                            detector[i] = trim * max(abs(tr_l[i]), abs(tr_r[i]))
+                lin_gain = meta["base_gain"] * trim
                 ang = (max(-1.0, min(1.0, pan)) + 1.0) * 0.25 * math.pi
                 gl = lin_gain * math.cos(ang) * 1.41421356
                 gr = lin_gain * math.sin(ang) * 1.41421356
-
-                if _np is not None:
-                    if sc_depth > 1e-4:
-                        af_vec = _np.arange(abs_f0 + sb0, abs_f0 + sb1, dtype=_np.float64)
-                        sc = _sidechain_envelope_np(af_vec, beat_frames, sc_depth)
-                        mix_l[sb0:sb1] += tr_l[sb0:sb1] * (gl * sc)
-                        mix_r[sb0:sb1] += tr_r[sb0:sb1] * (gr * sc)
-                    else:
-                        mix_l[sb0:sb1] += tr_l[sb0:sb1] * gl
-                        mix_r[sb0:sb1] += tr_r[sb0:sb1] * gr
-                else:
-                    if sc_depth > 1e-4:
-                        for i in range(sb0, sb1):
-                            bphase = ((abs_f0 + i) / beat_frames) % 1.0
-                            sc = _sidechain_envelope_scalar(bphase, sc_depth)
-                            mix_l[i] += tr_l[i] * gl * sc
-                            mix_r[i] += tr_r[i] * gr * sc
-                    else:
-                        for i in range(sb0, sb1):
-                            mix_l[i] += tr_l[i] * gl
-                            mix_r[i] += tr_r[i] * gr
+                for dest, level, pre in destinations:
+                    _accumulate(dest, tr_l, tr_r, sb0, sb1,
+                                (trim if pre else gl) * level, (trim if pre else gr) * level)
                 sb0 = sb1
 
-        return mix_l, mix_r
+        return master
 
     def _encode_pcm(mix_l: Any, mix_r: Any, slice_start: int, slice_end: int) -> tuple[bytes, float, float, int, int]:
         n = slice_end - slice_start
@@ -1584,17 +1779,22 @@ def _render(app_dir: Path, project: dict, args: dict, jobs_dir: Path, jid: str |
             raw[~_np.isfinite(raw)] = 0.0
             pre_over = int(_np.sum(_np.abs(raw) > 1.0))
             limited = raw
-            hot = _np.abs(raw) > _MASTER_KNEE
-            excess = _np.abs(raw[hot]) - _MASTER_KNEE
-            limited[hot] = _np.copysign(
-                _MASTER_KNEE + excess / _np.sqrt(1 + (excess / _MASTER_WIDTH) ** 2), raw[hot]
-            )
+            if capture is not None:
+                _np.clip(raw, -1.0, 1.0, out=limited)
+            else:
+                hot = _np.abs(raw) > _MASTER_KNEE
+                excess = _np.abs(raw[hot]) - _MASTER_KNEE
+                limited[hot] = _np.copysign(
+                    _MASTER_KNEE + excess / _np.sqrt(1 + (excess / _MASTER_WIDTH) ** 2), raw[hot]
+                )
             c_peak = float(_np.max(_np.abs(limited))) if n > 0 else 0.0
             c_sq = float(_np.sum(limited * limited))
-            pcm_i16 = _np.rint(limited * 32767.0).astype("<i2")
-            clipped = int(_np.sum(_np.abs(pcm_i16) >= 32767))
-            return pcm_i16.tobytes(), c_peak, c_sq, clipped, pre_over
-        pcm_arr = array("h")
+            pcm = _np.rint(limited * full_scale).astype("<i2" if width == 2 else "<i4")
+            clipped = int(_np.sum(_np.abs(pcm) >= full_scale))
+            if width == 3:
+                pcm = pcm.view(_np.uint8).reshape(-1, 4)[:, :3]
+            return pcm.tobytes(), c_peak, c_sq, clipped, pre_over
+        pcm_arr = array("h" if width == 2 else "i")
         c_peak = 0.0
         c_sq = 0.0
         clipped = 0
@@ -1606,23 +1806,36 @@ def _render(app_dir: Path, project: dict, args: dict, jobs_dir: Path, jid: str |
                 pre_over += 1
             if abs(rr) > 1.0:
                 pre_over += 1
-            sl = _master_limit(rl)
-            sr_v = _master_limit(rr)
+            if capture is None:
+                sl = _master_limit(rl)
+                sr_v = _master_limit(rr)
+            else:
+                sl = _safe_level(rl, -1, 1, 0.0)
+                sr_v = _safe_level(rr, -1, 1, 0.0)
             al, ar = abs(sl), abs(sr_v)
             if al > c_peak:
                 c_peak = al
             if ar > c_peak:
                 c_peak = ar
             c_sq += sl * sl + sr_v * sr_v
-            il = int(round(sl * 32767.0))
-            ir = int(round(sr_v * 32767.0))
-            if abs(il) >= 32767:
+            il = int(round(sl * full_scale))
+            ir = int(round(sr_v * full_scale))
+            if abs(il) >= full_scale:
                 clipped += 1
-            if abs(ir) >= 32767:
+            if abs(ir) >= full_scale:
                 clipped += 1
             pcm_arr.append(il)
             pcm_arr.append(ir)
-        return pcm_arr.tobytes(), c_peak, c_sq, clipped, pre_over
+        if sys.byteorder != "little":
+            pcm_arr.byteswap()
+        packed = pcm_arr.tobytes()
+        if width == 3:
+            # Discard each int32 sign-extension byte without per-sample allocations.
+            compact = bytearray(6 * n)
+            for offset in range(3):
+                compact[offset::3] = packed[offset::4]
+            packed = bytes(compact)
+        return packed, c_peak, c_sq, clipped, pre_over
 
     # --- Resumable multi-step job mode vs single-shot streaming mode ---
     if jid is not None:
@@ -1645,7 +1858,7 @@ def _render(app_dir: Path, project: dict, args: dict, jobs_dir: Path, jid: str |
                 cur_pre += step
             with part_path.open("wb") as fh:
                 if fmt == "wav":
-                    _write_wav_header(fh, 0, sr)
+                    _write_wav_header(fh, 0, sr, width)
         else:
             rendered = int(job_meta["rendered_frames"])
             peak_abs = float(job_meta["peak_abs"])
@@ -1660,7 +1873,7 @@ def _render(app_dir: Path, project: dict, args: dict, jobs_dir: Path, jid: str |
             _read_dsp_checkpoint(prev_state_path, dsp_states, rendered)
 
         header_bytes = 44 if fmt == "wav" else 0
-        expected_offset = header_bytes + rendered * 4
+        expected_offset = header_bytes + rendered * frame_bytes
         if not part_path.is_file() or part_path.stat().st_size < expected_offset:
             raise ArrangementRenderError(
                 "render.corrupt_job",
@@ -1700,6 +1913,7 @@ def _render(app_dir: Path, project: dict, args: dict, jobs_dir: Path, jid: str |
                 "revision": rev,
                 "format": fmt,
                 "sample_rate": sr,
+                "bit_depth": depth,
                 "start_seconds": start_sec,
                 "end_seconds": end_sec,
                 "master_gain": master_gain_f,
@@ -1730,6 +1944,7 @@ def _render(app_dir: Path, project: dict, args: dict, jobs_dir: Path, jid: str |
                 "cancelled": False,
                 "format": fmt,
                 "sample_rate": sr,
+                "bit_depth": depth,
                 "progress_pct": round((rendered / float(total_frames)) * 100.0, 2),
                 "rendered_seconds": round(rendered / float(sr), 3),
                 "total_seconds": round(total_frames / float(sr), 3),
@@ -1738,7 +1953,7 @@ def _render(app_dir: Path, project: dict, args: dict, jobs_dir: Path, jid: str |
             }
 
         # Verify exact staging byte length before finalization!
-        expected_final_size = header_bytes + total_frames * 4
+        expected_final_size = header_bytes + total_frames * frame_bytes
         if part_path.stat().st_size != expected_final_size:
             raise ArrangementRenderError("render.corrupt_job", "Finalized staging size mismatch; restart render")
 
@@ -1746,9 +1961,9 @@ def _render(app_dir: Path, project: dict, args: dict, jobs_dir: Path, jid: str |
         tmp_final: Path | None = None
         try:
             if fmt == "wav":
-                data_bytes = total_frames * 4
+                data_bytes = total_frames * frame_bytes
                 with part_path.open("r+b") as fh:
-                    _write_wav_header(fh, data_bytes, sr)
+                    _write_wav_header(fh, data_bytes, sr, width)
                 sha256_hex, total_bytes = _sha256_file_streaming(part_path)
                 part_path.replace(target_path)
             else:
@@ -1779,8 +1994,9 @@ def _render(app_dir: Path, project: dict, args: dict, jobs_dir: Path, jid: str |
             "sha256": sha256_hex,
             "bytes": total_bytes,
             "sample_rate": sr,
+            "bit_depth": depth,
             "channels": 2,
-            "sample_width": 2,
+            "sample_width": width,
             "start_seconds": round(start_sec, 3),
             "end_seconds": round(end_sec, 3),
             "duration_s": round(total_frames / float(sr), 4),
@@ -1814,7 +2030,7 @@ def _render(app_dir: Path, project: dict, args: dict, jobs_dir: Path, jid: str |
         if fmt == "wav":
             wav_writer = wave.open(str(tmp_path), "wb")
             wav_writer.setnchannels(2)
-            wav_writer.setsampwidth(2)
+            wav_writer.setsampwidth(width)
             wav_writer.setframerate(sr)
         else:
             assert ffmpeg_bin is not None
@@ -1939,8 +2155,9 @@ def _render(app_dir: Path, project: dict, args: dict, jobs_dir: Path, jid: str |
         "sha256": sha256_hex,
         "bytes": total_bytes,
         "sample_rate": sr,
+        "bit_depth": depth,
         "channels": 2,
-        "sample_width": 2,
+        "sample_width": width,
         "start_seconds": round(start_sec, 3),
         "end_seconds": round(end_sec, 3),
         "duration_s": round(total_frames / float(sr), 4),
