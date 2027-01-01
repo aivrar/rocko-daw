@@ -67,7 +67,9 @@ class BackendTests(unittest.TestCase):
         self.ctx = make_context(tmp_path)
 
     def test_manifest_keys(self):
-        m = json.loads((ROOT / "rocko-app.json").read_text())
+        manifest_path = ROOT / "rocko-app.json"
+        assert manifest_path.stat().st_size <= 65536, "rocko-app.json exceeds Rocko host 64 KiB manifest limit"
+        m = json.loads(manifest_path.read_text(encoding="utf-8"))
         assert set(m) <= ALLOWED
         assert {t["name"] for t in m["tools"]} == TOOLS
 
