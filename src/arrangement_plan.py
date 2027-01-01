@@ -36,55 +36,56 @@ GENRES = frozenset({
     "house",
 })
 
-# Per-genre sculpting defaults (filter ceiling, Q resonance, delay/reverb taste, sidechain pump)
+# Per-genre sculpting defaults (warm analog Q without whistling, balanced delay/reverb, sidechain pump)
 _GENRE_PROFILES: dict[str, dict[str, Any]] = {
     "dark_minimal_techno": {
-        "lp_scale": 1.0, "q_build": 4.5, "q_base": 1.8, "delay_base": 0.16, "delay_throw": 0.58,
-        "reverb_base": 0.28, "reverb_break": 0.56, "sidechain": 0.72, "mute_pocket": True,
+        "lp_scale": 1.0, "q_build": 2.4, "q_base": 1.15, "delay_base": 0.14, "delay_throw": 0.52,
+        "reverb_base": 0.22, "reverb_break": 0.48, "sidechain": 0.72, "mute_pocket": True,
     },
     "hypnotic_techno": {
-        "lp_scale": 0.85, "q_build": 5.4, "q_base": 2.6, "delay_base": 0.24, "delay_throw": 0.62,
-        "reverb_base": 0.34, "reverb_break": 0.60, "sidechain": 0.66, "mute_pocket": True,
+        "lp_scale": 0.88, "q_build": 2.7, "q_base": 1.30, "delay_base": 0.20, "delay_throw": 0.56,
+        "reverb_base": 0.26, "reverb_break": 0.54, "sidechain": 0.66, "mute_pocket": True,
     },
     "dub_techno": {
-        "lp_scale": 0.68, "q_build": 3.4, "q_base": 1.6, "delay_base": 0.42, "delay_throw": 0.78,
-        "reverb_base": 0.48, "reverb_break": 0.72, "sidechain": 0.55, "mute_pocket": False,
+        "lp_scale": 0.72, "q_build": 2.1, "q_base": 1.10, "delay_base": 0.34, "delay_throw": 0.68,
+        "reverb_base": 0.36, "reverb_break": 0.62, "sidechain": 0.55, "mute_pocket": False,
     },
     "industrial_techno": {
-        "lp_scale": 1.25, "q_build": 6.2, "q_base": 2.8, "delay_base": 0.14, "delay_throw": 0.52,
-        "reverb_base": 0.38, "reverb_break": 0.65, "sidechain": 0.82, "mute_pocket": True,
+        "lp_scale": 1.20, "q_build": 2.9, "q_base": 1.35, "delay_base": 0.12, "delay_throw": 0.48,
+        "reverb_base": 0.28, "reverb_break": 0.56, "sidechain": 0.82, "mute_pocket": True,
     },
     "ambient_electronic": {
-        "lp_scale": 0.72, "q_build": 1.8, "q_base": 0.9, "delay_base": 0.36, "delay_throw": 0.64,
-        "reverb_base": 0.62, "reverb_break": 0.80, "sidechain": 0.18, "mute_pocket": False,
+        "lp_scale": 0.74, "q_build": 1.3, "q_base": 0.85, "delay_base": 0.30, "delay_throw": 0.58,
+        "reverb_base": 0.48, "reverb_break": 0.70, "sidechain": 0.18, "mute_pocket": False,
     },
     "house": {
-        "lp_scale": 1.15, "q_build": 3.2, "q_base": 1.2, "delay_base": 0.15, "delay_throw": 0.45,
-        "reverb_base": 0.22, "reverb_break": 0.44, "sidechain": 0.64, "mute_pocket": True,
+        "lp_scale": 1.15, "q_build": 2.0, "q_base": 1.00, "delay_base": 0.14, "delay_throw": 0.42,
+        "reverb_base": 0.18, "reverb_break": 0.40, "sidechain": 0.64, "mute_pocket": True,
     },
 }
 
 LANE_DEFS: tuple[dict[str, Any], ...] = (
-    {"role": "kick", "id": "t-arr-kick", "name": "Kick", "color": "#f43f5e", "gain": 0.90, "pan": 0.0},
-    {"role": "rumble", "id": "t-arr-rumble", "name": "Sub Rumble", "color": "#fb7185", "gain": 0.78, "pan": 0.0},
-    {"role": "hats", "id": "t-arr-hats", "name": "Hats", "color": "#f59e0b", "gain": 0.70, "pan": 0.05},
-    {"role": "perc", "id": "t-arr-perc", "name": "Hypnotic Perc", "color": "#eab308", "gain": 0.72, "pan": -0.08},
-    {"role": "bass", "id": "t-arr-bass", "name": "Bassline", "color": "#a855f7", "gain": 0.80, "pan": 0.0},
-    {"role": "synth", "id": "t-arr-synth", "name": "Acid / Modular", "color": "#22d3ee", "gain": 0.74, "pan": 0.06},
-    {"role": "chord", "id": "t-arr-chord", "name": "Dub Stabs", "color": "#38bdf8", "gain": 0.68, "pan": -0.10},
-    {"role": "pad", "id": "t-arr-pad", "name": "Dark Drone", "color": "#6366f1", "gain": 0.64, "pan": 0.0},
-    {"role": "riser", "id": "t-arr-riser", "name": "Risers", "color": "#10b981", "gain": 0.76, "pan": 0.0},
-    {"role": "impact", "id": "t-arr-impact", "name": "Impacts", "color": "#14b8a6", "gain": 0.82, "pan": 0.0},
+    {"role": "kick", "id": "t-arr-kick", "name": "Kick", "color": "#f43f5e", "gain": 0.96, "pan": 0.0},
+    {"role": "rumble", "id": "t-arr-rumble", "name": "Sub Rumble", "color": "#fb7185", "gain": 0.52, "pan": 0.0},
+    {"role": "hats", "id": "t-arr-hats", "name": "Hats", "color": "#f59e0b", "gain": 0.78, "pan": 0.04},
+    {"role": "perc", "id": "t-arr-perc", "name": "Hypnotic Perc", "color": "#eab308", "gain": 0.74, "pan": -0.06},
+    {"role": "bass", "id": "t-arr-bass", "name": "Bassline", "color": "#a855f7", "gain": 0.78, "pan": 0.0},
+    {"role": "synth", "id": "t-arr-synth", "name": "Hypnotic Seq", "color": "#22d3ee", "gain": 0.68, "pan": 0.05},
+    {"role": "chord", "id": "t-arr-chord", "name": "Dub Stabs", "color": "#38bdf8", "gain": 0.66, "pan": -0.08},
+    {"role": "pad", "id": "t-arr-pad", "name": "Warehouse Air", "color": "#6366f1", "gain": 0.40, "pan": 0.0},
+    {"role": "riser", "id": "t-arr-riser", "name": "Risers", "color": "#10b981", "gain": 0.86, "pan": 0.0},
+    {"role": "impact", "id": "t-arr-impact", "name": "Impacts", "color": "#14b8a6", "gain": 0.84, "pan": 0.0},
 )
 
 _CYCLE_BLUEPRINT: tuple[dict[str, Any], ...] = (
     {
         "kind": "intro",
         "label": "Tunnel Entry",
-        "weight": 0.12,
-        "energy": 0.35,
-        "roles": ("kick", "rumble", "pad"),
-        "synth_lp": (320.0, 680.0),
+        "weight": 0.10,
+        "energy": 0.42,
+        "roles": ("kick", "rumble", "hats"),
+        "synth_lp": (320.0, 620.0),
+        "chord_lp": (650.0, 1100.0),
         "kick_hp": (20.0, 20.0),
         "delay_throw": False,
     },
@@ -93,59 +94,76 @@ _CYCLE_BLUEPRINT: tuple[dict[str, Any], ...] = (
         "label": "Hypnotic Lock",
         "weight": 0.18,
         "energy": 0.62,
-        "roles": ("kick", "rumble", "hats", "perc", "chord", "pad"),
-        "synth_lp": (550.0, 1450.0),
+        "roles": ("kick", "rumble", "hats", "perc", "chord"),
+        "synth_lp": (480.0, 1200.0),
+        "chord_lp": (850.0, 1750.0),
+        "kick_hp": (20.0, 20.0),
+        "delay_throw": False,
+    },
+    {
+        "kind": "deep_lock",
+        "label": "Deep Submerge",
+        "weight": 0.16,
+        "energy": 0.72,
+        "roles": ("kick", "rumble", "hats", "perc", "bass", "chord", "pad"),
+        "synth_lp": (620.0, 1650.0),
+        "chord_lp": (1100.0, 2200.0),
         "kick_hp": (20.0, 20.0),
         "delay_throw": False,
     },
     {
         "kind": "build",
         "label": "Tension Ascent",
-        "weight": 0.14,
-        "energy": 0.78,
-        "roles": ("kick", "rumble", "hats", "perc", "synth", "chord", "pad", "riser"),
-        "synth_lp": (900.0, 4600.0),
-        "kick_hp": (20.0, 220.0),
+        "weight": 0.12,
+        "energy": 0.82,
+        "roles": ("kick", "rumble", "hats", "perc", "bass", "synth", "chord", "pad", "riser"),
+        "synth_lp": (680.0, 3400.0),
+        "chord_lp": (1400.0, 3200.0),
+        "kick_hp": (20.0, 165.0),
         "delay_throw": True,
     },
     {
         "kind": "breakdown",
         "label": "Abyssal Breakdown",
         "weight": 0.10,
-        "energy": 0.28,
+        "energy": 0.30,
         "roles": ("hats", "synth", "chord", "pad", "riser"),
-        "synth_lp": (420.0, 3200.0),
+        "synth_lp": (440.0, 2600.0),
+        "chord_lp": (750.0, 2900.0),
         "kick_hp": (20.0, 20.0),
         "delay_throw": True,
     },
     {
         "kind": "drop",
         "label": "Warehouse Drop",
-        "weight": 0.24,
+        "weight": 0.20,
         "energy": 0.96,
         "roles": ("kick", "rumble", "hats", "perc", "bass", "synth", "chord", "pad", "impact"),
-        "synth_lp": (5800.0, 2600.0),
+        "synth_lp": (3800.0, 1800.0),
+        "chord_lp": (2800.0, 1500.0),
         "kick_hp": (20.0, 20.0),
         "delay_throw": False,
     },
     {
         "kind": "hypnotic_drive",
         "label": "Minimal Drive",
-        "weight": 0.14,
-        "energy": 0.74,
+        "weight": 0.08,
+        "energy": 0.76,
         "roles": ("kick", "rumble", "hats", "perc", "bass", "synth"),
-        "synth_lp": (2200.0, 950.0),
+        "synth_lp": (1700.0, 780.0),
+        "chord_lp": (1200.0, 700.0),
         "kick_hp": (20.0, 20.0),
         "delay_throw": False,
     },
     {
         "kind": "dissolve",
         "label": "Dark Dissolve",
-        "weight": 0.08,
+        "weight": 0.06,
         "energy": 0.32,
-        "roles": ("kick", "rumble", "pad", "chord"),
-        "synth_lp": (900.0, 280.0),
-        "kick_hp": (20.0, 140.0),
+        "roles": ("kick", "rumble", "hats", "pad", "chord"),
+        "synth_lp": (780.0, 280.0),
+        "chord_lp": (1100.0, 420.0),
+        "kick_hp": (20.0, 130.0),
         "delay_throw": True,
     },
 )
@@ -177,11 +195,18 @@ def _build_section_material(
     by_role: dict[str, list[dict[str, Any]]],
     seed: int,
     profile: dict[str, Any],
+    prev_sec: dict[str, Any] | None = None,
+    next_sec: dict[str, Any] | None = None,
 ) -> tuple[list[dict[str, Any]], list[tuple[str, str, int, float, str]]]:
     s_tick = sec["start_tick"]
     s_len = sec["length_ticks"]
     s_end = s_tick + s_len
     s_kind = sec["kind"]
+    prev_roles = set(prev_sec["active_roles"]) if prev_sec else set()
+    next_roles = set(next_sec["active_roles"]) if next_sec else set()
+    prev_had_pocket = bool(
+        prev_sec and profile["mute_pocket"] and prev_sec["kind"] == "build" and prev_sec["bars"] >= 8
+    )
     clips: list[dict[str, Any]] = []
     pts: list[tuple[str, str, int, float, str]] = []
 
@@ -206,9 +231,9 @@ def _build_section_material(
                 "length_ticks": r_len,
                 "loop_enabled": r_len > loop_ticks,
                 "loop_length_ticks": loop_ticks,
-                "gain_db": -1.5,
-                "fade_in_ticks": min(r_len // 2, TICKS_PER_BAR),
-                "fade_out_ticks": 120,
+                "gain_db": 0.0,
+                "fade_in_ticks": min(r_len // 2, 2 * TICKS_PER_BAR),
+                "fade_out_ticks": 60,
             })
             continue
 
@@ -229,9 +254,34 @@ def _build_section_material(
             })
             continue
 
-        clip_len = s_len
-        if profile["mute_pocket"] and s_kind == "build" and role in ("kick", "rumble") and sec["bars"] >= 8:
-            clip_len = s_len - TICKS_PER_BAR
+        has_mute_pocket = bool(
+            profile["mute_pocket"] and s_kind == "build" and role in ("kick", "rumble") and sec["bars"] >= 8
+        )
+        clip_len = (s_len - TICKS_PER_BAR) if has_mute_pocket else s_len
+
+        # Seamless DJ transition envelopes:
+        # - ZERO dip glitch across continuing stems (fo=0 -> fi=0)!
+        # - Smooth 1-4 bar entrances/exits when layers enter or leave!
+        continues_from_prev = (role in prev_roles) and not (prev_had_pocket and role in ("kick", "rumble"))
+        continues_to_next = (role in next_roles) and not has_mute_pocket
+
+        if continues_from_prev:
+            fi_ticks = 0
+        elif role == "kick":
+            fi_ticks = TICKS_PER_BAR if s_kind == "intro" else 0
+        elif role in ("pad", "hats", "perc"):
+            fi_ticks = min(clip_len // 2, 2 * TICKS_PER_BAR)
+        else:
+            fi_ticks = min(clip_len // 2, TICKS_PER_BAR)
+
+        if continues_to_next:
+            fo_ticks = 0
+        elif has_mute_pocket or role == "kick":
+            fo_ticks = (2 * TICKS_PER_BAR) if s_kind == "dissolve" else 48
+        elif role in ("pad", "hats", "perc", "synth"):
+            fo_ticks = min(clip_len // 2, 2 * TICKS_PER_BAR)
+        else:
+            fo_ticks = min(clip_len // 2, TICKS_PER_BAR)
 
         clips.append({
             "id": f"c-arr-s{sec['index']}-{role}",
@@ -243,17 +293,17 @@ def _build_section_material(
             "length_ticks": clip_len,
             "loop_enabled": True,
             "loop_length_ticks": loop_ticks,
-            "gain_db": -2.0 if s_kind in ("intro", "dissolve") else 0.0,
-            "fade_in_ticks": TICKS_PER_BAR if s_kind == "intro" else 60,
-            "fade_out_ticks": (2 * TICKS_PER_BAR) if s_kind == "dissolve" else 60,
+            "gain_db": -1.5 if s_kind in ("intro", "dissolve") else 0.0,
+            "fade_in_ticks": fi_ticks,
+            "fade_out_ticks": fo_ticks,
         })
 
-    # Genre-scaled automation sculpting
+    # Genre-scaled smooth automation sculpting
     lp_scale = float(profile["lp_scale"])
     if "synth" in role_to_track:
         st = role_to_track["synth"]
-        lp0 = max(40.0, min(19000.0, sec["synth_lp"][0] * lp_scale))
-        lp1 = max(40.0, min(19000.0, sec["synth_lp"][1] * lp_scale))
+        lp0 = max(60.0, min(19000.0, sec["synth_lp"][0] * lp_scale))
+        lp1 = max(60.0, min(19000.0, sec["synth_lp"][1] * lp_scale))
         pts.append((st, "lowpass_hz", s_tick, round(lp0, 1), "exp"))
         pts.append((st, "lowpass_hz", max(s_tick + 120, s_end - 120), round(lp1, 1), "linear"))
         pts.append((st, "lowpass_q", s_tick, profile["q_build"] if s_kind in ("build", "drop") else profile["q_base"], "linear"))
@@ -265,12 +315,31 @@ def _build_section_material(
         else:
             pts.append((st, "delay_wet", s_tick, profile["delay_base"], "linear"))
 
+    if "chord" in role_to_track and "chord_lp" in sec:
+        ct = role_to_track["chord"]
+        clp0 = max(120.0, min(18000.0, sec["chord_lp"][0] * lp_scale))
+        clp1 = max(120.0, min(18000.0, sec["chord_lp"][1] * lp_scale))
+        pts.append((ct, "lowpass_hz", s_tick, round(clp0, 1), "linear"))
+        pts.append((ct, "lowpass_hz", max(s_tick + 120, s_end - 120), round(clp1, 1), "linear"))
+        if sec["delay_throw"]:
+            throw_start = max(s_tick, s_end - 2 * TICKS_PER_BAR)
+            pts.append((ct, "delay_wet", s_tick, profile["delay_base"], "linear"))
+            pts.append((ct, "delay_wet", throw_start, profile["delay_throw"], "exp"))
+            pts.append((ct, "delay_wet", max(throw_start + 120, s_end - 60), profile["delay_base"], "step"))
+        else:
+            pts.append((ct, "delay_wet", s_tick, profile["delay_base"], "linear"))
+
     if "kick" in role_to_track:
         kt = role_to_track["kick"]
         hp0, hp1 = sec["kick_hp"]
-        pts.append((kt, "highpass_hz", s_tick, hp0, "exp" if hp1 > hp0 else "step"))
         if hp1 > hp0:
-            pts.append((kt, "highpass_hz", max(s_tick + 120, s_end - 120), hp1, "step"))
+            # Keep kick punchy through the section; sweep HPF ONLY in the final 4 bars before transition!
+            sweep_start = max(s_tick, s_end - min(s_len, 4 * TICKS_PER_BAR))
+            pts.append((kt, "highpass_hz", s_tick, hp0, "step"))
+            pts.append((kt, "highpass_hz", sweep_start, hp0, "exp"))
+            pts.append((kt, "highpass_hz", max(sweep_start + 120, s_end - 60), hp1, "step"))
+        else:
+            pts.append((kt, "highpass_hz", s_tick, hp0, "step"))
 
     base_sc = float(profile["sidechain"])
     for sc_role, mult in (("rumble", 1.0), ("pad", 0.72), ("chord", 0.58), ("bass", 0.82)):
@@ -370,7 +439,7 @@ def _prepare_core(
     if duration_minutes <= 12.0:
         num_cycles = 1
     else:
-        num_cycles = max(2, min(18, int(round(duration_minutes / 10.0))))
+        num_cycles = max(2, min(24, int(round(duration_minutes / 7.5))))
 
     sections: list[dict[str, Any]] = []
     cur_bar = 0
@@ -418,6 +487,7 @@ def _prepare_core(
                 "energy": round(min(1.0, s_tpl["energy"] * macro_energy), 3),
                 "active_roles": list(s_tpl["roles"]),
                 "synth_lp": s_tpl["synth_lp"],
+                "chord_lp": s_tpl["chord_lp"],
                 "kick_hp": s_tpl["kick_hp"],
                 "delay_throw": s_tpl["delay_throw"],
             })
@@ -496,13 +566,16 @@ def build_full_plan(
     core = _prepare_core(con, project, args)
     clips: list[dict[str, Any]] = []
     auto_pts: dict[tuple[str, str], list[dict[str, Any]]] = {}
-    for sec in core["sections"]:
+    sections = core["sections"]
+    for idx, sec in enumerate(sections):
         s_clips, s_pts = _build_section_material(
             sec,
             role_to_track=core["role_to_track"],
             by_role=core["by_role"],
             seed=core["seed"],
             profile=core["profile"],
+            prev_sec=sections[idx - 1] if idx > 0 else None,
+            next_sec=sections[idx + 1] if idx + 1 < len(sections) else None,
         )
         clips.extend(s_clips)
         for tid, param, tick, val, curve in s_pts:
@@ -557,7 +630,7 @@ def build_plan(
             "sample_roles_available": sorted(core["by_role"].keys()),
             "recommended_missing_roles": sorted({"kick", "rumble", "hats", "perc", "synth", "pad", "riser", "impact"} - set(core["by_role"])),
             "sections": [
-                {k: v for k, v in s.items() if k not in ("synth_lp", "kick_hp", "delay_throw")}
+                {k: v for k, v in s.items() if k not in ("synth_lp", "chord_lp", "kick_hp", "delay_throw")}
                 for s in inc_secs
             ],
             "tracks": core["tracks"],
@@ -570,13 +643,16 @@ def build_plan(
     included_pts: dict[tuple[str, str], list[dict[str, Any]]] = {}
 
     candidate_slice = sections[sec_offset : sec_offset + sec_limit]
-    for sec in candidate_slice:
+    for rel_i, sec in enumerate(candidate_slice):
+        abs_i = sec_offset + rel_i
         s_clips, s_pts = _build_section_material(
             sec,
             role_to_track=core["role_to_track"],
             by_role=core["by_role"],
             seed=core["seed"],
             profile=core["profile"],
+            prev_sec=sections[abs_i - 1] if abs_i > 0 else None,
+            next_sec=sections[abs_i + 1] if abs_i + 1 < len(sections) else None,
         )
         trial_secs = [*included_secs, sec]
         trial_clips = [*included_clips, *s_clips]

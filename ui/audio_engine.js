@@ -713,24 +713,22 @@ export class DawAudioEngine {
         nodes.push(clipGain);
         const relStart = segStartSec - cStartSec;
         const relEnd = relStart + maxPlayable;
-        let startG = clipLinGain;
-        if (fiSec > 0.004 && relStart < fiSec) {
-          startG = clipLinGain * Math.max(0.0001, relStart / fiSec);
-          clipGain.gain.setValueAtTime(startG, when);
-          const fiRemain = Math.min(maxPlayable, fiSec - relStart);
-          const fiTarget = clipLinGain * Math.min(1, (relStart + fiRemain) / fiSec);
-          clipGain.gain.linearRampToValueAtTime(Math.max(0.0001, fiTarget), when + fiRemain);
-        } else {
-          clipGain.gain.setValueAtTime(Math.max(0.0001, startG), when);
-        }
         const foStartRel = cLenSec - foSec;
-        if (foSec > 0.004 && relEnd > foStartRel) {
-          const foBegin = Math.max(0, foStartRel - relStart);
-          const endFactor = Math.max(0.0001, (cLenSec - relEnd) / foSec);
-          if (foBegin > 0) {
-            clipGain.gain.setValueAtTime(Math.max(0.0001, clipLinGain), when + foBegin);
-          }
-          clipGain.gain.linearRampToValueAtTime(Math.max(0.0001, clipLinGain * endFactor), when + maxPlayable);
+        const fadeAt = (rel) => {
+          const fiM = fiSec > 0.004 ? Math.min(1, Math.max(0, rel / fiSec)) : 1;
+          const foM = foSec > 0.004 ? Math.min(1, Math.max(0, (cLenSec - rel) / foSec)) : 1;
+          return Math.max(0.0001, clipLinGain * fiM * foM);
+        };
+        clipGain.gain.setValueAtTime(fadeAt(relStart), when);
+        const breakpoints = [];
+        if (fiSec > 0.004 && fiSec > relStart && fiSec < relEnd) breakpoints.push(fiSec);
+        if (foSec > 0.004 && foStartRel > relStart && foStartRel < relEnd) breakpoints.push(foStartRel);
+        breakpoints.sort((a, b) => a - b);
+        for (const bp of breakpoints) {
+          clipGain.gain.linearRampToValueAtTime(fadeAt(bp), when + (bp - relStart));
+        }
+        if ((fiSec > 0.004 && relStart < fiSec) || (foSec > 0.004 && relEnd > foStartRel)) {
+          clipGain.gain.linearRampToValueAtTime(fadeAt(relEnd), when + maxPlayable);
         }
 
         head.connect(clipGain).connect(outNode);

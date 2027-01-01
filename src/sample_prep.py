@@ -352,6 +352,19 @@ def _apply_seamless_loop_wrap(
     return out_l, out_r
 
 
+def _polyblep(phase: float, dt: float) -> float:
+    """2nd-order PolyBLEP residual for clean band-limited analog saw/pulse oscillators."""
+    if dt <= 0.0:
+        return 0.0
+    if phase < dt:
+        t = phase / dt
+        return t + t - t * t - 1.0
+    if phase > 1.0 - dt:
+        t = (phase - 1.0) / dt
+        return t * t + t + t + 1.0
+    return 0.0
+
+
 def _synth_techno_loop(
     preset: str,
     *,
@@ -362,7 +375,12 @@ def _synth_techno_loop(
     seed: int,
     sr: int,
 ) -> tuple[list[float], list[float], str]:
-    """Deterministic studio-grade dark hypnotic minimal techno loop/stem synthesizer."""
+    """Deterministic Berlin dark hypnotic minimal techno loop/stem synthesizer.
+
+    Uses band-limited PolyBLEP oscillators, per-note TPT SVF filter envelopes,
+    true reverb-kick sub rumble (zero continuous sine hum), warm minor-9th dub
+    techno chords with darkening ping-pong tape delay, and balanced mix headroom.
+    """
     if preset not in SYNTH_PRESETS:
         raise SamplePrepError("sample.bad_preset", f"Unsupported synth_preset {preset!r}")
     beat_sec = 60.0 / float(bpm)
@@ -390,217 +408,349 @@ def _synth_techno_loop(
     }
 
     if preset == "techno_kick_4x4":
+        # Tight analog-modeled 909/Berlin club kick: crisp transient, punchy sub, clean release
         num_beats = int(math.ceil(total_beats))
+        f_base = max(42.0, min(56.0, base_hz))
         for b in range(num_beats):
             start = int(round(b * beat_sec * sr))
-            hit_len = min(n - start, int(round(beat_sec * 0.65 * sr)))
+            hit_len = min(n - start, int(round(beat_sec * 0.62 * sr)))
             phase = 0.0
             for i in range(hit_len):
                 t = i / float(sr)
-                # Fast analog pitch envelope: 185 Hz -> root sub (~44-55 Hz)
-                f_base = max(41.0, min(58.0, base_hz))
-                freq = f_base + 145.0 * math.exp(-t * 38.0)
+                freq = f_base + 140.0 * math.exp(-t * 44.0) + 45.0 * math.exp(-t * 140.0)
                 phase += 2.0 * math.pi * freq / sr
-                click = (rng.uniform(-1.0, 1.0) * math.exp(-t * 320.0)) * 0.25
-                amp = math.exp(-t * 7.8) * min(1.0, t / 0.0015)
-                sig = math.tanh((math.sin(phase) * 1.45 + click) * amp) * 0.88
+                # Short crisp beater transient (first 4ms)
+                click = (rng.uniform(-1.0, 1.0) * math.exp(-t * 420.0) + math.sin(2.0 * math.pi * 1650.0 * t) * math.exp(-t * 320.0)) * 0.22
+                amp = math.exp(-t * 9.0) * min(1.0, t / 0.0012)
+                # Subtle asymmetric tape warmth
+                drive = (math.sin(phase) * 1.45 + click) * amp
+                sig = math.tanh(drive + 0.08 * drive * drive) * 0.90
                 left[start + i] += sig
                 right[start + i] += sig
+        left = _apply_biquad(left, "highpass", 28.0, 0.707, sr)
+        right = _apply_biquad(right, "highpass", 28.0, 0.707, sr)
 
     elif preset == "sub_rumble":
-        # Classic Berlin warehouse dark rolling sub-rumble (lowpass-filtered noise + beat-pumped sub)
-        f_sub = max(38.0, min(56.0, base_hz))
-        phase1 = 0.0
-        phase2 = 0.0
+        # True Berlin reverb-kick sub rumble: diffused off-beat low reflections, strictly ducked
+        # under beat 1 so it NEVER creates a continuous electrical hum!
+        step_sec = beat_sec / 4.0
+        f_sub = max(40.0, min(54.0, base_hz))
+        num_beats = int(math.ceil(total_beats))
+        # Generate rhythmic diffused sub-tail bursts on off-beat 16ths (steps 1, 2, 3 of each beat)
+        tap_offsets = ((0.30, 0.42), (0.48, 0.78), (0.68, 0.64), (0.84, 0.36))
+        for b in range(num_beats):
+            for frac, gain in tap_offsets:
+                start = int(round((b + frac) * beat_sec * sr))
+                if start >= n:
+                    continue
+                tlen = min(n - start, int(round(step_sec * 1.5 * sr)))
+                ph = rng.uniform(0.0, 2.0 * math.pi)
+                for i in range(tlen):
+                    t = i / float(sr)
+                    env = math.sin(math.pi * (i / float(max(1, tlen - 1)))) ** 1.4
+                    ph += 2.0 * math.pi * (f_sub + 14.0 * math.exp(-t * 20.0)) / sr
+                    noise = rng.uniform(-1.0, 1.0) * 0.55
+                    val = (math.sin(ph) * 0.45 + noise) * env * gain
+                    left[start + i] += val * 0.52
+                    right[start + i] += (val + rng.uniform(-0.18, 0.18) * env * gain) * 0.52
+        # Band-limit tightly to 38..108 Hz and apply hard beat-1 sidechain duck
+        left = _apply_biquad(left, "lowpass", 108.0, 0.85, sr)
+        right = _apply_biquad(right, "lowpass", 108.0, 0.85, sr)
+        left = _apply_biquad(left, "highpass", 38.0, 0.707, sr)
+        right = _apply_biquad(right, "highpass", 38.0, 0.707, sr)
         for i in range(n):
-            t = i / float(sr)
-            beat_phase = (t / beat_sec) % 1.0
-            # Duck on the beat, swell into the off-beat (16th-note rolling motion)
-            duck = min(1.0, max(0.08, (beat_phase / 0.32) ** 1.6)) if beat_phase < 0.32 else 1.0
-            roll = 0.72 + 0.28 * math.sin(2.0 * math.pi * (t / beat_sec) * 2.0 - 0.8)
-            phase1 += 2.0 * math.pi * f_sub / sr
-            phase2 += 2.0 * math.pi * (f_sub * 1.502) / sr
-            grit = rng.uniform(-1.0, 1.0) * 0.35
-            raw = (math.sin(phase1) * 0.75 + math.sin(phase2) * 0.2 + grit) * duck * roll
-            left[i] = raw * 0.72
-            right[i] = (raw + rng.uniform(-0.08, 0.08) * duck) * 0.72
-        left = _apply_biquad(left, "lowpass", 135.0, 1.1, sr)
-        right = _apply_biquad(right, "lowpass", 135.0, 1.1, sr)
-        left = _apply_biquad(left, "highpass", 30.0, 0.707, sr)
-        right = _apply_biquad(right, "highpass", 30.0, 0.707, sr)
+            bp = ((i / float(sr)) / beat_sec) % 1.0
+            duck = 0.0 if bp < 0.18 else min(1.0, ((bp - 0.18) / 0.24) ** 1.5)
+            if bp > 0.92:
+                duck *= max(0.0, (1.0 - bp) / 0.08)
+            left[i] *= duck * 0.55
+            right[i] *= duck * 0.55
 
     elif preset == "minimal_hats":
-        # Hypnotic 16th-note closed hat shuffle + crisp off-beat open hat with subtle stereo pan
+        # Crisp 909 metallic hi-hats with 56% groove swing & subtle stereo micro-panning
         step_sec = beat_sec / 4.0
         num_steps = int(math.ceil(total_beats * 4.0))
+        metal_freqs = (2960.0, 4180.0, 5430.0, 6790.0, 8210.0, 10440.0)
         for s in range(num_steps):
-            start = int(round(s * step_sec * sr))
-            is_offbeat = (s % 4) == 2
-            vel = 0.82 if is_offbeat else (0.34 if (s % 2 == 1) else 0.22)
-            dur = step_sec * (0.85 if is_offbeat else 0.28)
+            swing = (step_sec * 0.12) if (s % 2 == 1) else 0.0
+            start = int(round(s * step_sec * sr + swing * sr))
+            if start >= n:
+                continue
+            sub = s % 4
+            is_open = sub == 2
+            # Groove velocity contour: crisp off-beat open hat, light syncopated ghost 16ths
+            vel = 0.85 if is_open else (0.36 if sub == 3 else (0.24 if sub == 1 else 0.12))
+            vel *= rng.uniform(0.90, 1.08)
+            dur = step_sec * (0.72 if is_open else 0.22)
             hlen = min(n - start, max(32, int(round(dur * sr))))
-            decay = 16.0 if is_offbeat else 55.0
-            pan_l = 0.85 if (s % 2 == 0) else 0.55
-            pan_r = 0.55 if (s % 2 == 0) else 0.85
+            decay = 19.0 if is_open else 68.0
+            pan_l = 0.78 if (s % 2 == 0) else 0.58
+            pan_r = 0.58 if (s % 2 == 0) else 0.78
             for i in range(hlen):
                 t = i / float(sr)
-                # Metallic FM noise blend
-                metal = math.sin(2.0 * math.pi * 6420.0 * t) * math.sin(2.0 * math.pi * 9130.0 * t)
-                sig = (rng.uniform(-1.0, 1.0) * 0.75 + metal * 0.25) * math.exp(-t * decay) * vel
+                # 909-style metallic square cluster + crisp noise
+                m_sum = 0.0
+                for mf in metal_freqs:
+                    m_sum += 1.0 if ((mf * t) % 1.0) < 0.5 else -1.0
+                metal = m_sum / 6.0
+                atk = min(1.0, t / 0.0008)
+                sig = (rng.uniform(-1.0, 1.0) * 0.65 + metal * 0.35) * math.exp(-t * decay) * atk * vel
                 left[start + i] += sig * pan_l
                 right[start + i] += sig * pan_r
-        left = _apply_biquad(left, "highpass", 5200.0, 0.8, sr)
-        right = _apply_biquad(right, "highpass", 5200.0, 0.8, sr)
+        left = _apply_biquad(left, "highpass", 5800.0, 0.75, sr)
+        right = _apply_biquad(right, "highpass", 5800.0, 0.75, sr)
+        left = _apply_biquad(left, "lowpass", 15500.0, 0.707, sr)
+        right = _apply_biquad(right, "lowpass", 15500.0, 0.707, sr)
 
     elif preset == "industrial_perc":
-        # Hypnotic 7-step polyrhythmic metallic rim/clang groove against 4/4 grid
+        # Dark Berlin minimal percussion: woody knock, damped ghost clap-rim, NO sine beeps!
         step_sec = beat_sec / 4.0
         num_steps = int(math.ceil(total_beats * 4.0))
-        pattern = (1, 0, 0, 1, 0, 1, 0)  # 7/16 hypnotic shift!
+        # Sparse hypnotic syncopated pattern per 2 bars (32 16th steps): rim/wood + ghost shaker/clap
+        hits = {3: "wood", 6: "rim", 11: "wood", 14: "clap", 19: "rim", 22: "wood", 27: "rim", 30: "clap"}
         for s in range(num_steps):
-            if not pattern[s % len(pattern)]:
+            kind = hits.get(s % 32)
+            if not kind:
                 continue
-            start = int(round(s * step_sec * sr))
-            hlen = min(n - start, int(round(step_sec * 1.1 * sr)))
-            f1 = 420.0 + (s % 3) * 145.0
-            f2 = f1 * 2.41  # Inharmonic metallic partial
-            pan_l = 0.35 + 0.55 * ((s % 5) / 4.0)
+            swing = (step_sec * 0.10) if (s % 2 == 1) else 0.0
+            start = int(round(s * step_sec * sr + swing * sr))
+            if start >= n:
+                continue
+            pan_l = 0.35 + 0.45 * ((s % 3) / 2.0)
             pan_r = 1.0 - pan_l
-            for i in range(hlen):
-                t = i / float(sr)
-                env = math.exp(-t * 24.0) * min(1.0, t / 0.001)
-                sig = (math.sin(2.0 * math.pi * f1 * t) * 0.6 + math.sin(2.0 * math.pi * f2 * t) * 0.4) * env
-                sig = math.tanh(sig * 1.8) * 0.58
-                left[start + i] += sig * pan_l
-                right[start + i] += sig * pan_r
-        left = _apply_biquad(left, "highpass", 240.0, 0.707, sr)
-        right = _apply_biquad(right, "highpass", 240.0, 0.707, sr)
+            if kind == "wood":
+                hlen = min(n - start, int(round(0.085 * sr)))
+                ph = 0.0
+                f0 = 185.0 + (s % 2) * 35.0
+                for i in range(hlen):
+                    t = i / float(sr)
+                    f = f0 * (0.55 + 0.85 * math.exp(-t * 55.0))
+                    ph += 2.0 * math.pi * f / sr
+                    env = math.exp(-t * 36.0) * min(1.0, t / 0.0008)
+                    sig = (math.sin(ph) * 0.72 + rng.uniform(-1.0, 1.0) * math.exp(-t * 140.0) * 0.35) * env * 0.70
+                    left[start + i] += sig * pan_l
+                    right[start + i] += sig * pan_r
+            elif kind == "rim":
+                hlen = min(n - start, int(round(0.045 * sr)))
+                for i in range(hlen):
+                    t = i / float(sr)
+                    env = math.exp(-t * 75.0) * min(1.0, t / 0.0005)
+                    click = math.sin(2.0 * math.pi * 1120.0 * t) * 0.45 + rng.uniform(-1.0, 1.0) * 0.55
+                    sig = math.tanh(click * 1.4) * env * 0.58
+                    left[start + i] += sig * pan_l
+                    right[start + i] += sig * pan_r
+            else:  # damped dark ghost clap
+                hlen = min(n - start, int(round(0.11 * sr)))
+                for i in range(hlen):
+                    t = i / float(sr)
+                    # Triple micro-burst transient + short room wash
+                    burst = 1.0 if (t < 0.004 or (0.010 <= t < 0.014) or (0.020 <= t < 0.025)) else 0.45
+                    env = math.exp(-t * 28.0) * burst
+                    sig = rng.uniform(-1.0, 1.0) * env * 0.50
+                    left[start + i] += sig * (pan_l * 0.9)
+                    right[start + i] += sig * (pan_r * 0.9)
+        left = _apply_biquad(left, "highpass", 260.0, 0.707, sr)
+        right = _apply_biquad(right, "highpass", 260.0, 0.707, sr)
+        left = _apply_biquad(left, "lowpass", 4600.0, 0.8, sr)
+        right = _apply_biquad(right, "lowpass", 4600.0, 0.8, sr)
 
     elif preset == "phrygian_stab":
-        # Dark cavernous minor/Phrygian dub-techno chord stab with rhythmic echo tail
+        # Authentic Basic Channel / Berlin dub-techno minor-9th chord stab (0, 3, 7, 10, 14)
+        # with snappy per-stab resonant lowpass envelope + darkening stereo ping-pong tape delay!
         step_sec = beat_sec / 4.0
-        # Place stabs sparsely on syncopated 16ths (e.g., step 3 and step 14 per 2 bars)
-        stab_steps = [3, 14]
-        chord_ratios = [1.0, 2.0 ** (scale_ivs[2] / 12.0), 2.0 ** (scale_ivs[4] / 12.0), 2.0 ** ((scale_ivs[1] + 12) / 12.0)]
+        stab_steps = (3, 19)  # Sparse hypnotic syncopation across 2 bars
+        # Warm dark minor-9th voicing (NO harsh minor-2nd cluster!)
+        chord_semis = (0, 3, 7, 10, 14)
+        chord_ratios = [2.0 ** (st / 12.0) for st in chord_semis]
         num_steps = int(math.ceil(total_beats * 4.0))
         for s in range(num_steps):
             if (s % 32) not in stab_steps:
                 continue
-            # Primary hit + 3 dotted-eighth dub echoes
-            for echo_idx in range(4):
+            # Primary plucked stab + 5 progressively darker dotted-eighth stereo tape echoes
+            for echo_idx in range(6):
                 estart = int(round((s + echo_idx * 3) * step_sec * sr))
                 if estart >= n:
                     break
-                elen = min(n - estart, int(round(beat_sec * 0.9 * sr)))
-                egain = 0.55 * (0.58 ** echo_idx)
-                pan_l = 0.8 if (echo_idx % 2 == 0) else 0.35
-                pan_r = 0.35 if (echo_idx % 2 == 0) else 0.8
+                elen = min(n - estart, int(round(beat_sec * 0.95 * sr)))
+                egain = 0.52 * (0.62 ** echo_idx)
+                pan_l = 0.78 if (echo_idx % 2 == 0) else 0.34
+                pan_r = 0.34 if (echo_idx % 2 == 0) else 0.78
+                # Each tape echo gets progressively darker & warmer!
+                peak_fc = max(320.0, 2200.0 * (0.72 ** echo_idx))
+                base_fc = max(180.0, 310.0 * (0.85 ** echo_idx))
+                phases_l = [rng.uniform(0.0, 1.0) for _ in chord_ratios]
+                phases_r = [rng.uniform(0.0, 1.0) for _ in chord_ratios]
+                ic1l = ic2l = ic1r = ic2r = 0.0
                 for i in range(elen):
                     t = i / float(sr)
-                    env = math.exp(-t * 6.5) * min(1.0, t / 0.005)
-                    val = 0.0
-                    for r in chord_ratios:
-                        f = mid_hz * r
-                        val += math.sin(2.0 * math.pi * f * t) * 0.3 + (2.0 * ((f * t) % 1.0) - 1.0) * 0.14
-                    sig = val * env * egain
-                    left[estart + i] += sig * pan_l
-                    right[estart + i] += sig * pan_r
-        left = _apply_biquad(left, "lowpass", 1350.0, 2.2, sr)
-        right = _apply_biquad(right, "lowpass", 1350.0, 2.2, sr)
-        left = _apply_biquad(left, "highpass", 160.0, 0.707, sr)
-        right = _apply_biquad(right, "highpass", 160.0, 0.707, sr)
+                    amp_env = math.exp(-t * 5.2) * min(1.0, t / 0.004)
+                    flt_env = math.exp(-t * 14.0)
+                    fc = base_fc + (peak_fc - base_fc) * flt_env
+                    g = math.tan(math.pi * min(sr * 0.42, fc) / float(sr))
+                    k = 1.0 / 1.45
+                    a1 = 1.0 / (1.0 + g * (g + k))
+                    a2 = g * a1
+                    a3 = g * a2
+                    xl = 0.0
+                    xr = 0.0
+                    for idx_c, r in enumerate(chord_ratios):
+                        fl = mid_hz * r * (1.0 - 0.0025 * (idx_c - 2))
+                        fr = mid_hz * r * (1.0 + 0.0028 * (idx_c - 2))
+                        dtl = fl / sr
+                        dtr = fr / sr
+                        phases_l[idx_c] = (phases_l[idx_c] + dtl) % 1.0
+                        phases_r[idx_c] = (phases_r[idx_c] + dtr) % 1.0
+                        sawl = 2.0 * phases_l[idx_c] - 1.0 - _polyblep(phases_l[idx_c], dtl)
+                        sawr = 2.0 * phases_r[idx_c] - 1.0 - _polyblep(phases_r[idx_c], dtr)
+                        xl += sawl * 0.22
+                        xr += sawr * 0.22
+                    # Per-sample TPT SVF lowpass
+                    v3l = xl - ic2l
+                    v1l = a1 * ic1l + a2 * v3l
+                    v2l = ic2l + a2 * ic1l + a3 * v3l
+                    ic1l = 2.0 * v1l - ic1l
+                    ic2l = 2.0 * v2l - ic2l
+                    v3r = xr - ic2r
+                    v1r = a1 * ic1r + a2 * v3r
+                    v2r = ic2r + a2 * ic1r + a3 * v3r
+                    ic1r = 2.0 * v1r - ic1r
+                    ic2r = 2.0 * v2r - ic2r
+                    left[estart + i] += math.tanh(v2l * 1.35) * amp_env * egain * pan_l
+                    right[estart + i] += math.tanh(v2r * 1.35) * amp_env * egain * pan_r
+        left = _apply_biquad(left, "highpass", 210.0, 0.707, sr)
+        right = _apply_biquad(right, "highpass", 210.0, 0.707, sr)
 
     elif preset == "acid_ostinato":
-        # Hypnotic 16th-note dark Phrygian modular/303 ostinato
+        # Hypnotic minimal techno modular bass-sequence: sparse groove with 50% rests,
+        # 1-3 dark root/b2/5th tension notes, and snappy per-note analog SVF filter pluck!
         step_sec = beat_sec / 4.0
         num_steps = int(math.ceil(total_beats * 4.0))
-        # Classic dark Phrygian motif (root, b2, root, 5th, root, b3, b2, root)
-        degrees = [0, 1, 0, 4, 0, 2, 1, 0, 0, 1, 0, 0, 3, 2, 1, 0]
-        accents = [1, 0, 0, 1, 0, 0, 1, 0, 0, 1, 0, 0, 1, 0, 0, 0]
-        phase = 0.0
+        # Sparse 16-step hypnotic techno pattern (None = rest -> creates real club groove!)
+        pattern = (0, None, None, 0, None, None, 1, None, None, 0, None, None, 0, None, 4, None)
+        accents = (1, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 1, 0, 0, 0)
+        ph_l = 0.0
+        ph_r = 0.0
+        ic1l = ic2l = ic1r = ic2r = 0.0
+        cur_freq = base_hz * 2.0
         for s in range(num_steps):
-            start = int(round(s * step_sec * sr))
-            hlen = min(n - start, int(round(step_sec * 0.92 * sr)))
-            deg = degrees[s % len(degrees)]
+            deg = pattern[s % len(pattern)]
+            if deg is None:
+                continue
             accent = accents[s % len(accents)]
+            start = int(round(s * step_sec * sr))
+            hlen = min(n - start, int(round(step_sec * (1.15 if accent else 0.78) * sr)))
             semi = scale_ivs[deg % len(scale_ivs)]
-            freq = base_hz * 2.0 * (2.0 ** (semi / 12.0))
+            target_freq = base_hz * 2.0 * (2.0 ** (semi / 12.0))
+            peak_fc = 1650.0 if accent else 620.0
+            base_fc = 165.0
+            q_val = 2.4 if accent else 1.4
+            k = 1.0 / q_val
             for i in range(hlen):
                 t = i / float(sr)
-                phase += freq / sr
-                saw = 2.0 * (phase % 1.0) - 1.0
-                sq = 1.0 if (phase % 1.0) < 0.45 else -1.0
-                env = math.exp(-t * (11.0 if accent else 18.0)) * min(1.0, t / 0.002)
-                sig = (saw * 0.7 + sq * 0.3) * env * (0.68 if accent else 0.42)
-                left[start + i] += sig * 0.92
-                right[start + i] += sig * 0.88
-        left = _apply_biquad(left, "lowpass", 1100.0, 4.2, sr)
-        right = _apply_biquad(right, "lowpass", 1150.0, 4.2, sr)
-        left = _apply_biquad(left, "highpass", 110.0, 0.707, sr)
-        right = _apply_biquad(right, "highpass", 110.0, 0.707, sr)
+                # Subtle analog pitch glide
+                cur_freq += (target_freq - cur_freq) * 0.008
+                dtl = cur_freq / sr
+                dtr = (cur_freq * 1.003) / sr
+                ph_l = (ph_l + dtl) % 1.0
+                ph_r = (ph_r + dtr) % 1.0
+                sawl = 2.0 * ph_l - 1.0 - _polyblep(ph_l, dtl)
+                sawr = 2.0 * ph_r - 1.0 - _polyblep(ph_r, dtr)
+                sub = math.sin(2.0 * math.pi * ph_l) * 0.35
+                xl = sawl * 0.65 + sub
+                xr = sawr * 0.65 + sub
+                # Per-note snappy filter envelope (plucks organically, zero static resonance hum!)
+                f_env = math.exp(-t * (16.0 if accent else 24.0))
+                fc = base_fc + (peak_fc - base_fc) * f_env
+                g = math.tan(math.pi * min(sr * 0.42, fc) / float(sr))
+                a1 = 1.0 / (1.0 + g * (g + k))
+                a2 = g * a1
+                a3 = g * a2
+                v3l = xl - ic2l
+                v1l = a1 * ic1l + a2 * v3l
+                v2l = ic2l + a2 * ic1l + a3 * v3l
+                ic1l = 2.0 * v1l - ic1l
+                ic2l = 2.0 * v2l - ic2l
+                v3r = xr - ic2r
+                v1r = a1 * ic1r + a2 * v3r
+                v2r = ic2r + a2 * ic1r + a3 * v3r
+                ic1r = 2.0 * v1r - ic1r
+                ic2r = 2.0 * v2r - ic2r
+                amp = math.exp(-t * (11.0 if accent else 19.0)) * min(1.0, t / 0.002) * (0.72 if accent else 0.46)
+                left[start + i] += math.tanh(v2l * 1.4) * amp
+                right[start + i] += math.tanh(v2r * 1.4) * amp
+        left = _apply_biquad(left, "highpass", 130.0, 0.707, sr)
+        right = _apply_biquad(right, "highpass", 130.0, 0.707, sr)
 
     elif preset == "dark_drone":
-        # Wide stereo brooding warehouse drone (root + fifth + minor second slow beating)
-        f1 = base_hz * 2.0
-        f2 = f1 * 1.498
-        f3 = f1 * (2.0 ** (scale_ivs[1] / 12.0))
+        # Airy, high-passed dark warehouse atmosphere (HP 240 Hz, LP 1500 Hz, ZERO low hum!)
+        # Gentle octave+fifth shimmer + filtered cavernous stereo air breathing slowly over the loop.
+        f1 = mid_hz * 1.0  # Mid-register root (~349 Hz), completely clear of 40-150 Hz sub/hum band!
+        f2 = f1 * 1.500  # Pure fifth
+        f3 = f1 * 2.000  # Octave
+        # Pink-ish filtered noise state for dark warehouse room air
+        p_l = p_r = 0.0
+        dur_s = max(1.0, total_beats * beat_sec)
         for i in range(n):
             t = i / float(sr)
-            lfo = 0.5 + 0.5 * math.sin(2.0 * math.pi * t / max(1.0, total_beats * beat_sec))
-            sig_l = (
-                math.sin(2.0 * math.pi * f1 * t) * 0.45
-                + math.sin(2.0 * math.pi * (f2 * 1.003) * t) * 0.28
-                + math.sin(2.0 * math.pi * f3 * t) * 0.14 * lfo
-            )
-            sig_r = (
-                math.sin(2.0 * math.pi * (f1 * 0.997) * t) * 0.45
-                + math.sin(2.0 * math.pi * f2 * t) * 0.28
-                + math.sin(2.0 * math.pi * (f3 * 1.004) * t) * 0.14 * (1.0 - lfo)
-            )
-            left[i] = math.tanh(sig_l * 1.3) * 0.48
-            right[i] = math.tanh(sig_r * 1.3) * 0.48
-        left = _apply_biquad(left, "lowpass", 820.0, 1.4, sr)
-        right = _apply_biquad(right, "lowpass", 820.0, 1.4, sr)
-        left = _apply_biquad(left, "highpass", 95.0, 0.707, sr)
-        right = _apply_biquad(right, "highpass", 95.0, 0.707, sr)
+            breath = 0.55 + 0.45 * math.sin(2.0 * math.pi * t / dur_s - 0.5 * math.pi)
+            p_l = p_l * 0.92 + rng.uniform(-1.0, 1.0) * 0.08
+            p_r = p_r * 0.92 + rng.uniform(-1.0, 1.0) * 0.08
+            pad_l = (
+                math.sin(2.0 * math.pi * (f1 * 0.9985) * t) * 0.16
+                + math.sin(2.0 * math.pi * (f2 * 1.0018) * t) * 0.11
+                + math.sin(2.0 * math.pi * (f3 * 0.999) * t) * 0.06
+            ) * breath
+            pad_r = (
+                math.sin(2.0 * math.pi * (f1 * 1.0015) * t) * 0.16
+                + math.sin(2.0 * math.pi * (f2 * 0.9982) * t) * 0.11
+                + math.sin(2.0 * math.pi * (f3 * 1.001) * t) * 0.06
+            ) * (1.1 - 0.45 * breath)
+            left[i] = (pad_l + p_l * 0.42 * breath) * 0.55
+            right[i] = (pad_r + p_r * 0.42 * breath) * 0.55
+        left = _apply_biquad(left, "highpass", 240.0, 0.707, sr)
+        right = _apply_biquad(right, "highpass", 240.0, 0.707, sr)
+        left = _apply_biquad(left, "lowpass", 1500.0, 0.8, sr)
+        right = _apply_biquad(right, "lowpass", 1500.0, 0.8, sr)
 
     elif preset == "noise_riser":
-        # Tension-building swept resonant noise + rising sine tension over exact bar span
-        phase = 0.0
+        # Audible, smooth dark warehouse noise sweep peaking into the drop downbeat
         z1_l = z2_l = z1_r = z2_r = 0.0
-        b0, b1, b2, a1, a2 = _biquad_coeffs("lowpass", 180.0, 4.0, sr)
+        b0, b1, b2, a1, a2 = _biquad_coeffs("lowpass", 300.0, 1.8, sr)
         for i in range(n):
             frac = i / float(max(1, n - 1))
             if i % 128 == 0:
-                cutoff = 180.0 * ((9000.0 / 180.0) ** (frac ** 1.4))
-                b0, b1, b2, a1, a2 = _biquad_coeffs("lowpass", cutoff, 4.5, sr)
-            freq = 120.0 * ((960.0 / 120.0) ** (frac ** 1.5))
-            phase += 2.0 * math.pi * freq / sr
-            amp = (frac ** 1.8) * 0.78
-            xl = (rng.uniform(-1.0, 1.0) * 0.8 + math.sin(phase) * 0.25) * amp
-            xr = (rng.uniform(-1.0, 1.0) * 0.8 + math.sin(phase + 0.5) * 0.25) * amp
+                cutoff = 300.0 * ((7200.0 / 300.0) ** (frac ** 1.35))
+                b0, b1, b2, a1, a2 = _biquad_coeffs("lowpass", cutoff, 1.8 + 1.2 * frac, sr)
+            # Smooth exponential swell with clean 15ms tail taper at the very end
+            tail_fade = 1.0 if i < n - int(0.015 * sr) else max(0.0, (n - 1 - i) / max(1.0, 0.015 * sr))
+            amp = (0.04 + 0.86 * (frac ** 2.1)) * tail_fade
+            xl = rng.uniform(-1.0, 1.0) * amp
+            xr = rng.uniform(-1.0, 1.0) * amp
             yl = b0 * xl + z1_l
             z1_l = b1 * xl - a1 * yl + z2_l
             z2_l = b2 * xl - a2 * yl
             yr = b0 * xr + z1_r
             z1_r = b1 * xr - a1 * yr + z2_r
             z2_r = b2 * xr - a2 * yr
-            left[i] = max(-0.95, min(0.95, yl))
-            right[i] = max(-0.95, min(0.95, yr))
+            left[i] = max(-0.92, min(0.92, yl * 0.72))
+            right[i] = max(-0.92, min(0.92, yr * 0.72))
+        left = _apply_biquad(left, "highpass", 220.0, 0.707, sr)
+        right = _apply_biquad(right, "highpass", 220.0, 0.707, sr)
 
     elif preset == "sub_impact":
-        # Cinematic warehouse drop impact: pitch-dropping sub boom + cavernous filtered noise tail
+        # Clean punchy warehouse drop boom + wide dark airy tail
         phase = 0.0
         for i in range(n):
             t = i / float(sr)
-            freq = 32.0 + 110.0 * math.exp(-t * 3.8)
+            freq = 36.0 + 95.0 * math.exp(-t * 4.5)
             phase += 2.0 * math.pi * freq / sr
-            sub = math.sin(phase) * math.exp(-t * 1.4) * 0.85
-            tail = rng.uniform(-1.0, 1.0) * math.exp(-t * 1.8) * 0.35
-            left[i] = math.tanh(sub + tail) * 0.82
-            right[i] = math.tanh(sub + rng.uniform(-1.0, 1.0) * math.exp(-t * 1.8) * 0.35) * 0.82
-        left = _apply_biquad(left, "lowpass", 1800.0, 0.9, sr)
-        right = _apply_biquad(right, "lowpass", 1800.0, 0.9, sr)
+            sub = math.sin(phase) * math.exp(-t * 1.9) * min(1.0, t / 0.002) * 0.80
+            air_l = rng.uniform(-1.0, 1.0) * math.exp(-t * 2.2) * 0.34
+            air_r = rng.uniform(-1.0, 1.0) * math.exp(-t * 2.2) * 0.34
+            left[i] = math.tanh(sub + air_l) * 0.84
+            right[i] = math.tanh(sub + air_r) * 0.84
+        left = _apply_biquad(left, "lowpass", 2200.0, 0.8, sr)
+        right = _apply_biquad(right, "lowpass", 2200.0, 0.8, sr)
 
     return left, right, role_map[preset]
 

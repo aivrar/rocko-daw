@@ -368,6 +368,16 @@ class V05LoopsAutomationRenderTests(unittest.TestCase):
         self.assertNotIn("kick", p_amb["sections"][0]["active_roles"])
         self.assertIn("kick", p_ind["sections"][0]["active_roles"])
 
+        # Seamless transition regression: continuing kick across intro -> groove MUST have zero boundary dip (fo=0, fi=0)!
+        k_clips = [c for c in p_ind["clips"] if c["track_id"] == "t-arr-kick"]
+        self.assertGreaterEqual(len(k_clips), 2)
+        self.assertEqual(k_clips[0]["fade_out_ticks"], 0)
+        self.assertEqual(k_clips[1]["fade_in_ticks"], 0)
+        # Newly entering perc layer in groove MUST fade in smoothly (>= 1 bar)!
+        perc_clips = [c for c in p_ind["clips"] if c["track_id"] == "t-arr-perc"]
+        self.assertTrue(perc_clips)
+        self.assertGreaterEqual(perc_clips[0]["fade_in_ticks"], 1920)
+
     def test_atomic_arrangement_apply_replaces_stale_3h_clips_and_replays_idempotently(self):
         # P1 #16: Atomic apply of 180-min set, idempotent replay, then atomic replacement with 2-min set
         self._seed_full_techno_bank(bars_scale=1.0)
