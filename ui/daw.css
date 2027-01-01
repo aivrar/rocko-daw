@@ -923,6 +923,7 @@ input[type="range"].hw-slider:hover::-webkit-slider-thumb {
 .roll-controls {
   display: flex;
   align-items: center;
+  flex-wrap: wrap;
   gap: 4px;
 }
 

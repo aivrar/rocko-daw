@@ -295,26 +295,52 @@ function renderSampleBankList() {
   }
 }
 
-async function preloadProjectAudioBuffers(projectId, myGen) {
-  if (!projectId || !audioRefs.length) return { ok: true, failed: [] };
+async function preloadProjectAudioBuffers(projectId, myGen, { onProgress = null, silent = false } = {}) {
+  if (!projectId || !audioRefs.length) return { ok: true, cancelled: false, failed: [] };
   const needed = new Set(clips.filter((c) => !c.muted && c.audio_ref_id).map((c) => c.audio_ref_id));
+  const refsToLoad = audioRefs.filter((ref) => needed.has(ref.id));
+  if (!refsToLoad.length) return { ok: true, cancelled: false, failed: [] };
+
   const failed = [];
-  for (const ref of audioRefs) {
-    if (myGen !== transportGen || currentProject?.id !== projectId) {
-      return { ok: false, cancelled: true, failed };
+  let loadedCount = 0;
+  const totalCount = refsToLoad.length;
+  let nextIdx = 0;
+
+  const isCancelled = () => (
+    (!silent && myGen !== null && myGen !== transportGen) || currentProject?.id !== projectId
+  );
+
+  const worker = async () => {
+    while (true) {
+      if (isCancelled()) return;
+      const idx = nextIdx;
+      nextIdx += 1;
+      if (idx >= refsToLoad.length) return;
+      const ref = refsToLoad[idx];
+      try {
+        await engine.loadAudioBuffer(
+          ref,
+          (audioRefId, offset) => api('audio_read', {
+            project_id: projectId,
+            audio_ref_id: audioRefId,
+            offset,
+            limit: 25500,
+            preview: true,
+          }),
+          needed,
+        );
+      } catch (err) {
+        failed.push(`${ref.name || ref.id}: ${err.message || 'load failed'}`);
+      }
+      loadedCount += 1;
+      if (!isCancelled()) onProgress?.(loadedCount, totalCount);
     }
-    if (!needed.has(ref.id)) continue;
-    try {
-      await engine.loadAudioBuffer(
-        ref,
-        (audioRefId, offset) => api('audio_read', { project_id: projectId, audio_ref_id: audioRefId, offset }),
-        needed,
-      );
-    } catch (err) {
-      failed.push(`${ref.name || ref.id}: ${err.message || 'load failed'}`);
-    }
-  }
-  return { ok: failed.length === 0, cancelled: false, failed };
+  };
+
+  // Match bridge MAX_IN_FLIGHT = 4 for fast parallel stem loading (~1.5s for 9 stems!)
+  const workers = Array.from({ length: Math.min(4, refsToLoad.length) }, () => worker());
+  await Promise.all(workers);
+  return { ok: failed.length === 0, cancelled: isCancelled(), failed };
 }
 
 let lastLoad = 0;
@@ -383,6 +409,13 @@ async function loadProject(pid) {
     selectedTrackId = preferredLead?.id || tracks[0]?.id || null;
   }
 
+  if (switchedProject) {
+    const hasAudioClips = clips.some((c) => !c.muted && Boolean(c.audio_ref_id));
+    if (hasAudioClips && notes.length === 0 && activeView !== 'arrange') {
+      setEditorView('arrange');
+    }
+  }
+
   renderTracks();
   if (activeView === 'arrange') {
     syncArrangementView();
@@ -402,6 +435,11 @@ async function loadProject(pid) {
         pianoRoll.scrollToCenterNotes();
       }
     });
+  }
+  // Silently warm any uncached compact Opus preview buffers in background so pressing Play is instant!
+  const missingPreview = clips.some((c) => !c.muted && c.audio_ref_id && !engine.audioBuffers.has(c.audio_ref_id));
+  if (missingPreview) {
+    preloadProjectAudioBuffers(pid, null, { silent: true }).catch(() => {});
   }
 }
 
@@ -668,7 +706,7 @@ const pianoRoll = new ProPianoRoll({
   onSeekStep: (step) => {
     $('lcd-pos').textContent = formatBarBeat(step);
     if (engine.playing) {
-      startTransport(step);
+      startTransport(step).catch((err) => showBanner(err.message || 'Playback failed', true));
     } else {
       pianoRoll.setPlayhead(step);
     }
@@ -786,19 +824,35 @@ function scheduleForStep(step) {
 
 async function startTransport(startStep = 0) {
   if (!currentProject) return;
+  // Unlock Web Audio synchronously inside the user gesture BEFORE any await!
+  engine.ensureCtx();
   const targetPid = currentProject.id;
   const myGen = ++transportGen;
   engine.stop();
   const hasAudioClips = clips.some((c) => !c.muted && Boolean(c.audio_ref_id));
   if (hasAudioClips) {
-    showBanner('Loading audio loop buffers…');
-    const pre = await preloadProjectAudioBuffers(targetPid, myGen);
+    const needed = new Set(clips.filter((c) => !c.muted && c.audio_ref_id).map((c) => c.audio_ref_id));
+    const missingCount = audioRefs.filter((r) => needed.has(r.id) && !engine.audioBuffers.has(r.id)).length;
+    if (missingCount > 0) {
+      showBanner(`Loading ${missingCount} audio loop${missingCount === 1 ? '' : 's'}…`);
+    }
+    const pre = await preloadProjectAudioBuffers(targetPid, myGen, {
+      onProgress: (done, total) => {
+        if (missingCount > 0 && myGen === transportGen) {
+          showBanner(`Loading audio loops (${done}/${total})…`);
+        }
+      },
+    });
     if (pre.cancelled || myGen !== transportGen || currentProject?.id !== targetPid) return;
     if (pre.failed.length) {
       showBanner(`Some audio samples failed to load: ${pre.failed.slice(0, 2).join('; ')}`, true);
     } else {
       showBanner('');
     }
+  }
+  if (myGen !== transportGen || currentProject?.id !== targetPid) return;
+  if (engine.ctx?.state === 'suspended') {
+    await engine.ctx.resume().catch(() => {});
   }
   if (myGen !== transportGen || currentProject?.id !== targetPid) return;
   transportTotalSteps = computeTotalSteps(clips, notes, true);
@@ -1124,7 +1178,7 @@ function wireEvents() {
 
   $('btn-play').addEventListener('click', () => {
     if (engine.playing) stopTransport();
-    else startTransport(0);
+    else startTransport(0).catch((err) => showBanner(err.message || 'Playback failed', true));
   });
 
   $('btn-stop').addEventListener('click', () => stopTransport());
@@ -1327,7 +1381,7 @@ function wireEvents() {
     if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || tag === 'BUTTON') return;
     e.preventDefault();
     if (engine.playing) stopTransport();
-    else startTransport(0);
+    else startTransport(0).catch((err) => showBanner(err.message || 'Playback failed', true));
   });
 
   window.addEventListener('resize', () => {
@@ -1522,7 +1576,36 @@ host = connect(APP_ID, {
     }
   },
   onState: async () => {
-    const projectId = $('project-select').value || currentProject?.id;
-    if (projectId) await loadProject(projectId).catch((err) => showBanner(err.message, true));
+    try {
+      const latest = [];
+      let offset = 0;
+      do {
+        const page = await api('project_list', { offset });
+        latest.push(...(page.projects || []));
+        offset = page.next_offset;
+      } while (offset !== undefined);
+      if (latest.length) {
+        const prevKey = projects.map((p) => `${p.id}:${p.name}`).join('|');
+        const nextKey = latest.map((p) => `${p.id}:${p.name}`).join('|');
+        if (prevKey !== nextKey) {
+          projects = latest;
+          const sel = $('project-select');
+          const curId = sel.value || currentProject?.id;
+          sel.replaceChildren();
+          for (const p of projects) {
+            const opt = document.createElement('option');
+            opt.value = p.id;
+            opt.textContent = p.name;
+            sel.appendChild(opt);
+          }
+          const keep = projects.find((p) => p.id === curId)?.id || projects[0].id;
+          sel.value = keep;
+        }
+      }
+      const projectId = $('project-select').value || currentProject?.id;
+      if (projectId) await loadProject(projectId);
+    } catch (err) {
+      showBanner(err.message, true);
+    }
   },
 });

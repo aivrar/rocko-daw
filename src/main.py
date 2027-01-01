@@ -4,7 +4,9 @@ from __future__ import annotations
 import base64
 import json
 from pathlib import Path
+import shutil
 import sqlite3
+import subprocess
 import sys
 import time
 import uuid
@@ -27,7 +29,7 @@ import sfx  # noqa: E402
 SECTIONS = ("meta", "tracks", "clips", "notes", "audio_refs", "automation")
 MAX_IMPORT_NOTES = 4000
 MAX_EDITS_PER_CALL = 250
-AUDIO_READ_MAX_CHUNK = 18000
+AUDIO_READ_MAX_CHUNK = 25500
 WRITES = frozenset({
     "project_create", "project_edit", "midi_import", "midi_render", "pack_set",
     "sfx_generate", "fx_chain_set",
@@ -904,6 +906,30 @@ def arrangement_render(con: sqlite3.Connection, a: dict, folder: Path) -> dict:
         raise DawError(exc.code, str(exc)) from None
 
 
+def _encode_preview_ogg_opus(path: Path) -> bytes | None:
+    """Transcode a WAV deterministically to compact 48 kbps stereo Ogg Opus in RAM (~25x smaller)."""
+    ffmpeg_bin = shutil.which("ffmpeg")
+    if not ffmpeg_bin:
+        return None
+    try:
+        proc = subprocess.run(
+            [
+                ffmpeg_bin, "-hide_banner", "-loglevel", "error",
+                "-i", str(path), "-vn",
+                "-c:a", "libopus", "-b:a", "48k",
+                "-f", "ogg", "-bitexact", "pipe:1",
+            ],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            timeout=15,
+        )
+        if proc.returncode == 0 and proc.stdout and len(proc.stdout) < path.stat().st_size:
+            return proc.stdout
+    except Exception:
+        return None
+    return None
+
+
 def audio_read(con: sqlite3.Connection, a: dict, folder: Path) -> dict:
     pid = a.get("project_id")
     _proj(con, pid)
@@ -922,6 +948,7 @@ def audio_read(con: sqlite3.Connection, a: dict, folder: Path) -> dict:
         rel = str(aref.get("relative_path") or "").strip()
     off = a.get("offset", 0)
     lim = a.get("limit", AUDIO_READ_MAX_CHUNK)
+    preview = bool(a.get("preview", False))
     if isinstance(off, bool) or not isinstance(off, int) or off < 0:
         raise DawError("daw.bad_field", "offset must be a non-negative integer")
     if isinstance(lim, bool) or not isinstance(lim, int) or not (1 <= lim <= AUDIO_READ_MAX_CHUNK):
@@ -930,17 +957,28 @@ def audio_read(con: sqlite3.Connection, a: dict, folder: Path) -> dict:
         path = sp._checked_data_file(folder, rel or "")
     except sp.SamplePrepError as exc:
         raise DawError(exc.code, str(exc)) from None
-    total = path.stat().st_size
-    if off > total:
-        raise DawError("daw.bad_offset", f"offset {off} exceeds file size {total}")
-    with path.open("rb") as fh:
-        fh.seek(off)
-        chunk = fh.read(lim)
+
+    encoding = "raw"
+    preview_bytes = _encode_preview_ogg_opus(path) if preview else None
+    if preview_bytes is not None:
+        encoding = "ogg-opus"
+        total = len(preview_bytes)
+        if off > total:
+            raise DawError("daw.bad_offset", f"offset {off} exceeds preview size {total}")
+        chunk = preview_bytes[off : off + lim]
+    else:
+        total = path.stat().st_size
+        if off > total:
+            raise DawError("daw.bad_offset", f"offset {off} exceeds file size {total}")
+        with path.open("rb") as fh:
+            fh.seek(off)
+            chunk = fh.read(lim)
     end = off + len(chunk)
     return {
         "project_id": pid,
         "audio_ref_id": aref_id,
         "relative_path": path.relative_to(folder.resolve()).as_posix(),
+        "encoding": encoding,
         "total_bytes": total,
         "base64": base64.b64encode(chunk).decode("ascii"),
         "next_offset": end,

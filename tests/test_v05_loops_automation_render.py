@@ -769,6 +769,21 @@ class V05LoopsAutomationRenderTests(unittest.TestCase):
         self.assertGreater(pages, 2)
         self.assertEqual(hashlib.sha256(bytes(buf)).hexdigest(), r["sha256"])
 
+        # Fast preview=True returns compact Ogg Opus in 1-2 chunks when ffmpeg is available!
+        p_prev = call(
+            self.ctx,
+            "audio_read",
+            project_id=self.pid,
+            audio_ref_id=r["audio_ref_id"],
+            offset=0,
+            limit=25500,
+            preview=True,
+        )
+        self.assertTrue(p_prev["ok"], p_prev)
+        if shutil.which("ffmpeg") and p_prev.get("encoding") == "ogg-opus":
+            self.assertTrue(base64.b64decode(p_prev["base64"]).startswith(b"OggS"))
+            self.assertLess(p_prev["total_bytes"], r["bytes"] // 4)
+
         bad = call(self.ctx, "audio_read", project_id=self.pid, relative_path="../../etc/passwd")
         self.assertFalse(bad["ok"])
         self.assertEqual(bad["error"]["code"], "sample.unsafe_path")
