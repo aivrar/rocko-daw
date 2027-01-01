@@ -144,6 +144,7 @@ export class DawAudioEngine {
     this._clipCursorSec = 0;
     this._clipLoopEpoch = 0;
     this._printEpochs = new Map();
+    this._scheduledAudioKeys = new Set();
     this._getSchedule = null;
     this._clipProvider = null;
 
@@ -179,7 +180,11 @@ export class DawAudioEngine {
   ensureCtx() {
     if (!this.ctx) {
       const AC = window.AudioContext || window.webkitAudioContext;
-      this.ctx = new AC();
+      try {
+        this.ctx = new AC({ latencyHint: 'playback' });
+      } catch {
+        this.ctx = new AC();
+      }
       this._initMasterBus(this.ctx);
     }
     if (this.ctx.state === 'suspended') {
@@ -461,41 +466,6 @@ export class DawAudioEngine {
       const dryBus = ctx.createGain();
       dryBus.gain.value = 1;
 
-      // Tempo-synced ping-pong dub delay send (matches offline delay_wet)
-      const beatSec = 60 / Math.max(20, this.bpm);
-      let delaySend = null;
-      let delayNodeL = null;
-      let delayNodeR = null;
-      let delayFbL = null;
-      let delayFbR = null;
-      let delayDamp = null;
-      if (typeof ctx.createDelay === 'function') {
-        delaySend = ctx.createGain();
-        delaySend.gain.value = 0;
-        delayNodeL = ctx.createDelay(2.0);
-        delayNodeR = ctx.createDelay(2.0);
-        delayNodeL.delayTime.value = Math.min(1.9, beatSec * 0.75);
-        delayNodeR.delayTime.value = Math.min(1.9, beatSec * 0.5);
-        delayFbL = ctx.createGain();
-        delayFbR = ctx.createGain();
-        delayFbL.gain.value = 0.44;
-        delayFbR.gain.value = 0.44;
-        delayDamp = ctx.createBiquadFilter();
-        delayDamp.type = 'lowpass';
-        delayDamp.frequency.value = 2600;
-      }
-
-      // Warehouse reverb send (matches offline reverb_wet)
-      let reverbSend = null;
-      let reverbConv = null;
-      if (typeof ctx.createConvolver === 'function') {
-        reverbSend = ctx.createGain();
-        reverbSend.gain.value = 0;
-        reverbConv = ctx.createConvolver();
-        if (!this._reverbImpulse) this._reverbImpulse = createWarehouseImpulse(ctx);
-        reverbConv.buffer = this._reverbImpulse;
-      }
-
       const autoGain = ctx.createGain();
       autoGain.gain.value = 1;
 
@@ -521,23 +491,6 @@ export class DawAudioEngine {
       autoLp.connect(dryBus);
       dryBus.connect(autoGain);
 
-      if (delaySend && delayNodeL && delayNodeR && delayFbL && delayFbR && delayDamp) {
-        autoLp.connect(delaySend);
-        delaySend.connect(delayNodeL);
-        delaySend.connect(delayNodeR);
-        delayNodeL.connect(delayDamp);
-        delayNodeR.connect(delayDamp);
-        delayDamp.connect(autoGain);
-        delayNodeL.connect(delayFbL).connect(delayNodeR);
-        delayNodeR.connect(delayFbR).connect(delayNodeL);
-      }
-
-      if (reverbSend && reverbConv) {
-        autoLp.connect(reverbSend);
-        reverbSend.connect(reverbConv);
-        reverbConv.connect(autoGain);
-      }
-
       autoGain.connect(mixGain);
       if (panner) {
         panner.pan.value = meta.pan;
@@ -553,14 +506,15 @@ export class DawAudioEngine {
         autoHp,
         autoLp,
         dryBus,
-        delaySend,
-        delayNodeL,
-        delayNodeR,
-        delayFbL,
-        delayFbR,
-        delayDamp,
-        reverbSend,
-        reverbConv,
+        delaySend: null,
+        delayNodeL: null,
+        delayNodeR: null,
+        delayFbL: null,
+        delayFbR: null,
+        delayDamp: null,
+        reverbSend: null,
+        reverbConv: null,
+        _autoActive: false,
         autoGain,
         mixGain,
         panner,
@@ -578,8 +532,10 @@ export class DawAudioEngine {
         dispose() {
           this.clearRoutes();
           for (const node of [
-            input, sidechainGain, autoHp, autoLp, dryBus, delaySend, delayNodeL, delayNodeR,
-            delayFbL, delayFbR, delayDamp, reverbSend, reverbConv,
+            input, sidechainGain, autoHp, autoLp, dryBus,
+            this.delaySend, this.delayNodeL, this.delayNodeR,
+            this.delayFbL, this.delayFbR, this.delayDamp,
+            this.reverbSend, this.reverbConv,
             autoGain, mixGain, panner, ...Object.values(meters),
           ]) {
             try { node?.disconnect(); } catch { /* ignore */ }
@@ -591,6 +547,48 @@ export class DawAudioEngine {
       this._connectRoutes(ctx, trackId, strip);
     }
     return strip;
+  }
+
+  _ensureStripDelay(strip) {
+    if (!this.ctx || !strip || strip.delaySend || typeof this.ctx.createDelay !== 'function') return;
+    const ctx = this.ctx;
+    const beatSec = 60 / Math.max(20, this.bpm);
+    const delaySend = ctx.createGain();
+    delaySend.gain.value = 0;
+    const delayNodeL = ctx.createDelay(2.0);
+    const delayNodeR = ctx.createDelay(2.0);
+    delayNodeL.delayTime.value = Math.min(1.9, beatSec * 0.75);
+    delayNodeR.delayTime.value = Math.min(1.9, beatSec * 0.5);
+    const delayFbL = ctx.createGain();
+    const delayFbR = ctx.createGain();
+    delayFbL.gain.value = 0.44;
+    delayFbR.gain.value = 0.44;
+    const delayDamp = ctx.createBiquadFilter();
+    delayDamp.type = 'lowpass';
+    delayDamp.frequency.value = 2600;
+    strip.autoLp.connect(delaySend);
+    delaySend.connect(delayNodeL);
+    delaySend.connect(delayNodeR);
+    delayNodeL.connect(delayDamp);
+    delayNodeR.connect(delayDamp);
+    delayDamp.connect(strip.autoGain);
+    delayNodeL.connect(delayFbL).connect(delayNodeR);
+    delayNodeR.connect(delayFbR).connect(delayNodeL);
+    Object.assign(strip, { delaySend, delayNodeL, delayNodeR, delayFbL, delayFbR, delayDamp });
+  }
+
+  _ensureStripReverb(strip) {
+    if (!this.ctx || !strip || strip.reverbSend || typeof this.ctx.createConvolver !== 'function') return;
+    const ctx = this.ctx;
+    const reverbSend = ctx.createGain();
+    reverbSend.gain.value = 0;
+    const reverbConv = ctx.createConvolver();
+    if (!this._reverbImpulse) this._reverbImpulse = createWarehouseImpulse(ctx);
+    reverbConv.buffer = this._reverbImpulse;
+    strip.autoLp.connect(reverbSend);
+    reverbSend.connect(reverbConv);
+    reverbConv.connect(strip.autoGain);
+    Object.assign(strip, { reverbSend, reverbConv });
   }
 
   setAutomationLanes(lanes) {
@@ -651,6 +649,8 @@ export class DawAudioEngine {
     };
     for (const [trackId, strip] of this.trackStrips) {
       const lanes = this.automationByTrack.get(trackId);
+      const hasLanes = Boolean(lanes && lanes.size);
+      if (!hasLanes && !strip._autoActive && !immediate && !refresh) continue;
       const byParam = this.trackMeta.get(trackId)?.frozen ? null : lanes;
       const meta = this.trackMeta.get(trackId) || { gain: 0.8, pan: 0 };
       const hp = this._evalAutomation(byParam?.get('highpass_hz'), tick, 20, true);
@@ -672,9 +672,11 @@ export class DawAudioEngine {
       setParam(strip.autoLp.frequency, Math.max(20, Math.min(maxFreq, lp)), 0.015);
       setParam(strip.autoLp.Q, linearQToDb(lpq), 0.015);
       setParam(strip.autoGain.gain, linGain, 0.012);
+      if (delayWet > 0.001 || byParam?.has('delay_wet')) this._ensureStripDelay(strip);
       if (strip.delaySend) {
         setParam(strip.delaySend.gain, Math.max(0, Math.min(1, delayWet)), 0.018);
       }
+      if (reverbWet > 0.001 || byParam?.has('reverb_wet')) this._ensureStripReverb(strip);
       if (strip.reverbSend) {
         const rev = Math.max(0, Math.min(1, reverbWet));
         setParam(strip.reverbSend.gain, rev * 0.55, 0.02);
@@ -683,6 +685,7 @@ export class DawAudioEngine {
       if (strip.panner) {
         setParam(strip.panner.pan, Math.max(-1, Math.min(1, pan)), 0.015);
       }
+      strip._autoActive = hasLanes;
     }
   }
 
@@ -733,6 +736,8 @@ export class DawAudioEngine {
   }
 
   setLoopRegion(startStep, endStep) {
+    const prevS = this.loopStartStep;
+    const prevE = this.loopEndStep;
     const s = Math.max(0, Number(startStep) || 0);
     const e = Math.max(0, Number(endStep) || 0);
     if (e > s + 2) {
@@ -741,6 +746,9 @@ export class DawAudioEngine {
     } else {
       this.loopStartStep = 0;
       this.loopEndStep = 0;
+    }
+    if (this.playing && (prevS !== this.loopStartStep || prevE !== this.loopEndStep)) {
+      this.resyncPlayingClips();
     }
   }
 
@@ -912,6 +920,7 @@ export class DawAudioEngine {
 
   _stopAudioClips() {
     this._printEpochs.clear();
+    this._scheduledAudioKeys.clear();
     for (const entry of this.activeSources) {
       try { entry.src.stop(); } catch { /* ignore */ }
       for (const n of entry.nodes) {
@@ -921,12 +930,13 @@ export class DawAudioEngine {
     this.activeSources.clear();
   }
 
-  _scheduleAudioWindow(clips, tracks, windowStartSec, windowEndSec, timelineToAudioFn) {
+  _scheduleAudioWindow(clips, tracks, windowStartSec, windowEndSec, timelineToAudioFn, { wholeClips = false } = {}) {
     if (!this.ctx || !Array.isArray(clips) || windowEndSec <= windowStartSec) return;
     const ticksPerSec = (Math.max(20, this.bpm) / 60) * 480;
     const epochEndSec = this._effectiveLoopBounds().end * 120 / ticksPerSec;
     const clampedEndSec = Math.min(windowEndSec, epochEndSec);
     if (clampedEndSec <= windowStartSec) return;
+    const endLimitSec = wholeClips ? epochEndSec : clampedEndSec;
 
     const trackMap = new Map((tracks || []).map((t) => [t.id, t]));
     const maxFreq = Math.min(20000, this.ctx.sampleRate * 0.45);
@@ -958,14 +968,16 @@ export class DawAudioEngine {
       this._printEpochs.set(tr.id, this._clipLoopEpoch);
     }
 
-    for (const clip of clips) {
+    for (let clipIdx = 0; clipIdx < clips.length; clipIdx += 1) {
+      const clip = clips[clipIdx];
       if (!clip?.audio_ref_id || clip.muted) continue;
       const tr = trackMap.get(clip.track_id);
       if (!tr || isFrozen(tr)) continue;
       const cStartSec = (Number(clip.start_tick) || 0) / ticksPerSec;
       const cLenSec = (Number(clip.length_ticks) || 0) / ticksPerSec;
-      const cEndSec = Math.min(clampedEndSec, cStartSec + cLenSec);
-      if (cEndSec <= windowStartSec || cStartSec >= clampedEndSec) continue;
+      const cEndWindow = Math.min(clampedEndSec, cStartSec + cLenSec);
+      if (cEndWindow <= windowStartSec || cStartSec >= clampedEndSec) continue;
+      const cEndFull = Math.min(endLimitSec, cStartSec + cLenSec);
 
       const buf = this._getBufferForClip(clip.audio_ref_id, Boolean(clip.reverse));
       if (!buf || buf.duration <= 0) continue;
@@ -976,15 +988,22 @@ export class DawAudioEngine {
       const foSec = Math.min(cLenSec * 0.5, (Number(clip.fade_out_ticks) || 0) / ticksPerSec);
       const clipLinGain = Math.pow(10, (Number(clip.gain_db) || 0) / 20)
         * (this.audioBuffers.get(clip.audio_ref_id)?.playbackGain ?? 1);
+      const clipKey = clip.id || `idx:${clipIdx}`;
 
-      const spawnSegment = (segStartSec, segEndSec, bufOffsetSec) => {
-        const maxPlayable = Math.min(segEndSec - segStartSec, buf.duration - bufOffsetSec);
+      const spawnSegment = (segStartSec, segEndSec, bufOffsetSec, { nativeLoopEnd = 0, key = null } = {}) => {
+        const span = segEndSec - segStartSec;
+        const maxPlayable = nativeLoopEnd > 0 ? span : Math.min(span, buf.duration - bufOffsetSec);
         const when = timelineToAudioFn(segStartSec);
-        if (maxPlayable < 1e-9 || when + maxPlayable <= this.ctx.currentTime) return;
+        if (maxPlayable < 1e-9 || when + maxPlayable <= this.ctx.currentTime) return false;
 
         const outNode = this.trackOutput(this.ctx, tr.id);
         const src = this.ctx.createBufferSource();
         src.buffer = buf;
+        if (nativeLoopEnd > 0) {
+          src.loop = true;
+          src.loopStart = 0;
+          src.loopEnd = nativeLoopEnd;
+        }
 
         const nodes = [src];
         let head = src;
@@ -1017,52 +1036,89 @@ export class DawAudioEngine {
           const foM = foSec > 0.004 ? Math.min(1, Math.max(0, (cLenSec - rel) / foSec)) : 1;
           return Math.max(0.0001, clipLinGain * fiM * foM);
         };
-        clipGain.gain.setValueAtTime(fadeAt(relStart), when);
-        const breakpoints = [];
-        if (fiSec > 0.004 && fiSec > relStart && fiSec < relEnd) breakpoints.push(fiSec);
-        if (foSec > 0.004 && foStartRel > relStart && foStartRel < relEnd) breakpoints.push(foStartRel);
-        breakpoints.sort((a, b) => a - b);
-        for (const bp of breakpoints) {
-          clipGain.gain.linearRampToValueAtTime(fadeAt(bp), when + (bp - relStart));
-        }
-        if ((fiSec > 0.004 && relStart < fiSec) || (foSec > 0.004 && relEnd > foStartRel)) {
-          clipGain.gain.linearRampToValueAtTime(fadeAt(relEnd), when + maxPlayable);
-        }
-
         const safeWhen = Math.max(this.ctx.currentTime, when);
         const late = safeWhen - when;
         if (late >= maxPlayable) {
           for (const node of nodes) node.disconnect();
-          return;
+          return false;
         }
+        const effRelStart = relStart + late;
+        clipGain.gain.setValueAtTime(fadeAt(effRelStart), safeWhen);
+        const breakpoints = [];
+        if (fiSec > 0.004 && fiSec > effRelStart && fiSec < relEnd) breakpoints.push(fiSec);
+        if (foSec > 0.004 && foStartRel > effRelStart && foStartRel < relEnd) breakpoints.push(foStartRel);
+        breakpoints.sort((a, b) => a - b);
+        for (const bp of breakpoints) {
+          clipGain.gain.linearRampToValueAtTime(fadeAt(bp), safeWhen + (bp - effRelStart));
+        }
+        if ((fiSec > 0.004 && effRelStart < fiSec) || (foSec > 0.004 && relEnd > foStartRel)) {
+          clipGain.gain.linearRampToValueAtTime(fadeAt(relEnd), safeWhen + (maxPlayable - late));
+        }
+
         head = scheduleCrossfade(this.ctx, nodes, head, this._overlapPlan.windows.get(clip),
           segStartSec + late, maxPlayable - late, safeWhen);
         head.connect(clipGain).connect(outNode);
         const entry = { src, nodes };
         src.onended = () => {
           this.activeSources.delete(entry);
+          if (key) this._scheduledAudioKeys.delete(key);
           for (const n of nodes) {
             try { n.disconnect(); } catch { /* ignore */ }
           }
         };
-        src.start(safeWhen, bufOffsetSec + late, maxPlayable - late);
+        const startOffset = nativeLoopEnd > 0
+          ? (((bufOffsetSec + late) % nativeLoopEnd) + nativeLoopEnd) % nativeLoopEnd
+          : (bufOffsetSec + late);
+        src.start(safeWhen, startOffset, maxPlayable - late);
         this.activeSources.add(entry);
+        return true;
       };
 
-      // Every window (including a wrap or seek) intersects the clip independently.
-      // Reverse uses the same phase in the already reversed PCM buffer.
+      // Schedule full continuous clip/loop spans ONCE per epoch in live playback
+      // so audio never chops into 40 ms scheduler-window fragments.
       let start = Math.max(cStartSec, windowStartSec);
       const offset = clipOffsetSec + (start - cStartSec);
       if (!loopEnabled) {
-        spawnSegment(start, cEndSec, offset);
+        if (wholeClips) {
+          const key = `${this._clipLoopEpoch}:${clipKey}:once`;
+          if (this._scheduledAudioKeys.has(key)) continue;
+          if (spawnSegment(start, cEndFull, offset, { key })) this._scheduledAudioKeys.add(key);
+        } else {
+          spawnSegment(start, cEndWindow, offset);
+        }
         continue;
       }
-      let phase = offset % loopPeriodSec;
-      while (start < cEndSec) {
-        const end = Math.min(cEndSec, start + (loopPeriodSec - phase));
-        if (end > start) spawnSegment(start, end, phase);
-        start = end;
+
+      const canNativeLoop = wholeClips && loopPeriodSec > 0.01 && loopPeriodSec <= buf.duration + 0.0002;
+      if (canNativeLoop) {
+        const key = `${this._clipLoopEpoch}:${clipKey}:loop`;
+        if (this._scheduledAudioKeys.has(key)) continue;
+        const loopEnd = Math.min(buf.duration, loopPeriodSec);
+        const phase = ((offset % loopPeriodSec) + loopPeriodSec) % loopPeriodSec;
+        if (spawnSegment(start, cEndFull, Math.min(phase, Math.max(0, loopEnd - 1e-6)), { nativeLoopEnd: loopEnd, key })) {
+          this._scheduledAudioKeys.add(key);
+        }
+        continue;
+      }
+
+      let phase = ((offset % loopPeriodSec) + loopPeriodSec) % loopPeriodSec;
+      let iter = Math.floor((offset + 1e-9) / loopPeriodSec);
+      while (start < cEndWindow) {
+        const iterEnd = Math.min(cEndFull, start + (loopPeriodSec - phase));
+        const end = wholeClips ? iterEnd : Math.min(cEndWindow, iterEnd);
+        if (end > start) {
+          if (wholeClips) {
+            const key = `${this._clipLoopEpoch}:${clipKey}:i${iter}`;
+            if (!this._scheduledAudioKeys.has(key) && spawnSegment(start, end, phase, { key })) {
+              this._scheduledAudioKeys.add(key);
+            }
+          } else {
+            spawnSegment(start, end, phase);
+          }
+        }
+        start = iterEnd;
         phase = 0;
+        iter += 1;
       }
     }
   }
@@ -1459,7 +1515,7 @@ export class DawAudioEngine {
       if (a > peak) peak = a;
     }
     const rms = Math.sqrt(sum / buf.length);
-    if (raw) return Math.max(rms, peak);
+    if (raw) return Math.min(1, rms * 1.4142);
     return Math.min(1, Math.max(rms * 2.4, peak * 1.15));
   }
 
@@ -1568,7 +1624,7 @@ export class DawAudioEngine {
       }
       const gain = strip.sidechainGain.gain;
       const tau = target < gain.value && src ? meta.duck.attack : strip.release;
-      gain.setTargetAtTime(target, this.ctx.currentTime, Math.max(0.001, tau));
+      gain.setTargetAtTime(target, this.ctx.currentTime, Math.max(0.008, tau));
       strip.ducking = target < 1;
     }
   }
@@ -1617,7 +1673,7 @@ export class DawAudioEngine {
       if (end <= start) break;
       const toAudio = sec => this._originAudioTime + (elapsed + sec - origin);
       this._scheduleMidiWindow(start, end, bounds.end, toAudio, stepSec);
-      if (audio) this._scheduleAudioWindow(audio.clips, audio.tracks, start, end, toAudio);
+      if (audio) this._scheduleAudioWindow(audio.clips, audio.tracks, start, end, toAudio, { wholeClips: true });
       this._clipCursorSec = end;
       if (!this.loop || end < loopEnd) break;
       this._clipLoopEpoch++;

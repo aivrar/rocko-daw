@@ -669,10 +669,14 @@ async function preloadProjectAudioBuffers(
       }
       loadedCount += 1;
       if (!isCancelled()) onProgress?.(loadedCount, totalCount);
+      if (silent && !isCancelled()) {
+        await new Promise((r) => setTimeout(r, 60));
+      }
     }
   };
 
-  const workers = Array.from({ length: Math.min(4, refsToLoad.length) }, () => worker());
+  const concurrency = silent ? 1 : Math.min(4, refsToLoad.length);
+  const workers = Array.from({ length: concurrency }, () => worker());
   await Promise.all(workers);
   return { ok: failed.length === 0, cancelled: isCancelled(), failed };
 }

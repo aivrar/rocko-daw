@@ -2,7 +2,7 @@
   "schema_version": 1,
   "app_id": "rocko-daw",
   "name": "Rocko DAW",
-  "version": "1.3.0",
+  "version": "1.3.1",
   "description": "Multitrack DAW with grouped routing, MIDI, studio effects, automation and WAV/FLAC rendering. Preview and build producer sessions, generate and rank alternate takes, analyze media and separate stems.",
   "tier": 2,
   "uses_rocko_components": [],

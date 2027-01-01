@@ -1453,3 +1453,70 @@ test('track and piano roll controls dispatch bounded reorder, bounce, velocity a
   assert.equal(calls[3].curve, 0.8);
   assert.equal(calls[4].kind, 'sampler');
 });
+
+test('live scheduler plays whole clips and native loops without 40ms slicing or idle convolvers', () => {
+  const { engine, starts } = audioHarness();
+  let convolvers = 0;
+  let delays = 0;
+  const origSource = engine.ctx.createBufferSource;
+  const sources = [];
+  engine.ctx.createBufferSource = () => {
+    const src = origSource();
+    sources.push(src);
+    return src;
+  };
+  engine.ctx.createConvolver = () => {
+    convolvers += 1;
+    return { connect(d) { return d; }, disconnect() {} };
+  };
+  engine.ctx.createDelay = () => {
+    delays += 1;
+    return { connect(d) { return d; }, disconnect() {}, delayTime: { value: 0, setTargetAtTime() {} } };
+  };
+  engine.ctx.createBuffer = (ch, len) => ({
+    numberOfChannels: ch, length: len,
+    getChannelData: () => new Float32Array(len),
+  });
+
+  const tracks = Array.from({ length: 16 }, (_, i) => ({ id: `t${i}`, gain: 0.8 }));
+  engine.audioBuffers.set('loop4', { buffer: { duration: 4.006 } });
+  engine.audioBuffers.set('short2', { buffer: { duration: 2.0 } });
+  engine.audioBuffers.set('long60', { buffer: { duration: 60.0 } });
+  const clips = [
+    { id: 'c-loop', track_id: 't0', audio_ref_id: 'loop4', start_tick: 0, length_ticks: 57600, loop_enabled: true, loop_length_ticks: 3840 },
+    { id: 'c-gap', track_id: 't1', audio_ref_id: 'short2', start_tick: 0, length_ticks: 11520, loop_enabled: true, loop_length_ticks: 3840 },
+    { id: 'c-long', track_id: 't2', audio_ref_id: 'long60', start_tick: 0, length_ticks: 57600, loop_enabled: false },
+  ];
+  engine.totalSteps = 480; // 60 s at 120 BPM
+  engine.setTrackRacks(tracks);
+  try {
+    engine.start(() => [], 0, () => ({ tracks, clips }));
+    for (let i = 1; i <= 150; i += 1) {
+      engine.ctx.currentTime = i * 0.04; // 6.0 seconds across 150 x 40ms scheduler ticks
+      engine._pumpScheduler();
+    }
+    // 16 tracks with zero reverb/delay automation -> ZERO idle ConvolverNodes or DelayNodes!
+    assert.equal(convolvers, 0);
+    assert.equal(delays, 0);
+    // c-loop: 1 continuous native-loop source; c-long: 1 continuous source; c-gap (4s period over 6.25s horizon): 2 whole iterations!
+    const loopSrc = sources.filter(s => s.buffer.duration === 4.006);
+    const longSrc = sources.filter(s => s.buffer.duration === 60.0);
+    const gapSrc = sources.filter(s => s.buffer.duration === 2.0);
+    assert.equal(loopSrc.length, 1);
+    assert.equal(loopSrc[0].loop, true);
+    assert.equal(loopSrc[0].loopEnd, 4);
+    assert.equal(longSrc.length, 1);
+    assert.equal(gapSrc.length, 2);
+    assert.equal(starts.length, 4);
+
+    // Adding automation lazily attaches ONLY that track's reverb/delay nodes.
+    engine.setAutomationLanes([
+      { track_id: 't0', param: 'delay_wet', enabled: true, points: [{ tick: 0, value: 0.4 }] },
+      { track_id: 't1', param: 'reverb_wet', enabled: true, points: [{ tick: 0, value: 0.3 }] },
+    ]);
+    assert.equal(delays, 2); // stereo L/R delay pair for t0 only
+    assert.equal(convolvers, 1); // single convolver for t1 only
+  } finally {
+    engine.stop();
+  }
+});

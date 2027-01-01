@@ -141,9 +141,15 @@ export function buildRack(ctx, chain, destination = ctx.destination) {
           seed = (seed * 1664525 + 1013904223) >>> 0;
           return (seed / 0xffffffff) * 2 - 1;
         };
+        const attackFrames = Math.min(length, Math.max(1, Math.round(ctx.sampleRate * 0.012)));
         for (let ch = 0; ch < 2; ch += 1) {
           const samples = impulse.getChannelData(ch);
-          for (let i = 0; i < length; i += 1) samples[i] = rand() * Math.pow(1 - i / length, 2.8);
+          let lp = 0;
+          for (let i = 0; i < length; i += 1) {
+            const attack = i < attackFrames ? i / attackFrames : 1;
+            lp = lp * 0.45 + rand() * 0.55;
+            samples[i] = lp * attack * Math.pow(1 - i / length, 2.8);
+          }
         }
         conv.buffer = impulse;
         effectIn = conv;
