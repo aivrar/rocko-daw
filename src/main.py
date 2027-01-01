@@ -46,11 +46,8 @@ WRITES = frozenset({
 })
 
 
-class DawError(RuntimeError):
-    def __init__(self, code: str, message: str, **extra):
-        super().__init__(message)
-        self.code = code
-        self.extra = extra
+class DawError(backends.BackendError):
+    """Keep a shared error base when the host loads this file as rocko_app_entry."""
 
 
 def _proj(con: sqlite3.Connection, pid: str):
@@ -64,11 +61,11 @@ def _proj(con: sqlite3.Connection, pid: str):
     return row, int(row["revision"])
 
 
-def _load(con: sqlite3.Connection, pid: str) -> dict:
+def _load(con: sqlite3.Connection, pid: str, *, sections=SECTIONS[1:]) -> dict:
     with db.read_tx(con):
         row, rev = _proj(con, pid)
         out = {"id": row["id"], "name": row["name"], "bpm": int(row["bpm"]), "revision": rev}
-        for sec in ("tracks", "clips", "notes", "audio_refs", "automation", "markers"):
+        for sec in sections:
             rows = con.execute(
                 "SELECT record_json FROM daw_records WHERE project_id=? AND section=? ORDER BY id",
                 (pid, sec),
@@ -487,25 +484,33 @@ def _put_record(con, pid, section, record):
     )
 
 
-def _project_action(con, a, tool, apply):
+def _check_action(con, a, tool):
     pid, req_id, expected = a.get("project_id"), a.get("request_id"), a.get("expected_revision")
     if not isinstance(req_id, str) or not req_id.strip() or type(expected) is not int or expected < 1:
         raise DawError("daw.bad_field", "request_id and a positive expected_revision are required")
+    _, rev = _proj(con, pid)
+    digest, replay = _replay(con, pid, req_id.strip(), tool, a)
+    if replay is None and rev != expected:
+        raise DawError("daw.revision_conflict", "Revision conflict", current_revision=rev)
+    return rev, digest, replay
+
+
+def _project_action(con, a, tool, apply):
     with db.tx(con):
-        _, rev = _proj(con, pid)
-        digest, replay = _replay(con, pid, req_id.strip(), tool, a)
+        rev, digest, replay = _check_action(con, a, tool)
         if replay is not None:
             return replay
-        if rev != expected:
-            raise DawError("daw.revision_conflict", "Revision conflict", current_revision=rev)
-        result = {"project_id": pid, "action": a.get("action"), **apply(con, a)}
+        pid = a["project_id"]
+        result = {"project_id": pid, **apply(con, a)}
+        if "action" in a:
+            result.setdefault("action", a["action"])
         # Bounce edits own their revision and watermark. Export leaves the project unchanged.
         if "revision" not in result:
             result["revision"] = rev + 1
             now = time.time_ns()
             con.execute("UPDATE daw_projects SET revision=?, updated_at_ns=? WHERE id=?", (rev + 1, now, pid))
             db.bump(con, tool, now)
-        return _remember(con, pid, req_id.strip(), tool, digest, result)
+        return _remember(con, pid, a["request_id"].strip(), tool, digest, result)
 
 
 _TRACK_NOTES = (
@@ -1381,9 +1386,20 @@ def stem_split(con: sqlite3.Connection, a: dict, folder: Path) -> dict:
     row, rev = _proj(con, pid)
     proj = {"id": row["id"], "name": row["name"], "bpm": int(row["bpm"]), "revision": rev}
     try:
-        result = sp.split_audio_to_stems(con, proj, a, folder)
+        try:
+            import separation
+        except ImportError:
+            result = sp.split_audio_to_stems(con, proj, a, folder)
+            result["separator_used"] = "instant_dsp"
+        else:
+            try:
+                result = separation.separate_audio(folder, con, proj, a)
+            except separation.SeparationError as exc:
+                raise DawError(exc.code, str(exc)) from None
         for stem in result["stems"]:
-            _warm_preview_cache(folder, folder / stem["relative_path"], stem.pop("sha256"))
+            digest = stem.pop("sha256", None)
+            if digest:
+                _warm_preview_cache(folder, folder / stem["relative_path"], digest)
         return result
     except sp.SamplePrepError as exc:
         raise DawError(exc.code, str(exc)) from None
@@ -1700,6 +1716,64 @@ def audio_meter(a: dict, folder: Path, ctx: dict) -> dict:
         raise DawError(exc.code, str(exc)) from None
 
 
+def media_analyze(con, a, folder):
+    import producer
+
+    pid, rid = a.get("project_id"), a.get("audio_ref_id")
+    save = a.get("save_to_ref", False)
+    if type(save) is not bool or bool(rid) == bool(a.get("relative_path")) or (save and not rid):
+        raise DawError("daw.bad_field", "Choose one audio_ref_id or relative_path. Saving requires an audio_ref_id")
+    if "target_bpm" in a and (type(a["target_bpm"]) is not int or not 20 <= a["target_bpm"] <= 320):
+        raise DawError("daw.bad_field", "target_bpm must be an integer in 20..320")
+    if rid:
+        with db.read_tx(con):
+            _, rev = _proj(con, pid)
+            if save and ("expected_revision" in a or "request_id" in a):
+                _, _, replay = _check_action(con, a, "media_analyze")
+                if replay is not None:
+                    return replay
+            row = con.execute("SELECT record_json FROM daw_records WHERE project_id=? AND section='audio_refs' AND id=?",
+                              (pid, rid)).fetchone()
+            if row is None:
+                raise DawError("daw.not_found", "Audio reference not found")
+            ref = json.loads(row[0])
+    else:
+        ref = {"relative_path": a["relative_path"]}
+    metrics = producer.analyze(folder, ref, a.get("prompt", ""), a.get("target_bpm"), a.get("target_key"))
+    if not rid:
+        return metrics
+    result = dict(metrics, audio_ref_id=rid)
+    if not save:
+        return dict(result, project_id=pid, revision=rev)
+
+    def persist(con, _):
+        ref["analysis"] = {key: metrics[key] for key in producer.SUMMARY_FIELDS}
+        _put_record(con, pid, "audio_refs", ref)
+        return result
+
+    # A plain save still checks the revision observed before metering.
+    command = {"expected_revision": rev, "request_id": uuid.uuid4().hex, **a}
+    return _project_action(con, command, "media_analyze", persist)
+
+
+def producer_session(con, a, folder):
+    import producer
+
+    action = a.get("action")
+    if action == "status":
+        return producer.producer_status(folder)
+    if action not in ("plan", "commit", "generate_takes", "promote_take"):
+        raise DawError("daw.bad_field", "Unknown producer action")
+    proj = _load(con, a.get("project_id"), sections=("tracks", "clips", "audio_refs", "markers"))
+    if action == "plan":
+        return producer.build_session_plan(folder, proj, a)
+    if action == "commit":
+        return producer.commit_session_plan(folder, con, proj, a)
+    if action == "generate_takes":
+        return producer.generate_and_rank_takes(folder, con, proj, a)
+    return producer.promote_take(con, proj, a)
+
+
 def _packs(tool: str, a: dict, ctx: dict, con: sqlite3.Connection) -> dict:
     try:
         import packs
@@ -1731,7 +1805,9 @@ def invoke(tool: str, arguments: dict, context: dict) -> dict:
     try:
         a = arguments if isinstance(arguments, dict) else {}
         ro = bool(context.get("read_only"))
-        if tool in WRITES and ro:
+        write = (tool in WRITES or (tool == "media_analyze" and a.get("save_to_ref") is True)
+                 or (tool == "producer_session" and a.get("action") in ("commit", "generate_takes", "promote_take")))
+        if write and ro:
             raise DawError("daw.read_only", "this call is read-only")
         # Preserve the lexical data directory for link checks. Neither tool uses SQLite.
         if tool == "audio_meter":
@@ -1739,15 +1815,21 @@ def invoke(tool: str, arguments: dict, context: dict) -> dict:
         if tool == "chord_progression_generate":
             return _success(chord_progression_generate(a))
         db_path = Path(context["db_path"]).resolve()
-        if tool in WRITES and backends.is_c_drive_path(db_path):
+        if write and backends.is_c_drive_path(db_path):
             raise DawError("daw.output_failed", "Writes require an app workspace off the system drive")
         folder = db_path.parent.parent
-        con = db.connect(context["db_path"], tool not in WRITES, no_sidecars=tool == "audio_read")
+        con = db.connect(context["db_path"], not write, no_sidecars=tool == "audio_read")
         try:
             if tool in ("pack_list", "pack_set", "pack_update_plan"):
                 res = _packs(tool, a, context, con)
             elif tool == "backend_status":
                 res = backend_status(a, folder)
+            elif tool in ("producer_session", "media_analyze"):
+                import producer
+                try:
+                    res = globals()[tool](con, a, folder)
+                except (producer.ProducerError, sp.SamplePrepError, am.AudioMeterError) as exc:
+                    raise DawError(exc.code, str(exc)) from None
             elif tool in ("track_action", "midi_render", "sfx_generate", "backend_install", "backend_remove",
                           "overtone_enhance", "ace_flash_render", "groova_render",
                           "sample_prep", "stem_split", "audio_import_chunk", "arrangement_render", "audio_read"):
@@ -1774,7 +1856,7 @@ def invoke(tool: str, arguments: dict, context: dict) -> dict:
         finally:
             con.close()
         return _success(res)
-    except (DawError, backends.BackendError) as e:
+    except backends.BackendError as e:
         result = {"ok": False, "error": {"code": e.code, "message": str(e)[:300], **e.extra}}
         if _json_size(result) >= 36000:
             return {"ok": False, "error": {"code": "daw.response_too_large", "message": "Error exceeds size limit"}}

@@ -18,7 +18,7 @@ ALLOWED = {"schema_version", "app_id", "name", "version", "description", "tier",
 TOOLS = {"project_list", "project_create", "project_read", "project_edit", "clip_action", "midi_import", "midi_export",
          "midi_render", "pack_list", "pack_set", "pack_update_plan", "ace_flash_plan", "sfx_generate", "fx_chain_set",
          "backend_status", "backend_install", "backend_remove", "overtone_enhance", "ace_flash_render",
-         "groova_render", "chord_progression_generate", "audio_meter",
+         "groova_render", "chord_progression_generate", "audio_meter", "media_analyze", "producer_session",
          "sample_prep", "stem_split", "audio_import_chunk", "track_action", "midi_transform",
          "automation_set", "arrangement_plan", "arrangement_apply", "arrangement_render", "audio_read"}
 
@@ -69,7 +69,7 @@ class BackendTests(unittest.TestCase):
 
     def test_manifest_keys(self):
         manifest_path = ROOT / "rocko-app.json"
-        assert manifest_path.stat().st_size <= 54000, "Preserve manifest headroom for Wave C"
+        assert manifest_path.stat().st_size <= 58000, "Preserve host manifest headroom"
         m = json.loads(manifest_path.read_text(encoding="utf-8"))
         assert set(m) <= ALLOWED
         assert {t["name"] for t in m["tools"]} == TOOLS
