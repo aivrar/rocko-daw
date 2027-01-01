@@ -7,6 +7,7 @@ const SCHEDULER_INTERVAL_MS = 40;
 const DUCK_INTERVAL_MS = 10; // Only used where AudioWorklet is unavailable.
 const STOP_FADE_SEC = 0.004;
 const SEEK_FADE_SEC = 0.005;
+const MAX_DELAY_SEC = 3;
 const MAX_TRACK_GAIN = 4; // +12 dB, like the offline renderer.
 const isFrozen = track => Boolean(track?.frozen && track.frozen_audio_ref_id);
 
@@ -401,8 +402,8 @@ export class DawAudioEngine {
         }
       }
       if (strip.panner) strip.panner.pan.setTargetAtTime(meta.pan, now, 0.015);
-      if (strip.delayNodeL) strip.delayNodeL.delayTime.setTargetAtTime(Math.min(1.9, beatSec * 0.75), now, 0.03);
-      if (strip.delayNodeR) strip.delayNodeR.delayTime.setTargetAtTime(Math.min(1.9, beatSec * 0.5), now, 0.03);
+      if (strip.delayNodeL) strip.delayNodeL.delayTime.setTargetAtTime(Math.min(MAX_DELAY_SEC, beatSec * 0.75), now, 0.03);
+      if (strip.delayNodeR) strip.delayNodeR.delayTime.setTargetAtTime(Math.min(MAX_DELAY_SEC, beatSec * 0.5), now, 0.03);
     }
   }
 
@@ -671,7 +672,10 @@ export class DawAudioEngine {
         delayNodeR: null,
         delayFbL: null,
         delayFbR: null,
-        delayDamp: null,
+        delaySplitter: null,
+        delayMerger: null,
+        delayDampL: null,
+        delayDampR: null,
         reverbSend: null,
         reverbConv: null,
         _autoActive: false,
@@ -696,7 +700,8 @@ export class DawAudioEngine {
           for (const node of [
             input, sidechainGain, autoHp, autoLp, dryBus,
             this.delaySend, this.delayNodeL, this.delayNodeR,
-            this.delayFbL, this.delayFbR, this.delayDamp,
+            this.delayFbL, this.delayFbR, this.delayDampL, this.delayDampR,
+            this.delaySplitter, this.delayMerger,
             this.reverbSend, this.reverbConv,
             autoGain, mixGain, panner, ...Object.values(meters),
             ...Object.values(this.keyMeters || {}), this.duck?.node,
@@ -719,26 +724,47 @@ export class DawAudioEngine {
     const beatSec = 60 / Math.max(20, this.bpm);
     const delaySend = ctx.createGain();
     delaySend.gain.value = 0;
-    const delayNodeL = ctx.createDelay(2.0);
-    const delayNodeR = ctx.createDelay(2.0);
-    delayNodeL.delayTime.value = Math.min(1.9, beatSec * 0.75);
-    delayNodeR.delayTime.value = Math.min(1.9, beatSec * 0.5);
+    const delayNodeL = ctx.createDelay(MAX_DELAY_SEC);
+    const delayNodeR = ctx.createDelay(MAX_DELAY_SEC);
+    delayNodeL.delayTime.value = Math.min(MAX_DELAY_SEC, beatSec * 0.75);
+    delayNodeR.delayTime.value = Math.min(MAX_DELAY_SEC, beatSec * 0.5);
     const delayFbL = ctx.createGain();
     const delayFbR = ctx.createGain();
     delayFbL.gain.value = 0.44;
     delayFbR.gain.value = 0.44;
-    const delayDamp = ctx.createBiquadFilter();
-    delayDamp.type = 'lowpass';
-    delayDamp.frequency.value = 2600;
+    const hasStereoRouting = typeof ctx.createChannelSplitter === 'function' && typeof ctx.createChannelMerger === 'function';
+    const delaySplitter = hasStereoRouting ? ctx.createChannelSplitter(2) : null;
+    const delayMerger = hasStereoRouting ? ctx.createChannelMerger(2) : null;
+    const delayDampL = ctx.createBiquadFilter();
+    const delayDampR = ctx.createBiquadFilter();
+    for (const damp of [delayDampL, delayDampR]) {
+      damp.type = 'lowpass';
+      damp.frequency.value = 2600;
+    }
     strip.autoLp.connect(delaySend);
-    delaySend.connect(delayNodeL);
-    delaySend.connect(delayNodeR);
-    delayNodeL.connect(delayDamp);
-    delayNodeR.connect(delayDamp);
-    delayDamp.connect(strip.autoGain);
-    delayNodeL.connect(delayFbL).connect(delayNodeR);
-    delayNodeR.connect(delayFbR).connect(delayNodeL);
-    Object.assign(strip, { delaySend, delayNodeL, delayNodeR, delayFbL, delayFbR, delayDamp });
+    if (delaySplitter && delayMerger) {
+      delaySend.connect(delaySplitter);
+      delaySplitter.connect(delayNodeL, 0);
+      delaySplitter.connect(delayNodeR, 1);
+      delayNodeL.connect(delayDampL);
+      delayNodeR.connect(delayDampR);
+      delayDampL.connect(delayMerger, 0, 0);
+      delayDampR.connect(delayMerger, 0, 1);
+      delayDampL.connect(delayFbL).connect(delayNodeR);
+      delayDampR.connect(delayFbR).connect(delayNodeL);
+      delayMerger.connect(strip.autoGain);
+    } else {
+      delaySend.connect(delayNodeL);
+      delaySend.connect(delayNodeR);
+      delayNodeL.connect(delayDampL);
+      delayNodeR.connect(delayDampR);
+      delayDampL.connect(strip.autoGain);
+      delayDampR.connect(strip.autoGain);
+      delayDampL.connect(delayFbL).connect(delayNodeR);
+      delayDampR.connect(delayFbR).connect(delayNodeL);
+    }
+    Object.assign(strip, { delaySend, delayNodeL, delayNodeR, delayFbL, delayFbR,
+      delaySplitter, delayMerger, delayDampL, delayDampR });
   }
 
   _ensureStripReverb(strip) {
@@ -1457,14 +1483,14 @@ export class DawAudioEngine {
     return true;
   }
 
-  triggerSamplerPad(trackId, padNote, audioRefId, velocity = 100, when = null) {
+  triggerSamplerPad(trackId, padNote, audioRefId, velocity = 100, when = null, seedTime = null) {
     if (velocity <= 0) return;
     const ctx = this.ensureCtx();
     const now = Math.max(ctx.currentTime, when ?? 0);
     const output = this._voiceBus('midi', trackId);
     const level = Math.min(127, velocity) / 127;
     const buffer = audioRefId && this._getBufferForClip(audioRefId);
-    if (!buffer) return this._playDrum(ctx, now, padNote, level * 0.36, output, true);
+    if (!buffer) return this._playDrum(ctx, now, padNote, level * 0.36, output, true, seedTime ?? now);
     const src = ctx.createBufferSource();
     const amp = ctx.createGain();
     src.buffer = buffer;
@@ -1475,7 +1501,7 @@ export class DawAudioEngine {
     src.start(now);
   }
 
-  playNote(voice, midi, durationSec = 0.25, velocity = 90, gainLevel = 0.7, trackId, when = null) {
+  playNote(voice, midi, durationSec = 0.25, velocity = 90, gainLevel = 0.7, trackId, when = null, seedTime = null) {
     const ctx = this.ensureCtx();
     const now = Number.isFinite(when) ? Math.max(ctx.currentTime, when) : ctx.currentTime;
     const meta = this.trackMeta.get(trackId);
@@ -1486,7 +1512,7 @@ export class DawAudioEngine {
     const vol = Math.max(0.02, Math.min(0.95, (velocity / 127) * (trackId ? 0.36 : liveGain * 0.36)));
 
     if (voice === 'drums') {
-      this._playDrum(ctx, now, midi, vol, output);
+      this._playDrum(ctx, now, midi, vol, output, false, seedTime ?? now);
       return;
     }
 
@@ -1636,7 +1662,14 @@ export class DawAudioEngine {
     osc2.stop(now + dur + 0.08);
   }
 
-  _playDrum(ctx, now, midi, vol, output, sampler = false) {
+  _playDrum(ctx, now, midi, vol, output, sampler = false, seedTime = now) {
+    // Seed scheduled percussion from musical time so a replay or seek produces
+    // the same noise even when the AudioContext clock has advanced.
+    let seed = (Math.round(seedTime * ctx.sampleRate) ^ Math.imul(midi + 1, 0x9e3779b9)) >>> 0;
+    const noise = () => {
+      seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+      return seed / 2147483648 - 1;
+    };
     const mod = midi % 12;
     const pad = sampler ? midi : null;
     const tom = { 39: 480, 41: 102, 43: 135, 45: 178, 47: 820 }[pad];
@@ -1671,7 +1704,7 @@ export class DawAudioEngine {
       const len = Math.floor(ctx.sampleRate * 0.15);
       const buf = ctx.createBuffer(1, len, ctx.sampleRate);
       const data = buf.getChannelData(0);
-      for (let i = 0; i < len; i++) data[i] = (Math.random() * 2 - 1) * Math.pow(1 - i / len, 1.4);
+      for (let i = 0; i < len; i++) data[i] = noise() * Math.pow(1 - i / len, 1.4);
       const src = ctx.createBufferSource();
       src.buffer = buf;
       const bp = ctx.createBiquadFilter();
@@ -1703,7 +1736,7 @@ export class DawAudioEngine {
       const len = Math.floor(ctx.sampleRate * dur);
       const buf = ctx.createBuffer(1, len, ctx.sampleRate);
       const data = buf.getChannelData(0);
-      for (let i = 0; i < len; i++) data[i] = (Math.random() * 2 - 1) * Math.pow(1 - i / len, isOpen ? 1.8 : 1.1);
+      for (let i = 0; i < len; i++) data[i] = noise() * Math.pow(1 - i / len, isOpen ? 1.8 : 1.1);
       const src = ctx.createBufferSource();
       src.buffer = buf;
       const hp = ctx.createBiquadFilter();
@@ -1760,26 +1793,36 @@ export class DawAudioEngine {
     return Math.min(total - 0.001, raw);
   }
 
-  _rmsFromAnalyser(analyser, buf) {
-    if (!analyser?.getFloatTimeDomainData) return 0;
-    analyser.getFloatTimeDomainData(buf);
+  _meterFromAnalyser(analyser, buf) {
+    let peakLinear = 0;
     let sum = 0;
-    let peak = 0;
-    for (let i = 0; i < buf.length; i += 1) {
-      const v = buf[i];
-      sum += v * v;
-      const a = Math.abs(v);
-      if (a > peak) peak = a;
+    if (analyser?.getFloatTimeDomainData) {
+      analyser.getFloatTimeDomainData(buf);
+      for (const sample of buf) {
+        sum += sample * sample;
+        peakLinear = Math.max(peakLinear, Math.abs(sample));
+      }
     }
-    const rms = Math.sqrt(sum / buf.length);
-    return Math.min(1, Math.max(rms * 2.4, peak * 1.15));
+    const peakDbfs = 20 * Math.log10(peakLinear);
+    const rmsLinear = Math.sqrt(sum / buf.length);
+    const level = Math.max(0, Math.min(1, (peakDbfs + 60) / 60));
+    return { level, peakLinear, peakDbfs, rmsLinear };
+  }
+
+  _stereoMeterReading(analyserL, analyserR) {
+    const l = this._meterFromAnalyser(analyserL, this._meterBufL);
+    const r = this._meterFromAnalyser(analyserR, this._meterBufR);
+    return {
+      l: l.level,
+      r: r.level,
+      peakLinear: Math.max(l.peakLinear, r.peakLinear),
+      peakDbfs: Math.max(l.peakDbfs, r.peakDbfs),
+      rmsLinear: Math.sqrt((l.rmsLinear ** 2 + r.rmsLinear ** 2) / 2),
+    };
   }
 
   getMasterMeter() {
-    return {
-      l: this._rmsFromAnalyser(this.analyserL, this._meterBufL),
-      r: this._rmsFromAnalyser(this.analyserR, this._meterBufR),
-    };
+    return this._stereoMeterReading(this.analyserL, this.analyserR);
   }
 
   // raw reads linear sample peaks before the fader, where a sidechain listens.
@@ -1796,10 +1839,7 @@ export class DawAudioEngine {
       };
       return { l: peak(strip.keyMeters.analyserL), r: peak(strip.keyMeters.analyserR) };
     }
-    return {
-      l: this._rmsFromAnalyser(strip?.analyserL, this._meterBufL),
-      r: this._rmsFromAnalyser(strip?.analyserR, this._meterBufR),
-    };
+    return this._stereoMeterReading(strip?.analyserL, strip?.analyserR);
   }
 
   getScopeBuffers(timeOut, freqOut, rightOut = null) {
@@ -1868,10 +1908,10 @@ export class DawAudioEngine {
         if (meta?.frozen) continue;
         if (meta?.pads || ev.samplerPad) {
           const ref = meta?.pads ? meta.pads.get(ev.pitch) : ev.audioRefId;
-          this.triggerSamplerPad(ev.trackId, ev.pitch, ref, ev.velocity, when);
+          this.triggerSamplerPad(ev.trackId, ev.pitch, ref, ev.velocity, when, pos * stepSec);
           continue;
         }
-        this.playNote(ev.voice, ev.pitch, ticks * stepSec / 120, ev.velocity, ev.gain, ev.trackId, when);
+        this.playNote(ev.voice, ev.pitch, ticks * stepSec / 120, ev.velocity, ev.gain, ev.trackId, when, pos * stepSec);
       }
     }
   }

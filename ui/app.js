@@ -22,11 +22,11 @@ import {
   drawStereoLedMeter,
   drawVerticalStereoLedMeter,
 } from './scope.js';
-import { SHOWCASE_NAME, SHOWCASE_BPM, SHOWCASE_KEY, TRACK_PALETTE, buildShowcaseBatches } from './showcase.js';
+import { SHOWCASE_NAME, SHOWCASE_BPM, TRACK_PALETTE, buildShowcaseBatches } from './showcase.js';
 
 const APP_ID = 'rocko-daw';
 const VOICES = ['drums', 'bass', 'synth', 'arp', 'pad', 'piano'];
-const MAX_UNDO = 30;
+const MAX_UNDO = 100;
 const KEY_MIDI_MAP = {
   KeyA: 60, KeyW: 61, KeyS: 62, KeyE: 63, KeyD: 64, KeyF: 65,
   KeyT: 66, KeyG: 67, KeyY: 68, KeyH: 69, KeyU: 70, KeyJ: 71, KeyK: 72,
@@ -318,7 +318,8 @@ async function api(tool, args = {}, options = {}) {
     }, args.project_id);
   }
   const res = await invokeTool(tool, args, options);
-  // External replacements with no restorable edit target invalidate snapshots.
+  // Only successful external replacements invalidate snapshots. Analysis, audition,
+  // plan previews and meters leave both histories intact.
   if (currentProject?.id === args.project_id && (
     (tool === 'audio_import_chunk' && args.done) ||
     (tool === 'sample_prep' && (res?.clip_id || args.place_on_track_id)) ||
@@ -394,16 +395,16 @@ function computeTotalSteps(clipList, noteList, forArrangement = false) {
   let maxTick = 3840; // minimum 2 bars
   const clipMap = new Map();
   for (const c of clipList) {
-    if (!c || c.muted) continue;
+    if (!c || c.muted || (!forArrangement && c.audio_ref_id)) continue;
     clipMap.set(c.id, c);
-    const end = (c.start_tick || 0) + (c.length_ticks || 0);
+    const end = (forArrangement ? c.start_tick || 0 : 0) + (c.length_ticks || 0);
     if (end > maxTick) maxTick = end;
   }
   for (const n of noteList) {
     const clip = clipMap.get(n.clip_id);
     if (!clip) continue;
     if (clip.length_ticks > 0) continue;
-    const end = (clip.start_tick || 0) + (n.start_tick || 0) - (clip.offset_ticks || 0) + (n.length_ticks || STEP_TICKS);
+    const end = (forArrangement ? clip.start_tick || 0 : 0) + (n.start_tick || 0) - (clip.offset_ticks || 0) + (n.length_ticks || STEP_TICKS);
     if (end > maxTick) maxTick = end;
   }
   if (forArrangement) {
@@ -413,7 +414,7 @@ function computeTotalSteps(clipList, noteList, forArrangement = false) {
     }
   }
   const rawBars = Math.max(4, Math.ceil(maxTick / TICKS_PER_BAR));
-  const bars = forArrangement ? Math.min(20000, rawBars) : Math.min(16, rawBars);
+  const bars = forArrangement ? Math.min(20000, rawBars) : rawBars;
   return bars * 16;
 }
 
@@ -662,7 +663,7 @@ function playbackAudio() {
   const priority = new Set();
   for (const tr of tracks) {
     if (frozen.has(tr.id)) priority.add(tr.frozen_audio_ref_id);
-    else if (tr.kind === 'sampler' && !tr.mute) {
+    else if ((tr.kind === 'sampler' || tr.voice === 'drums') && !tr.mute) {
       for (const pad of tr.drum_pads || []) if (pad.audio_ref_id) priority.add(pad.audio_ref_id);
     }
   }
@@ -848,7 +849,15 @@ async function readProjectSnapshot(pid, load) {
     engine.clearAudioBuffers();
   }
 
-  currentProject = { id: pid, name: metaR.name, bpm: metaR.bpm, revision: metaR.revision };
+  const meta = JSON.parse(metaR.records?.[0] || '{}');
+  const keyMatch = String(metaR.name || '').match(/\b([A-G][#b]?)\s+(Harmonic[_ ]Minor|Pentatonic[_ ](?:Minor|Major)|Minor|Major|Phrygian|Dorian|Mixolydian|Lydian|Min|Maj)\b/i);
+  const namedScale = keyMatch?.[2].toLowerCase().replace(' ', '_');
+  const projectRoot = meta.musical_brief?.root ?? meta.root ?? keyMatch?.[1] ?? (metaR.name === SHOWCASE_NAME ? 'D' : 'C');
+  const projectScale = meta.musical_brief?.scale ?? meta.scale
+    ?? (namedScale === 'min' ? 'minor' : namedScale === 'maj' ? 'major' : namedScale)
+    ?? (metaR.name === SHOWCASE_NAME ? 'minor' : 'major');
+  const keyChanged = switchedProject || currentProject.projectRoot !== projectRoot || currentProject.projectScale !== projectScale;
+  currentProject = { id: pid, name: metaR.name, bpm: metaR.bpm, revision: metaR.revision, projectRoot, projectScale };
   for (const collection of [armedTrackIds, monitorTrackIds, trackViews, trackMeterStates, padAssignments]) {
     for (const id of collection.keys()) if (!trR.some(tr => tr.id === id)) collection.delete(id);
   }
@@ -868,13 +877,8 @@ async function readProjectSnapshot(pid, load) {
 
   if ($('bpm-input')) $('bpm-input').value = String(currentProject.bpm);
   if ($('rev-pill')) $('rev-pill').textContent = `rev ${currentProject.revision}`;
-  if ($('lcd-key')) {
-    const keyMatch = String(currentProject.name || '').match(/\b([A-G][#b]?)\s+(Minor|Major|Phrygian|Dorian|Mixolydian|Lydian|Min|Maj)\b/i);
-    const firstChord = markers.find((m) => m.kind === 'chord')?.name;
-    $('lcd-key').textContent = keyMatch
-      ? `${keyMatch[1].toUpperCase()} ${keyMatch[2].slice(0, 3).toUpperCase()}`
-      : (firstChord ? firstChord.slice(0, 6).toUpperCase() : SHOWCASE_KEY);
-  }
+  if (keyChanged) syncScaleControls(projectRoot, projectScale);
+  else pianoRoll.setScale($('roll-root').value, $('roll-scale').value);
 
   if (!selectedTrackId || !tracks.some((t) => t.id === selectedTrackId)) {
     selectedTrackId = tracks[0]?.id || null;
@@ -962,7 +966,7 @@ function editRack(trackId, edit) {
     const chain = (track.fx_chain || []).map(fx => ({ ...fx, params: { ...fx.params } }));
     try {
       if (edit(chain) === false) return;
-      if (chain.length > 6) throw new Error('Track already has six inserts.');
+      if (chain.length > 12) throw new Error('Track already has twelve inserts.');
       const commit = captureUndo();
       await invokeTool('fx_chain_set', {
         project_id: pid, track_id: trackId, expected_revision: currentProject.revision, chain,
@@ -987,7 +991,7 @@ function buildInsertsColumn(tr, extraClass = '') {
   const col = document.createElement('div');
   col.className = extraClass || 'pt-inserts-col';
   const chain = Array.isArray(tr.fx_chain) ? tr.fx_chain : [];
-  for (let slot = 0; slot < Math.min(6, chain.length + 1); slot += 1) {
+  for (let slot = 0; slot < Math.min(12, chain.length + 1); slot += 1) {
     const fx = chain[slot] || null;
     const btn = document.createElement('button');
     btn.type = 'button';
@@ -1447,36 +1451,63 @@ function buildRoutingControls(tr) {
     box.append(field);
   }
   const sends = Array.isArray(tr.sends) ? tr.sends : [];
-  const sendRow = document.createElement('div');
-  sendRow.className = 'mix-send';
-  const target = selector('Send destination', 'Send', buses, sends[0]?.bus_id);
-  const tap = selector('Send tap', 'Post', [{ id: 'pre', name: 'Pre' }]);
-  const amount = document.createElement('input');
-  amount.type = 'number';
-  amount.className = 'pt-view-select';
-  amount.min = 0;
-  amount.max = 100;
-  amount.title = 'Send level % · Set to 0 to remove';
-  amount.setAttribute('aria-label', tr.name + ' send level %');
-  function readSend() {
-    const send = sends.find(s => s.bus_id === target.value);
+  const headers = [...box.children];
+  const rows = [];
+  const add = document.createElement('button');
+  add.type = 'button';
+  add.className = 'mini-btn';
+  add.textContent = '+ Add Send';
+
+  function refreshRows() {
+    add.disabled = rows.length >= 8 || !buses.length;
+    box.replaceChildren(...headers, ...rows.map(row => row.element), add);
+  }
+
+  function addSendRow(send = null) {
+    if (rows.length >= 8) return;
+    const element = document.createElement('div');
+    element.className = 'mix-send';
+    const target = selector('Send destination', 'Send', buses, send?.bus_id);
+    const tap = selector('Send tap', 'Post', [{ id: 'pre', name: 'Pre' }], send?.pre_fader ? 'pre' : '');
+    const amount = document.createElement('input');
+    amount.type = 'number';
+    amount.className = 'pt-view-select';
+    amount.min = 0;
+    amount.max = 150;
+    amount.title = 'Send level % (set to 0 to remove)';
+    amount.setAttribute('aria-label', tr.name + ' send ' + (rows.length + 1) + ' level %');
     amount.value = Math.round((send?.level || 0) * 100);
-    tap.value = send?.pre_fader ? 'pre' : '';
     amount.disabled = tap.disabled = !target.value;
+    const row = { element, send };
+    rows.push(row);
+
+    function saveSend() {
+      if (!amount.reportValidity()) return;
+      const level = Number(amount.value) / 100;
+      row.send = target.value && level > 0 ? { bus_id: target.value, level, pre_fader: tap.value === 'pre' } : null;
+      return persist({ sends: rows.map(row => row.send).filter(Boolean) });
+    }
+    target.addEventListener('change', () => {
+      amount.disabled = tap.disabled = !target.value;
+      if (row.send || Number(amount.value)) return saveSend();
+    });
+    tap.addEventListener('change', () => { if (row.send || Number(amount.value)) return saveSend(); });
+    amount.addEventListener('change', saveSend);
+    element.append(target, tap, amount);
   }
-  function saveSend() {
-    if (!target.value || !amount.reportValidity()) return;
-    const next = sends.filter(s => s.bus_id !== target.value);
-    const level = Number(amount.value) / 100;
-    if (level > 0) next.unshift({ bus_id: target.value, level, pre_fader: tap.value === 'pre' });
-    return persist({ sends: next });
+  for (const send of sends) addSendRow(send);
+  if (!rows.length) addSendRow();
+  add.addEventListener('click', () => {
+    addSendRow();
+    refreshRows();
+  });
+  refreshRows();
+  const rule = studioRule('.mix-routing');
+  if (rule) {
+    rule.maxHeight = '160px';
+    rule.overflowY = 'auto';
+    rule.flexShrink = '0';
   }
-  readSend();
-  target.addEventListener('change', readSend);
-  tap.addEventListener('change', () => { if (Number(amount.value)) saveSend(); });
-  amount.addEventListener('change', saveSend);
-  sendRow.append(target, tap, amount);
-  box.append(sendRow);
   return box;
 }
 
@@ -2038,14 +2069,16 @@ function confirmMarker(event) {
 }
 
 // ============================================================================
-// Local Audio File Import (WAV / MP3 / OGG / FLAC -> PCM16 Stereo -> Backend)
+// Local Audio File Import (WAV / MP3 / OGG / FLAC -> PCM24 Stereo -> Backend)
 // ============================================================================
-function encodeStereoWavPcm16(audioBuffer) {
+function encodeStereoWavPcm24(audioBuffer) {
   const sr = audioBuffer.sampleRate;
   const n = audioBuffer.length;
   const ch0 = audioBuffer.getChannelData(0);
   const ch1 = audioBuffer.numberOfChannels > 1 ? audioBuffer.getChannelData(1) : ch0;
-  const dataBytes = n * 4;
+  const sampleWidth = 3;
+  const blockAlign = 2 * sampleWidth;
+  const dataBytes = n * blockAlign;
   const buf = new ArrayBuffer(44 + dataBytes);
   const view = new DataView(buf);
   const writeStr = (off, s) => { for (let i = 0; i < s.length; i += 1) view.setUint8(off + i, s.charCodeAt(i)); };
@@ -2057,18 +2090,21 @@ function encodeStereoWavPcm16(audioBuffer) {
   view.setUint16(20, 1, true); // PCM
   view.setUint16(22, 2, true); // stereo
   view.setUint32(24, sr, true);
-  view.setUint32(28, sr * 4, true);
-  view.setUint16(32, 4, true);
-  view.setUint16(34, 16, true);
+  view.setUint32(28, sr * blockAlign, true);
+  view.setUint16(32, blockAlign, true);
+  view.setUint16(34, sampleWidth * 8, true);
   writeStr(36, 'data');
   view.setUint32(40, dataBytes, true);
   let pos = 44;
+  const writeSample = value => {
+    const sample = Math.max(-8388608, Math.min(8388607, Math.round(value * 8388608)));
+    view.setUint8(pos++, sample & 0xff);
+    view.setUint8(pos++, (sample >> 8) & 0xff);
+    view.setUint8(pos++, (sample >> 16) & 0xff);
+  };
   for (let i = 0; i < n; i += 1) {
-    const l = Math.max(-1, Math.min(1, ch0[i]));
-    const r = Math.max(-1, Math.min(1, ch1[i]));
-    view.setInt16(pos, Math.round(l * 32767), true);
-    view.setInt16(pos + 2, Math.round(r * 32767), true);
-    pos += 4;
+    writeSample(ch0[i]);
+    writeSample(ch1[i]);
   }
   return new Uint8Array(buf);
 }
@@ -2094,7 +2130,7 @@ async function importLocalAudioFile(file) {
     if (!isCurrent(targetPid)) return;
     const decoded = await ctx.decodeAudioData(rawBuf.slice(0));
     if (!isCurrent(targetPid)) return;
-    const wavBytes = encodeStereoWavPcm16(decoded);
+    const wavBytes = encodeStereoWavPcm24(decoded);
     const uploadId = `up-${Date.now().toString(36)}`;
     const CHUNK = 21000; // safe base64 chunk size (< 30 KB JSON)
     let off = 0;
@@ -2210,7 +2246,7 @@ function canRecordMidi(track) {
 }
 
 function padRef(trackId, pitch, track = tracks.find(t => t.id === trackId)) {
-  if (track?.kind === 'sampler') return track.drum_pads?.find(p => p.note === pitch)?.audio_ref_id || null;
+  if (track?.kind === 'sampler' || track?.voice === 'drums') return track.drum_pads?.find(p => p.note === pitch)?.audio_ref_id || null;
   return padAssignments.get(trackId)?.get(pitch) || null;
 }
 
@@ -2230,8 +2266,9 @@ function renderPads() {
   $('pad-track').textContent = track?.name || 'Select a MIDI track';
   $('pad-track').title = $('pad-track').textContent;
   $('pad-status').textContent = recording ? 'Recording MIDI on this track'
-    : track?.kind === 'sampler' ? 'Samples saved with the drum rack. Press Record to capture MIDI.'
-      : 'Press Record to capture MIDI. Samples apply to this session.';
+    : track?.kind === 'sampler' ? 'Samples saved with the track. Press Record to capture MIDI.'
+      : track?.voice === 'drums' ? 'Samples saved for live playback. Use a sampler track for pad sample exports.'
+        : 'MIDI pad sample assignments are session-only. Use a sampler track to save them.';
   for (const pad of $('pad-grid').children) {
     const index = Number(pad.dataset.index);
     const ref = audioRefs.find(r => r.id === padRef(selectedTrackId, 36 + index));
@@ -2299,19 +2336,18 @@ function wirePads() {
       $('pad-status').textContent = 'Loading sample…';
       const result = await preloadProjectAudioBuffers(pid, null, { refIds: [ref], silent: true });
       if (!isCurrent(pid) || result.cancelled || kit !== padAssignments.get(id) || padLoads.get(loadKey) !== token) return;
-      padLoads.delete(loadKey);
       if (result.failed.length || !engine.audioBuffers.has(ref)) {
+        padLoads.delete(loadKey);
         showBanner(result.failed[0] || 'Sample unavailable. Choose another sample.', true);
         renderPads();
         return;
       }
-    } else {
-      padLoads.delete(loadKey);
     }
-    if (tracks.find(t => t.id === id)?.kind === 'sampler') {
-      await queueProjectEdits('pad', () => {
+    const track = tracks.find(t => t.id === id);
+    if (track?.kind === 'sampler' || track?.voice === 'drums') {
+      const saved = await queueProjectEdits('pad', () => {
         const track = tracks.find(t => t.id === id);
-        if (track?.kind !== 'sampler') return [];
+        if (track?.kind !== 'sampler' && track?.voice !== 'drums') return [];
         const drum_pads = (track.drum_pads || []).map(p => ({ ...p }));
         let pad = drum_pads.find(p => p.note === pitch);
         if (!pad) {
@@ -2322,13 +2358,20 @@ function wirePads() {
         else delete pad.audio_ref_id;
         return [{ op: 'put', section: 'tracks', id, record: JSON.stringify({ ...track, drum_pads }) }];
       });
-      if (isCurrent(pid)) renderPads();
+      if (padLoads.get(loadKey) !== token) return;
+      padLoads.delete(loadKey);
+      if (isCurrent(pid)) {
+        renderPads();
+        if (!saved) $('pad-status').textContent = 'Pad assignment was not saved. Retry the sample change.';
+      }
       return;
     }
+    padLoads.delete(loadKey);
     if (ref) kit.set(pitch, ref);
     else kit.delete(pitch);
     rebuildMidiStepIndex();
     renderPads();
+    if (isCurrent(pid)) $('pad-status').textContent = 'Sample assigned for this session only. Use a sampler track to save it.';
   });
 }
 
@@ -2339,7 +2382,8 @@ function triggerLiveMidiPitch(pitch, velocity = 104, code = null) {
   const tr = tracks.find((t) => t.id === armedId);
   if (!tr) return;
   liveUntil = Date.now() + 1000;
-  if (tr.kind === 'sampler') engine.triggerSamplerPad(tr.id, pitch, padRef(tr.id, pitch), velocity);
+  const ref = padRef(tr.id, pitch, tr);
+  if (tr.kind === 'sampler' || (tr.voice === 'drums' && ref)) engine.triggerSamplerPad(tr.id, pitch, ref, velocity);
   else engine.playNote(tr.voice || 'synth', pitch, 0.34, velocity, tr.gain ?? 0.8, tr.id);
   if ($('lcd-sr')) $('lcd-sr').textContent = engine.getSampleRateKhz();
   if (dockOpen && dockTab === 'roll') pianoRoll.flashPitches([{ pitch }]);
@@ -2405,6 +2449,23 @@ function transformClip(action, options) {
   return studioAction('midi_transform', action, { clip_id: clip.id, ...options });
 }
 
+function syncScaleControls(root, scale) {
+  const rootName = String(root || 'C').trim();
+  const normalizedRoot = rootName.charAt(0).toUpperCase() + rootName.slice(1).toLowerCase();
+  const canonicalRoot = ({ 'D#': 'Eb', 'G#': 'Ab', 'A#': 'Bb', Db: 'C#', Gb: 'F#' })[normalizedRoot] || normalizedRoot;
+  const commonScales = ['major', 'minor', 'dorian', 'phrygian', 'lydian', 'mixolydian'];
+  const rollScales = [...commonScales, 'harmonic_minor', 'pentatonic_minor', 'pentatonic_major'];
+  const key = ['C', 'C#', 'D', 'Eb', 'E', 'F', 'F#', 'G', 'Ab', 'A', 'Bb', 'B'].includes(canonicalRoot) ? canonicalRoot : 'C';
+  const mode = rollScales.includes(scale) ? scale : 'major';
+  for (const prefix of ['roll', 'prod', 'arr']) {
+    $(prefix + '-root').value = key;
+    if (prefix === 'roll' || commonScales.includes(mode)) $(prefix + '-scale').value = mode;
+  }
+  pianoRoll.setScale(key, mode);
+  $('lcd-key').textContent = `${key} ${mode.slice(0, 3).toUpperCase()}`;
+  invalidatePlan();
+}
+
 function renderRoll() {
   pianoRoll.setData({
     tracks,
@@ -2413,6 +2474,8 @@ function renderRoll() {
     selectedTrackId,
     activeClipId: activePattern(selectedTrackId)?.id ?? null,
     totalSteps: rollTotalSteps,
+    audioRefs,
+    padAssignments,
   });
 }
 
@@ -2428,7 +2491,12 @@ async function toggleCell(pitch, step, existing) {
   const activeTrack = tracks.find((t) => t.id === trackId);
   if (!existing) {
     liveUntil = Date.now() + 1000;
-    engine.playNote(activeTrack?.voice || 'synth', pitch, 0.24, 100, activeTrack?.gain ?? 0.8, trackId);
+    const ref = padRef(trackId, pitch, activeTrack);
+    if (activeTrack?.kind === 'sampler' || (activeTrack?.voice === 'drums' && ref)) {
+      engine.triggerSamplerPad(trackId, pitch, ref, 100);
+    } else {
+      engine.playNote(activeTrack?.voice || 'synth', pitch, 0.24, 100, activeTrack?.gain ?? 0.8, trackId);
+    }
     if ($('lcd-sr')) $('lcd-sr').textContent = engine.getSampleRateKhz();
   }
   const targetClipId = activePattern(trackId)?.id;
@@ -3190,6 +3258,14 @@ function wireEvents() {
   wireTrackTools();
   wirePads();
   $('roll-grid').addEventListener('change', e => pianoRoll.setGridDivision(Number(e.target.value)));
+  for (const prefix of ['roll', 'prod', 'arr']) {
+    for (const field of ['root', 'scale']) {
+      $(prefix + '-' + field).addEventListener('change', () => {
+        const scale = field === 'root' ? $('roll-scale').value || $(prefix + '-scale').value : $(prefix + '-scale').value;
+        syncScaleControls($(prefix + '-root').value, scale);
+      });
+    }
+  }
   $('btn-quantize').addEventListener('click', () => transformClip('quantize', {
     grid_ticks: Number($('roll-grid').value) || STEP_TICKS, strength: 1,
     swing: Math.min(75, Math.max(0, Number($('roll-swing').value) || 0)) / 100,
@@ -3510,7 +3586,7 @@ function wireEvents() {
       }
     });
     if (!res || currentProject?.id !== targetPid) return;
-    if ($('lcd-key')) $('lcd-key').textContent = `${root} ${scale.slice(0, 3).toUpperCase()}`;
+    syncScaleControls(root, scale);
     arrangement.fitWidth();
     out.textContent = `Arranged ${res.total_bars} bars (${Math.round(res.duration_s)}s) · ${res.tracks_applied} tracks · ${res.clips_applied} loop clips · ${res.automation_lanes_applied} automation lanes (rev ${res.revision}).`;
   }
@@ -3576,9 +3652,7 @@ function wireEvents() {
   });
 
   const bitDepth = () => {
-    const flac = $('arr-render-fmt').value === 'flac';
-    $('arr-depth-24').disabled = flac;
-    if (flac) $('arr-render-depth').value = '16';
+    $('arr-depth-24').disabled = false;
     return Number($('arr-render-depth').value) === 24 ? 24 : 16;
   };
   $('arr-render-fmt').addEventListener('change', bitDepth);
@@ -4160,9 +4234,7 @@ async function insertChordEventsIntoActiveTrack(progression) {
   }, targetPid);
   if (!isCurrent(targetPid)) return 0;
 
-  if (progression?.root && progression?.scale && $('lcd-key')) {
-    $('lcd-key').textContent = `${progression.root} ${progression.scale.slice(0, 3).toUpperCase()}`;
-  }
+  if (progression?.root && progression?.scale) syncScaleControls(progression.root, progression.scale);
   showBanner(`Inserted ${inserted} chord notes (${progression.root} ${progression.scale}) into active track.`);
   return inserted;
 }

@@ -299,7 +299,7 @@ class TrackAndMidiTests(unittest.TestCase):
         tools = {t["name"]: t for t in manifest["tools"]}
         for schema in ("input_schema", "output_schema"):
             self.assertEqual(tools["arrangement_render"][schema]["properties"]["bit_depth"],
-                             {"type": "integer", "enum": [16, 24]})
+                             {"type": "integer", "enum": [16, 24, 32]})
         for field in ("integrated_lufs", "true_peak_dbtp", "stereo_correlation"):
             self.assertEqual(tools["audio_meter"]["output_schema"]["properties"][field], {"type": "number"})
         for tool in ("midi_transform", "track_action"):

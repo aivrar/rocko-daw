@@ -25,6 +25,7 @@ import arrangement_render as arr_render  # noqa: E402
 import audio_meter as am  # noqa: E402
 import automation as auto_mod  # noqa: E402
 import backends  # noqa: E402
+import elastic  # noqa: E402
 import midi_io  # noqa: E402
 import midi_tools  # noqa: E402
 import midi_render as mr  # noqa: E402
@@ -34,7 +35,7 @@ import sample_prep as sp  # noqa: E402
 import sfx  # noqa: E402
 
 SECTIONS = ("meta", "tracks", "clips", "notes", "audio_refs", "automation", "markers")
-MAX_IMPORT_NOTES = 4000
+MAX_IMPORT_NOTES = 32000
 MAX_EDITS_PER_CALL = 250
 AUDIO_READ_MAX_CHUNK = 25500
 MAX_AUDIO_IMPORT_BYTES = 96 * 1024 * 1024
@@ -984,6 +985,12 @@ def midi_import(con: sqlite3.Connection, a: dict) -> dict:
                 "length_ticks": max(1920, max_end),
                 "name": "Imported MIDI",
             }
+            if getattr(notes, "cc_events", None):
+                clip["cc_events"] = list(notes.cc_events)
+            if getattr(notes, "pitch_bend", None):
+                clip["pitch_bend"] = list(notes.pitch_bend)
+            if getattr(notes, "aftertouch", None):
+                clip["aftertouch"] = list(notes.aftertouch)
             con.execute(
                 "INSERT INTO daw_records (project_id, section, id, record_json) VALUES (?,?,?,?)",
                 (pid, "clips", clip_id, json.dumps(clip, separators=(",", ":"))),
@@ -1012,7 +1019,7 @@ def midi_export(con: sqlite3.Connection, a: dict) -> dict:
     if type(off) is not int or off < 0:
         raise DawError("daw.bad_field", "offset must be a non-negative integer")
     try:
-        project = _load(con, pid)  # Includes revision in the same read transaction.
+        project = _load(con, pid, sections=SECTIONS)  # Includes revision & timeline meta in the same read transaction.
         rev = project["revision"]
         data = midi_io.build(project)
     except ValueError as exc:
@@ -1034,7 +1041,7 @@ def midi_render(con: sqlite3.Connection, a: dict, folder: Path) -> dict:
     paths = (renders, *(renders / f"{pid}-r{rev}.{suffix}" for suffix in ("mid", "wav")))
     if any(backends.is_c_drive_path(path) for path in paths):
         raise DawError("daw.output_failed", "Render outputs require a non-system drive")
-    proj = _load(con, pid)
+    proj = _load(con, pid, sections=SECTIONS)
     engine = str(a.get("engine") or "fluidsynth")
     try:
         return mr.render(folder, pid, rev, midi_io.build(proj), engine=engine, project=proj)
@@ -1569,7 +1576,7 @@ def audio_import_chunk(con: sqlite3.Connection, a: dict, folder: Path) -> dict:
 
 def arrangement_render(con: sqlite3.Connection, a: dict, folder: Path) -> dict:
     pid = a.get("project_id")
-    proj = _load(con, pid)
+    proj = _load(con, pid, sections=SECTIONS)
     try:
         result = arr_render.render_arrangement(folder, proj, a)
         if result.get("done") and result.get("relative_path"):
@@ -1579,6 +1586,21 @@ def arrangement_render(con: sqlite3.Connection, a: dict, folder: Path) -> dict:
         return result
     except arr_render.ArrangementRenderError as exc:
         raise DawError(exc.code, str(exc)) from None
+
+
+def audio_elastic(con: sqlite3.Connection, a: dict, folder: Path) -> dict:
+    pid = a.get("project_id")
+    row, rev = _proj(con, pid)
+    proj = {"id": row["id"], "name": row["name"], "bpm": int(row["bpm"]), "revision": rev}
+    try:
+        result = elastic.elastic_action(folder, con, proj, a)
+        if result.get("relative_path") and result.get("audio_ref_id"):
+            ref_path = folder / result["relative_path"]
+            if ref_path.is_file():
+                _warm_preview_cache(folder, ref_path, hashlib.file_digest(ref_path.open("rb"), "sha256").hexdigest())
+        return result
+    except elastic.ElasticError as exc:
+        raise DawError(exc.code, str(exc), **exc.extra) from None
 
 
 def _encode_preview_ogg_opus(path: Path, folder: Path, *, deadline=None) -> bytes | None:
@@ -1876,6 +1898,7 @@ def invoke(tool: str, arguments: dict, context: dict) -> dict:
         a = arguments if isinstance(arguments, dict) else {}
         ro = bool(context.get("read_only"))
         write = (tool in WRITES or (tool == "media_analyze" and a.get("save_to_ref") is True)
+                 or (tool == "audio_elastic" and a.get("action") != "detect_transients")
                  or (tool == "producer_session" and a.get("action") in ("commit", "generate_takes", "promote_take", "revise")))
         if write and ro:
             raise DawError("daw.read_only", "this call is read-only")
@@ -1889,6 +1912,7 @@ def invoke(tool: str, arguments: dict, context: dict) -> dict:
             raise DawError("daw.output_failed", "Writes require an app workspace off the system drive")
         folder = db_path.parent.parent
         con = db.connect(context["db_path"], not write, no_sidecars=tool in ("audio_read", "media_analyze")
+                         or (tool == "audio_elastic" and a.get("action") == "detect_transients")
                          or (tool == "producer_session" and a.get("action") == "audition"))
         try:
             if tool in ("pack_list", "pack_set", "pack_update_plan"):
@@ -1902,7 +1926,7 @@ def invoke(tool: str, arguments: dict, context: dict) -> dict:
                 except (producer.ProducerError, sp.SamplePrepError, am.AudioMeterError) as exc:
                     raise DawError(exc.code, str(exc)) from None
             elif tool in ("track_action", "midi_render", "sfx_generate", "backend_install", "backend_remove",
-                          "overtone_enhance", "ace_flash_render", "groova_render",
+                          "overtone_enhance", "ace_flash_render", "groova_render", "audio_elastic",
                           "sample_prep", "stem_split", "audio_import_chunk", "arrangement_render", "audio_read"):
                 res = globals()[tool](con, a, folder)
             elif tool == "ace_flash_plan":

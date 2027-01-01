@@ -4,15 +4,31 @@ import { studioRule } from './scope.js';
 
 const NOTE_NAMES = ['C', 'C#', 'D', 'D#', 'E', 'F', 'F#', 'G', 'G#', 'A', 'A#', 'B'];
 const BLACK_SEMITONES = new Set([1, 3, 6, 8, 10]);
-const D_MINOR_SCALE = new Set([2, 4, 5, 7, 9, 10, 0]); // D E F G A Bb C
+const SCALE_INTERVALS = {
+  major: [0, 2, 4, 5, 7, 9, 11],
+  minor: [0, 2, 3, 5, 7, 8, 10],
+  dorian: [0, 2, 3, 5, 7, 9, 10],
+  phrygian: [0, 1, 3, 5, 7, 8, 10],
+  lydian: [0, 2, 4, 6, 7, 9, 11],
+  mixolydian: [0, 2, 4, 5, 7, 9, 10],
+  harmonic_minor: [0, 2, 3, 5, 7, 8, 11],
+  pentatonic_minor: [0, 3, 5, 7, 10],
+  pentatonic_major: [0, 2, 4, 7, 9],
+};
+const FLAT_ROOTS = { Db: 1, Eb: 3, Gb: 6, Ab: 8, Bb: 10 };
 const DRUM_LABELS = {
-  0: 'KICK',
-  1: 'SUB',
-  2: 'SNARE',
-  4: 'CLAP',
-  6: 'CHH',
-  8: 'OHH',
-  10: 'PERC',
+  35: 'Acoustic Kick', 36: 'Kick', 37: 'Rim', 38: 'Snare', 39: 'Clap',
+  40: 'Electric Snare', 41: 'Low Floor Tom', 42: 'Closed Hat',
+  43: 'High Floor Tom', 44: 'Pedal Hat', 45: 'Low Tom', 46: 'Open Hat',
+  47: 'Low-Mid Tom', 48: 'Hi-Mid Tom', 49: 'Crash', 50: 'High Tom',
+  51: 'Ride', 52: 'Chinese Cymbal', 53: 'Ride Bell', 54: 'Tambourine',
+  55: 'Splash Cymbal', 56: 'Cowbell', 57: 'Crash 2', 58: 'Vibraslap',
+  59: 'Ride 2', 60: 'High Bongo', 61: 'Low Bongo', 62: 'Mute High Conga',
+  63: 'Open High Conga', 64: 'Low Conga', 65: 'High Timbale', 66: 'Low Timbale',
+  67: 'High Agogo', 68: 'Low Agogo', 69: 'Cabasa', 70: 'Maracas',
+  71: 'Short Whistle', 72: 'Long Whistle', 73: 'Short Guiro', 74: 'Long Guiro',
+  75: 'Claves', 76: 'High Wood Block', 77: 'Low Wood Block', 78: 'Mute Cuica',
+  79: 'Open Cuica', 80: 'Mute Triangle', 81: 'Open Triangle',
 };
 
 export const STEP_TICKS = 120; // 16th note at 480 PPQ
@@ -103,6 +119,9 @@ export class ProPianoRoll {
     this.rowH = 18;
     this.stepW = 20;
     this.keysW = 74;
+    this.rootPitchClass = 0;
+    this.scalePitchClasses = new Set(SCALE_INTERVALS.major);
+    this.padLabels = new Map();
 
     this.showGhostNotes = true;
     this.tracks = [];
@@ -126,6 +145,17 @@ export class ProPianoRoll {
     const out = [];
     for (let p = this.maxPitch; p >= this.minPitch; p -= 1) out.push(p);
     return out;
+  }
+
+  setScale(root, scale) {
+    const name = String(root).trim();
+    const normalized = name.charAt(0).toUpperCase() + name.slice(1).toLowerCase();
+    const pc = FLAT_ROOTS[normalized] ?? NOTE_NAMES.indexOf(normalized);
+    const intervals = SCALE_INTERVALS[scale];
+    if (pc < 0 || !Array.isArray(intervals)) return;
+    this.rootPitchClass = pc;
+    this.scalePitchClasses = new Set(intervals.map(interval => (pc + interval) % 12));
+    this.draw();
   }
 
   setGridDivision(ticks) {
@@ -162,14 +192,16 @@ export class ProPianoRoll {
     this.draw();
   }
 
-  setData({ tracks, clips, notes, selectedTrackId, activeClipId = null, totalSteps }) {
+  setData({ tracks, clips, notes, selectedTrackId, activeClipId = null, totalSteps, audioRefs = [], padAssignments = null }) {
     this.tracks = tracks;
     this.clips = clips;
     this.notes = notes;
     this.selectedTrackId = selectedTrackId;
     const patterns = clips.filter(c => c.track_id === selectedTrackId && !c.audio_ref_id);
     const pattern = patterns.find(c => c.id === activeClipId) || patterns[0];
-    this.activeClipId = pattern?.id ?? null;
+    const nextClipId = pattern?.id ?? null;
+    if (this.activeClipId !== nextClipId && this.bodyScroll) this.bodyScroll.scrollLeft = 0;
+    this.activeClipId = nextClipId;
     this.originTick = pattern?.start_tick || 0;
     this._marquee = this._moving = null;
     const previous = this.selectedNoteIds;
@@ -181,16 +213,32 @@ export class ProPianoRoll {
     }
     this._resizing = null;
     this._velDragging = null;
-    // Cap Piano Roll pattern canvas to 16 bars (256 steps) so backing width stays well under browser limits
-    this.totalSteps = Math.max(16, Math.min(256, Number(totalSteps) || 32));
+    const maxNoteEnd = notes.reduce((end, note) => {
+      if (!pattern || note.clip_id !== this.activeClipId) return end;
+      return Math.max(end, patternTick(pattern, note) + (note.length_ticks || STEP_TICKS));
+    }, 0);
+    const clipSteps = Math.ceil((pattern?.length_ticks || maxNoteEnd) / STEP_TICKS);
+    this.totalSteps = Math.max(16, clipSteps || Math.ceil(Number(totalSteps) || 32));
 
-    // Expand pitch bounds cleanly if notes fall outside C3..C5
-    let lo = 48;
-    let hi = 72;
-    for (const n of notes) {
-      if (Number.isFinite(n.pitch)) {
-        if (n.pitch < lo) lo = Math.max(24, n.pitch);
-        if (n.pitch > hi) hi = Math.min(96, n.pitch);
+    const track = this._activeTrack();
+    this.isDrumMap = track?.kind === 'sampler' || track?.voice === 'drums';
+    this.keysW = this.isDrumMap ? 144 : 74;
+    this.padLabels = new Map();
+    const refNames = new Map(audioRefs.map(ref => [ref.id, ref.name || ref.id]));
+    for (const pad of track?.drum_pads || []) {
+      this.padLabels.set(pad.note, refNames.get(pad.audio_ref_id) || pad.name || pad.audio_ref_id);
+    }
+    for (const [pitch, ref] of padAssignments?.get(selectedTrackId) || []) {
+      this.padLabels.set(pitch, refNames.get(ref) || ref);
+    }
+
+    // Include the entire standard drum map and any assigned or recorded pitches.
+    let lo = this.isDrumMap ? 35 : 48;
+    let hi = this.isDrumMap ? 81 : 72;
+    for (const pitch of [...notes.map(n => n.pitch), ...this.padLabels.keys()]) {
+      if (Number.isFinite(pitch)) {
+        lo = Math.min(lo, Math.max(0, pitch));
+        hi = Math.max(hi, Math.min(127, pitch));
       }
     }
     this.minPitch = lo;
@@ -254,8 +302,24 @@ export class ProPianoRoll {
     // Adapt row height smoothly so dense multi-track arrangements shine at both embedded (468px) and full-screen heights
     this.rowH = availH >= 480 ? 20 : availH >= 320 ? 16 : 13;
 
-    const minGridW = Math.max(200, (this.bodyScroll?.clientWidth || 720) - this.keysW);
-    const gridW = Math.min(16000, Math.max(minGridW, this.totalSteps * this.stepW));
+    const viewportW = Math.max(200, (this.bodyScroll?.clientWidth || 720) - this.keysW);
+    const gridW = Math.max(viewportW, this.totalSteps * this.stepW);
+    const wrapRule = studioRule('#roll-canvas-wrap');
+    if (wrapRule) wrapRule.width = gridW + 'px';
+    const gridRule = studioRule('#piano-roll');
+    if (gridRule) {
+      gridRule.position = 'sticky';
+      gridRule.left = this.keysW + 'px';
+    }
+    for (const selector of ['#roll-ruler-row', '#velocity-lane']) {
+      const rule = studioRule(selector);
+      if (rule) rule.gridTemplateColumns = this.keysW + 'px minmax(0, 1fr)';
+    }
+    const keysRule = studioRule('#roll-keys-wrap');
+    if (keysRule) {
+      keysRule.width = this.keysW + 'px';
+      keysRule.flexBasis = this.keysW + 'px';
+    }
     const gridH = numRows * this.rowH;
     const rulerH = this.rulerScroll?.clientHeight || 22;
     const velH = this.velocityScroll?.clientHeight || 78;
@@ -275,18 +339,18 @@ export class ProPianoRoll {
       }
     };
 
-    sizeCanvas(this.rulerCanvas, gridW, rulerH);
+    sizeCanvas(this.rulerCanvas, viewportW, rulerH);
     sizeCanvas(this.keysCanvas, this.keysW, gridH);
-    sizeCanvas(this.gridCanvas, gridW, gridH);
-    sizeCanvas(this.velocityCanvas, gridW, velH);
+    sizeCanvas(this.gridCanvas, viewportW, gridH);
+    sizeCanvas(this.velocityCanvas, viewportW, velH);
   }
 
   scrollToCenterNotes() {
     if (!this.bodyScroll) return;
     const { active } = this._partitionNotes();
-    const pool = active.length ? active : this.notes.map((n) => ({ note: n }));
-    if (!pool.length) return;
+    const pool = active.length ? active : this.isDrumMap ? [] : this.notes.map((n) => ({ note: n }));
     const pitches = pool.map((x) => x.note.pitch).filter((p) => Number.isFinite(p));
+    if (!pitches.length && this.isDrumMap) pitches.push(43);
     if (!pitches.length) return;
     const avg = pitches.reduce((a, b) => a + b, 0) / pitches.length;
     const targetRow = this.maxPitch - avg;
@@ -298,22 +362,30 @@ export class ProPianoRoll {
     if (this._hidden()) return;
     this._drawRuler();
     this._drawKeys();
-    this._drawGrid();
-    this._drawVelocity();
+    const partition = this._partitionNotes();
+    this._drawGrid(partition);
+    this._drawVelocity(partition);
+  }
+
+  _viewport(canvas) {
+    const dpr = Math.min(2, window.devicePixelRatio || 1);
+    const left = this.bodyScroll?.scrollLeft || 0;
+    const width = canvas.width / dpr;
+    return { left, right: left + width, width, dpr };
   }
 
   _drawRuler() {
     const canvas = this.rulerCanvas;
     if (!canvas) return;
-    const dpr = Math.min(2, window.devicePixelRatio || 1);
-    const w = canvas.width / dpr;
+    const { left, right, width: w, dpr } = this._viewport(canvas);
     const h = canvas.height / dpr;
     const ctx = canvas.getContext('2d');
     ctx.save();
     ctx.scale(dpr, dpr);
+    ctx.translate(-left, 0);
 
     ctx.fillStyle = '#0e121c';
-    ctx.fillRect(0, 0, w, h);
+    ctx.fillRect(left, 0, w, h);
 
     // Loop range accent bar at top
     const loopW = this.totalSteps * this.stepW;
@@ -324,14 +396,16 @@ export class ProPianoRoll {
     ctx.fillStyle = grad;
     ctx.fillRect(0, 0, loopW, 3);
 
-    for (let s = 0; s < this.totalSteps; s += 1) {
+    const barWidth = this.stepW * 16;
+    for (let x = Math.floor(left / barWidth) * barWidth; x < loopW && x <= right; x += barWidth) {
+      ctx.fillStyle = 'rgba(255, 255, 255, 0.04)';
+      ctx.fillRect(x, 3, barWidth, h - 3);
+    }
+    for (let s = Math.ceil(left / this.stepW);
+      s < this.totalSteps && s * this.stepW <= right; s += 1) {
       const x = s * this.stepW;
       const isBar = s % 16 === 0;
       const isBeat = s % 4 === 0;
-      if (isBar) {
-        ctx.fillStyle = 'rgba(255, 255, 255, 0.04)';
-        ctx.fillRect(x, 3, this.stepW * 16, h - 3);
-      }
       ctx.strokeStyle = isBar
         ? 'rgba(255, 255, 255, 0.24)'
         : isBeat
@@ -380,10 +454,24 @@ export class ProPianoRoll {
     const now = performance.now();
     const activeTr = this._activeTrack();
     const trColor = activeTr?.color || '#22d3ee';
-    const isDrums = activeTr?.voice === 'drums';
-
     ctx.save();
     ctx.scale(dpr, dpr);
+
+    if (this.isDrumMap) {
+      ctx.font = '600 10px "Cascadia Mono", ui-monospace, monospace';
+      ctx.textAlign = 'left';
+      for (const [idx, pitch] of this.pitches.entries()) {
+        const y = idx * this.rowH;
+        const isLit = (this.activePitches.get(pitch) || 0) > now || this.pressedKeyPitch === pitch;
+        ctx.fillStyle = isLit ? trColor : this.hoverCell?.pitch === pitch ? '#334155' : '#18202d';
+        ctx.fillRect(0, y, w, this.rowH - 1);
+        ctx.fillStyle = isLit ? '#041019' : '#e2e8f0';
+        const label = this.padLabels.get(pitch) || DRUM_LABELS[pitch] || noteLabel(pitch);
+        ctx.fillText(label, 5, y + this.rowH - 4, w - 10);
+      }
+      ctx.restore();
+      return;
+    }
 
     // Base ivory backdrop behind all keys
     const whiteGrad = ctx.createLinearGradient(0, 0, w, 0);
@@ -422,7 +510,7 @@ export class ProPianoRoll {
           ctx.fillRect(0, y + this.rowH - 2, w, 1);
         }
 
-        // Pitch labels on C octaves, tonic D, hover, or drum kit pads
+        // Pitch labels on C octaves, the scale tonic and hovered keys
         const lbl = noteLabel(pitch);
         const keyFontSz = this.rowH <= 14 ? 8.5 : 9.5;
         const textY = y + Math.round(this.rowH * 0.76);
@@ -430,12 +518,12 @@ export class ProPianoRoll {
           ctx.fillStyle = isLit ? '#041019' : '#0f172a';
           ctx.font = `700 ${keyFontSz}px "Cascadia Mono", ui-monospace, monospace`;
           ctx.textAlign = 'right';
-          ctx.fillText(isDrums ? (DRUM_LABELS[semi] || lbl) : lbl, w - 5, textY);
-        } else if (semi === 2 || isHover || (isDrums && DRUM_LABELS[semi])) {
-          ctx.fillStyle = isLit ? '#041019' : semi === 2 ? '#334155' : '#475569';
+          ctx.fillText(lbl, w - 5, textY);
+        } else if (semi === this.rootPitchClass || isHover) {
+          ctx.fillStyle = isLit ? '#041019' : semi === this.rootPitchClass ? '#334155' : '#475569';
           ctx.font = `600 ${Math.max(8, keyFontSz - 1)}px "Cascadia Mono", ui-monospace, monospace`;
           ctx.textAlign = 'right';
-          ctx.fillText(isDrums && DRUM_LABELS[semi] ? DRUM_LABELS[semi] : lbl, w - 5, textY);
+          ctx.fillText(lbl, w - 5, textY);
         }
 
         if (isLit) {
@@ -496,11 +584,11 @@ export class ProPianoRoll {
       ctx.fillStyle = 'rgba(255, 255, 255, 0.08)';
       ctx.fillRect(1, bkY + 1, bkW - 5, 1);
 
-      if (isHover || (isDrums && DRUM_LABELS[semi])) {
+      if (isHover || semi === this.rootPitchClass) {
         ctx.fillStyle = isLit ? '#041019' : '#94a3b8';
         ctx.font = '600 8.5px "Cascadia Mono", ui-monospace, monospace';
         ctx.textAlign = 'left';
-        ctx.fillText(isDrums && DRUM_LABELS[semi] ? DRUM_LABELS[semi] : noteLabel(pitch), 4, y + this.rowH - 6);
+        ctx.fillText(noteLabel(pitch), 4, y + this.rowH - 6);
       }
 
       if (isLit) {
@@ -515,11 +603,10 @@ export class ProPianoRoll {
     ctx.restore();
   }
 
-  _drawGrid() {
+  _drawGrid(partition = this._partitionNotes()) {
     const canvas = this.gridCanvas;
     if (!canvas) return;
-    const dpr = Math.min(2, window.devicePixelRatio || 1);
-    const w = canvas.width / dpr;
+    const { left, right, width: w, dpr } = this._viewport(canvas);
     const h = canvas.height / dpr;
     const ctx = canvas.getContext('2d');
     const pitches = this.pitches;
@@ -528,27 +615,26 @@ export class ProPianoRoll {
 
     ctx.save();
     ctx.scale(dpr, dpr);
+    ctx.translate(-left, 0);
 
-    // 1. Pitch row lanes (black-key recessed lanes + D-minor scale guidance)
+    // Pitch row lanes highlight the tonic and every in-scale pitch, including black keys.
     for (let idx = 0; idx < pitches.length; idx += 1) {
       const pitch = pitches[idx];
       const semi = pitch % 12;
       const y = idx * this.rowH;
-      if (BLACK_SEMITONES.has(semi)) {
-        ctx.fillStyle = '#090c12';
-      } else if (semi === 2) {
-        // Tonic D subtle tint
-        ctx.fillStyle = '#111827';
-      } else if (D_MINOR_SCALE.has(semi)) {
-        ctx.fillStyle = '#0e131e';
+      if (!this.isDrumMap && semi === this.rootPitchClass) {
+        ctx.fillStyle = '#18263a';
+      } else if (!this.isDrumMap && this.scalePitchClasses.has(semi)) {
+        ctx.fillStyle = BLACK_SEMITONES.has(semi) ? '#111a29' : '#121d2c';
       } else {
-        ctx.fillStyle = '#0b0f18';
+        ctx.fillStyle = BLACK_SEMITONES.has(semi) ? '#090c12' : '#0b0f18';
       }
-      ctx.fillRect(0, y, w, this.rowH);
+      ctx.fillRect(left, y, w, this.rowH);
     }
 
     // 2. Alternating bar shading (every 16 steps = 1 bar)
-    for (let bar = 0; bar * 16 < this.totalSteps; bar += 1) {
+    for (let bar = Math.floor(left / (16 * this.stepW));
+      bar * 16 < this.totalSteps && bar * 16 * this.stepW <= right; bar += 1) {
       if (bar % 2 === 1) {
         ctx.fillStyle = 'rgba(255, 255, 255, 0.022)';
         ctx.fillRect(bar * 16 * this.stepW, 0, 16 * this.stepW, h);
@@ -562,13 +648,15 @@ export class ProPianoRoll {
       const isOctaveLine = pitch !== undefined && pitch % 12 === 11;
       ctx.strokeStyle = isOctaveLine ? 'rgba(255, 255, 255, 0.12)' : 'rgba(255, 255, 255, 0.04)';
       ctx.beginPath();
-      ctx.moveTo(0, y);
-      ctx.lineTo(w, y);
+      ctx.moveTo(left, y);
+      ctx.lineTo(right, y);
       ctx.stroke();
     }
 
     // Accumulate integer ticks so triplets always meet the beat.
-    for (let tick = 0; tick <= this.totalSteps * STEP_TICKS; tick += this.gridTicks) {
+    const firstTick = Math.ceil(left * STEP_TICKS / this.stepW / this.gridTicks) * this.gridTicks;
+    const lastTick = Math.min(this.totalSteps * STEP_TICKS, right * STEP_TICKS / this.stepW);
+    for (let tick = firstTick; tick <= lastTick; tick += this.gridTicks) {
       const s = tick / STEP_TICKS;
       const x = s * this.stepW + 0.5;
       const isBar = s % 16 === 0;
@@ -584,7 +672,7 @@ export class ProPianoRoll {
       ctx.stroke();
     }
 
-    const { active, ghost } = this._partitionNotes();
+    const { active, ghost } = partition;
 
     // Overlay the other patterns in clip-local coordinates.
     if (this.showGhostNotes) {
@@ -594,6 +682,7 @@ export class ProPianoRoll {
         const x = item.step * this.stepW + 1;
         const y = row * this.rowH + 2;
         const nw = Math.max(6, item.lenSteps * this.stepW - 2);
+        if (x + nw < left || x > right) continue;
         const nh = Math.max(6, this.rowH - 4);
         const col = item.track.color || '#64748b';
         ctx.fillStyle = rgba(col, 0.24);
@@ -610,7 +699,7 @@ export class ProPianoRoll {
       const row = this.maxPitch - this.hoverCell.pitch;
       if (row >= 0 && row < pitches.length) {
         ctx.fillStyle = rgba(activeColor, 0.12);
-        ctx.fillRect(0, row * this.rowH, w, this.rowH);
+        ctx.fillRect(left, row * this.rowH, w, this.rowH);
         ctx.strokeStyle = rgba(activeColor, 0.45);
         ctx.lineWidth = 1;
         roundRectPath(ctx, this.hoverCell.step * this.stepW + 1.5, row * this.rowH + 1.5, this.stepW * this.gridTicks / STEP_TICKS - 3, this.rowH - 3, 4);
@@ -634,6 +723,7 @@ export class ProPianoRoll {
       const x = (item.step + (move?.dt || 0) / STEP_TICKS) * this.stepW + 1.5;
       const y = row * this.rowH + 2;
       const nw = Math.max(8, lenSteps * this.stepW - 3);
+      if (x + nw < left || x > right) continue;
       const nh = this.rowH - 4;
       const col = item.track.color || activeColor;
       const isHit = this.playheadStep >= item.step && this.playheadStep < item.step + lenSteps;
@@ -666,7 +756,7 @@ export class ProPianoRoll {
       if (nw >= 24 && nh >= 10) {
         ctx.fillStyle = '#040b14';
         ctx.font = `700 ${nh <= 11 ? 8 : 9}px "Cascadia Mono", ui-monospace, monospace`;
-        ctx.fillText(noteLabel(pitch), x + 4, y + nh - 4);
+        ctx.fillText(this.isDrumMap ? (this.padLabels.get(pitch) || DRUM_LABELS[pitch] || noteLabel(pitch)) : noteLabel(pitch), x + 4, y + nh - 4, nw - 8);
       }
 
       // Subtle resize grip tick on right edge
@@ -711,11 +801,10 @@ export class ProPianoRoll {
     ctx.restore();
   }
 
-  _drawVelocity() {
+  _drawVelocity(partition = this._partitionNotes()) {
     const canvas = this.velocityCanvas;
     if (!canvas) return;
-    const dpr = Math.min(2, window.devicePixelRatio || 1);
-    const w = canvas.width / dpr;
+    const { left, right, width: w, dpr } = this._viewport(canvas);
     const h = canvas.height / dpr;
     const ctx = canvas.getContext('2d');
     const activeTr = this._activeTrack();
@@ -723,9 +812,10 @@ export class ProPianoRoll {
 
     ctx.save();
     ctx.scale(dpr, dpr);
+    ctx.translate(-left, 0);
 
     ctx.fillStyle = '#080b11';
-    ctx.fillRect(0, 0, w, h);
+    ctx.fillRect(left, 0, w, h);
 
     // Subtle horizontal velocity reference lines (100%, 50%, 25%)
     const padTop = 10;
@@ -736,13 +826,14 @@ export class ProPianoRoll {
     for (const frac of [0, 0.5, 1]) {
       const y = Math.round(padTop + usableH * (1 - frac)) + 0.5;
       ctx.beginPath();
-      ctx.moveTo(0, y);
-      ctx.lineTo(w, y);
+      ctx.moveTo(left, y);
+      ctx.lineTo(right, y);
       ctx.stroke();
     }
 
     // Beat / Bar vertical lines synchronized with grid
-    for (let s = 0; s <= this.totalSteps; s += 4) {
+    for (let s = Math.ceil(left / (4 * this.stepW)) * 4;
+      s <= this.totalSteps && s * this.stepW <= right; s += 4) {
       const x = s * this.stepW + 0.5;
       ctx.strokeStyle = s % 16 === 0 ? 'rgba(255, 255, 255, 0.13)' : 'rgba(255, 255, 255, 0.045)';
       ctx.beginPath();
@@ -751,13 +842,14 @@ export class ProPianoRoll {
       ctx.stroke();
     }
 
-    const { active, ghost } = this._partitionNotes();
+    const { active, ghost } = partition;
 
     // Subtle ghost velocity ticks
     if (this.showGhostNotes) {
       for (const item of ghost) {
         const vel = Math.max(1, Math.min(127, item.note.velocity ?? 90));
         const x = item.step * this.stepW + this.stepW * 0.5;
+        if (x < left - 2 || x > right + 2) continue;
         const topY = padTop + usableH * (1 - vel / 127);
         ctx.strokeStyle = rgba(item.track.color || '#64748b', 0.22);
         ctx.lineWidth = 1.5;
@@ -775,6 +867,7 @@ export class ProPianoRoll {
         : Math.max(1, Math.min(127, item.note.velocity ?? 96));
       const frac = vel / 127;
       const x = item.step * this.stepW + this.stepW * 0.45;
+      if (x < left - 4 || x > right + 4) continue;
       const topY = padTop + usableH * (1 - frac);
       const isHit = this.playheadStep >= item.step && this.playheadStep < item.step + item.lenSteps;
 
@@ -829,17 +922,13 @@ export class ProPianoRoll {
   }
 
   _wireInteractions() {
-    // Sync horizontal scroll across ruler, grid body, and velocity lane
-    this.bodyScroll?.addEventListener('scroll', () => {
-      const sl = this.bodyScroll.scrollLeft;
-      if (this.rulerScroll) this.rulerScroll.scrollLeft = sl;
-      if (this.velocityScroll) this.velocityScroll.scrollLeft = sl;
-    });
+    // All three canvases paint the same horizontal viewport.
+    this.bodyScroll?.addEventListener('scroll', () => this.draw());
 
     // Ruler click -> seek playhead
     this.rulerCanvas?.addEventListener('pointerdown', (e) => {
       const rect = this.rulerCanvas.getBoundingClientRect();
-      const x = e.clientX - rect.left;
+      const x = e.clientX - rect.left + (this.bodyScroll?.scrollLeft || 0);
       const step = this._gridStep(x);
       this.onSeekStep?.(step + (this.originTick || 0) / STEP_TICKS);
     });
@@ -882,7 +971,7 @@ export class ProPianoRoll {
     // Piano Roll Canvas interactions (add / remove / resize duration)
     this.gridCanvas?.addEventListener('pointermove', (e) => {
       const rect = this.gridCanvas.getBoundingClientRect();
-      const x = e.clientX - rect.left;
+      const x = e.clientX - rect.left + (this.bodyScroll?.scrollLeft || 0);
       const y = e.clientY - rect.top;
 
       if (this._marquee) {
@@ -914,7 +1003,7 @@ export class ProPianoRoll {
       if (this._resizing) {
         const unit = this.gridTicks / STEP_TICKS;
         const deltaSteps = Math.round((x - this._resizing.startX) / this.stepW / unit) * unit;
-        this._resizing.previewSteps = Math.max(unit, Math.min(32, this._resizing.origSteps + deltaSteps));
+        this._resizing.previewSteps = Math.max(unit, Math.min(this.totalSteps - this._resizing.step, this._resizing.origSteps + deltaSteps));
         this.draw();
         return;
       }
@@ -944,7 +1033,7 @@ export class ProPianoRoll {
     this.gridCanvas?.addEventListener('pointerdown', (e) => {
       if (e.button !== 0) return;
       const rect = this.gridCanvas.getBoundingClientRect();
-      const x = e.clientX - rect.left;
+      const x = e.clientX - rect.left + (this.bodyScroll?.scrollLeft || 0);
       const y = e.clientY - rect.top;
       const hit = this._hitTestActiveNote(x, y);
       this.hoverCell = null;
@@ -964,6 +1053,7 @@ export class ProPianoRoll {
         this._resizing = {
           note: hit.item.note,
           startX: x,
+          step: hit.item.step,
           origSteps: hit.item.lenSteps,
           previewSteps: hit.item.lenSteps,
         };
@@ -1035,7 +1125,7 @@ export class ProPianoRoll {
     // Velocity Stem Lane interactive editing
     const pickVelocityTarget = (e) => {
       const rect = this.velocityCanvas.getBoundingClientRect();
-      const x = e.clientX - rect.left;
+      const x = e.clientX - rect.left + (this.bodyScroll?.scrollLeft || 0);
       const y = e.clientY - rect.top;
       const padTop = 10;
       const padBot = 8;

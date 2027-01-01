@@ -19,7 +19,7 @@ TOOLS = {"project_list", "project_create", "project_read", "project_edit", "clip
          "midi_render", "pack_list", "pack_set", "pack_update_plan", "ace_flash_plan", "sfx_generate", "fx_chain_set",
          "backend_status", "backend_install", "backend_remove", "overtone_enhance", "ace_flash_render",
          "groova_render", "chord_progression_generate", "audio_meter", "media_analyze", "producer_session",
-         "sample_prep", "stem_split", "audio_import_chunk", "track_action", "midi_transform",
+         "sample_prep", "stem_split", "audio_import_chunk", "track_action", "midi_transform", "audio_elastic",
          "automation_set", "arrangement_plan", "arrangement_apply", "arrangement_render", "audio_read"}
 
 
@@ -74,21 +74,22 @@ class BackendTests(unittest.TestCase):
         assert set(m) <= ALLOWED
         assert {t["name"] for t in m["tools"]} == TOOLS
 
-        def objs(s):
+        def objs(s, *, allow_open=False):
             assert "exclusiveMinimum" not in s, "exclusiveMinimum is not in Rocko host JSON schema subset"
             assert not isinstance(s.get("type"), list), "union type arrays are not in Rocko host JSON schema subset"
             if s.get("type") == "object":
-                assert s.get("additionalProperties") is False
+                if not allow_open:
+                    assert s.get("additionalProperties") is False
                 assert len(s.get("properties", {})) <= 32
             for v in s.get("properties", {}).values():
-                objs(v)
+                objs(v, allow_open=allow_open)
             if "items" in s:
-                objs(s["items"])
+                objs(s["items"], allow_open=allow_open)
         for t in m["tools"]:
             assert set(t) == {"name", "description", "handler", "input_schema", "output_schema", "permissions"}
             assert 1 <= len(t["description"]) <= 300, f"{t['name']} description exceeds 300-char host limit"
-            objs(t["input_schema"])
-            objs(t["output_schema"])
+            objs(t["input_schema"], allow_open=False)
+            objs(t["output_schema"], allow_open=True)
 
 
     def test_reload_and_watermark(self):

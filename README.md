@@ -9,7 +9,7 @@
 
   <p>
     <a href="https://github.com/aivrar/rocko-daw/releases/latest"><img src="https://img.shields.io/github/v/release/aivrar/rocko-daw?style=flat-square&color=3159ff" alt="Latest Release" /></a>
-    <a href="https://github.com/aivrar/AgentRocko"><img src="https://img.shields.io/badge/Agent%20Rocko-App%20v1.5-3159ff?style=flat-square" alt="Agent Rocko App" /></a>
+    <a href="https://github.com/aivrar/AgentRocko"><img src="https://img.shields.io/badge/Agent%20Rocko-App%20v1.6-3159ff?style=flat-square" alt="Agent Rocko App" /></a>
     <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-22c55e?style=flat-square" alt="MIT License" /></a>
     <a href="https://github.com/aivrar/rocko-daw/wiki"><img src="https://img.shields.io/badge/docs-Wiki-0ea5e9?style=flat-square" alt="App Wiki" /></a>
   </p>
@@ -19,12 +19,19 @@
     <a href="https://agentrocko.com/"><strong>Website</strong></a> ·
     <a href="https://agentrocko.com/manual/"><strong>User Manual</strong></a> ·
     <a href="https://github.com/aivrar/rocko-daw/wiki"><strong>App Wiki</strong></a> ·
-    <a href="https://github.com/aivrar/rocko-daw/releases"><strong>Releases (<code>v0.4.2</code>)</strong></a> ·
+    <a href="https://github.com/aivrar/rocko-daw/releases"><strong>Releases (<code>v1.6.0</code>)</strong></a> ·
     <a href="https://agentrocko.com/projects/#rocko-apps"><strong>All 12 Rocko Apps</strong></a>
   </p>
 </div>
 
 ---
+
+## What's New in `v1.6.0` (Wave 1 — Truth, Elastic Audio, TimeMap, Mastering & Pro Precision)
+
+- **Rubber Band R3 Elastic Audio & Windowed-Sinc SRC (`audio_elastic`, `src/elastic.py`):** Tempo-independent pitch shifting, time stretching, formant preservation, multi-marker warp (`--timemap`), transient detection, beat slicing to Sampler, downbeat alignment, and 32-tap Blackman-Harris sinc resampling (`-116 dBc` stopband imaging vs. `-21 dBc` linear).
+- **Full Musical Time & MIDI Expression (`src/timemap.py`, `src/midi_io.py`):** Float BPM, step/linear tempo ramps, arbitrary meters (`4/4, 3/4, 6/8, 5/4, 7/8, 12/8`), full CC / Pitch-Bend / Aftertouch / FIFO overlapping-note SMF round-trip, and dynamic 9-scale / 128+ bar Piano Roll (`ui/piano_roll.js`).
+- **Authoritative Mixdown & Mastering (`src/arrangement_render.py`, `src/bounce.py`, `src/audio_meter.py`):** Per-track FluidSynth rendering directly inside `arrangement_render`, Sampler pad gain/pan/choke parity, 4× oversampled 5 ms lookahead true-peak limiter + TPDF dither, 24-bit FLAC & 32-bit float WAV export, 24-bit browser audio import, mutually exclusive pre-master stem exports (`≤ −90 dBFS` null-sum), and 4 GiB streaming LUFS/LRA/dBTP metering.
+- **Genre & Audio Guardrails (`src/producer.py`, `src/sample_prep.py`, `src/backends.py`):** Fixed bass synth octave-tuning (`≤ 1.03 cents` across all 12 keys), removed silent Berlin-techno genre fallback, 12-slot FX racks, 8 UI mixer sends, stereo ping-pong live dub delay, and ACE-Step `cfg_scale` / `key` / `time_signature` / `repaint` / `cover` / `lego` support.
 
 ## What's New in `v0.4.2`
 
@@ -40,7 +47,7 @@
 
 ## What It Does
 
-**Rocko DAW** (`v0.4.2`) turns [**Agent Rocko**](https://github.com/aivrar/AgentRocko) into a collaborative, AI-native multi-track music workstation inside Canvas:
+**Rocko DAW** (`v1.6.0`) turns [**Agent Rocko**](https://github.com/aivrar/AgentRocko) into a collaborative, AI-native multi-track music workstation inside Canvas (`35` typed tools, pure-stdlib MIT core, modular optional off-`C:` engines):
 
 - **Live Multi-Track Sequencer & Piano Roll:** Interactive 16th-note grid, starter grooves, real-time Web Audio synth playback, track mixer (mute/solo/volume), and project history persisted in isolated SQLite.
 - **Pure-Python MIDI & FluidSynth WAV Rendering:** Import/export standard `.mid` files and render stereo WAV mixes cleanly without external DAW bloat.
@@ -55,9 +62,9 @@
 2. Open **Apps → Discover**, search `rocko-daw` (or `topic:agent-rocko-app`), and click **Install**.
 3. Click **Open in Canvas** → **Starter Groove** → **Play**.
 
-## Agent Tools Exposed
+## Agent Tools Exposed (35 Tools)
 
-`project_list`, `project_create`, `project_read`, `project_edit`, `midi_import`, `midi_export`, `midi_render`, `pack_list`, `pack_set`, `pack_update_plan`, `ace_flash_plan`, `sfx_generate`, `fx_chain_set`, `backend_status`, `backend_install`, `backend_remove`, `overtone_enhance`, `ace_flash_render` (optimistic revision checks via `expected_revision` and idempotent `request_id`).
+See [`docs/SKILL.md`](docs/SKILL.md) for the complete 35-tool specification (`project_*`, `track_action`, `clip_action`, `midi_*`, `fx_chain_set`, `automation_set`, `sample_prep`, `audio_elastic`, `stem_split`, `audio_import_chunk`, `audio_read`, `audio_meter`, `media_analyze`, `chord_progression_generate`, `producer_session`, `arrangement_plan`, `arrangement_apply`, `arrangement_render`, `backend_*`, `pack_*`, `sfx_generate`, `overtone_enhance`, `ace_flash_*`, `groova_render`).
 
 ---
 

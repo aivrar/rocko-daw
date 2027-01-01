@@ -127,7 +127,8 @@ function appHarness(invoke) {
     Option: class { constructor(text, value) { this.text = text; this.value = value; } },
     patternTick, formatBarBeatTick, STEP_TICKS, TICKS_PER_BAR: 1920,
     document, window, requestAnimationFrame(fn) { window.frame = fn; }, connect: () => ({ invoke }),
-    MasterScopeVisualizer: stub, LedMeterState, ProPianoRoll: stub,
+    MasterScopeVisualizer: stub, LedMeterState,
+    ProPianoRoll: class { setScale(root, scale) { this.scale = [root, scale]; } },
     ArrangementTimeline: class { constructor(canvas, scroll, callbacks) { Object.assign(this, callbacks); } },
     wireLabs: () => ({ setLastWav() {}, clearLastWav() {}, updateRack() {} }), Blob, atob, setTimeout, clearTimeout,
   };
@@ -199,6 +200,8 @@ function audioHarness() {
     createGain: () => node({ gain: param() }),
     createBiquadFilter: () => node({ frequency: param(), Q: param(), gain: param() }),
     createAnalyser: () => node(),
+    createChannelSplitter: () => node(),
+    createChannelMerger: () => node(),
     createBufferSource: () => node({
       start(when, offset, duration) { starts.push({ when, offset, duration, buffer: this.buffer }); },
       stop() {},
@@ -813,13 +816,12 @@ test('primary mix export polls the job and downloads raw FLAC pages in order', a
   get('arr-render-depth').value = '24';
   get('arr-render-fmt').value = 'flac';
   get('arr-render-fmt').change();
-  assert.equal(get('arr-depth-24').disabled, true);
-  assert.equal(get('arr-render-depth').value, '16');
-  get('arr-render-depth').value = '24'; // A stale form state must still export valid FLAC.
+  assert.equal(get('arr-depth-24').disabled, false);
+  assert.equal(get('arr-render-depth').value, '24');
   get('arr-render-start').value = '7';
   await get('btn-render').click();
   assert.equal(calls[0].args.master_gain, 0.63);
-  assert.equal(calls[0].args.bit_depth, 16);
+  assert.equal(calls[0].args.bit_depth, 24);
   get('arr-render-fmt').value = 'wav';
   get('arr-render-fmt').change();
   assert.equal(get('arr-depth-24').disabled, false);
@@ -1024,13 +1026,34 @@ function graphHarness() {
   const ctx = engine.ctx;
   const node = extra => ({
     outputs: new Set(),
-    connect(dest, channel = 0) { this.outputs.add(dest); dest.channel = channel; return dest; },
-    disconnect(dest) { if (dest) this.outputs.delete(dest); else this.outputs.clear(); },
+    links: [],
+    connect(dest, channel = 0, input = 0) {
+      this.outputs.add(dest);
+      this.links.push({ dest, channel, input });
+      dest.channel = channel;
+      return dest;
+    },
+    disconnect(dest) {
+      if (dest) {
+        this.outputs.delete(dest);
+        this.links = this.links.filter(link => link.dest !== dest);
+      } else {
+        this.outputs.clear();
+        this.links = [];
+      }
+    },
     ...extra,
   });
   const createGain = ctx.createGain;
   ctx.createGain = () => node({ gain: createGain().gain });
   ctx.createChannelSplitter = () => node();
+  ctx.createChannelMerger = () => node();
+  ctx.createDelay = max => node({ max, delayTime: { setTargetAtTime(v) { this.value = v; } } });
+  const createBiquadFilter = ctx.createBiquadFilter;
+  ctx.createBiquadFilter = () => {
+    const { frequency, Q, gain } = createBiquadFilter();
+    return node({ frequency, Q, gain });
+  };
   ctx.createAnalyser = () => node({
     getFloatTimeDomainData(out) { out.fill(this.channel ? 0.25 : 0); },
     getByteFrequencyData(out) { out.fill(88); },
@@ -1089,7 +1112,11 @@ test('strip meter reads split PCM, FFT attaches lazily and switches EQ sides cle
   const { engine, ctx } = graphHarness();
   engine.setTrackRacks([{ id: 't', fx_chain: [{ type: 'eq3' }] }]);
   engine.trackOutput(ctx, 't');
-  assert.deepEqual(engine.getTrackMeter('t'), { l: 0, r: 0.6 });
+  const meter = engine.getTrackMeter('t');
+  assert.equal(meter.l, 0);
+  assert.ok(Math.abs(meter.r - (20 * Math.log10(0.25) + 60) / 60) < 1e-12);
+  assert.equal(meter.peakLinear, 0.25);
+  assert.equal(meter.peakDbfs, 20 * Math.log10(0.25));
   assert.equal(engine._fftTap, null);
   const bins = new Uint8Array(512);
   assert.ok(engine.getTrackFftSpectrum('t', bins, 'pre'));
@@ -1104,7 +1131,7 @@ test('strip meter reads split PCM, FFT attaches lazily and switches EQ sides cle
   assert.equal(engine._fftTap, null);
   const simple = audioHarness().engine;
   simple.trackOutput(simple.ctx, 't');
-  assert.deepEqual(simple.getTrackMeter('t'), { l: 0, r: 0 });
+  assert.deepEqual(simple.getTrackMeter('t'), { l: 0, r: 0, peakLinear: 0, peakDbfs: -Infinity, rmsLinear: 0 });
   assert.equal(simple.getTrackFftSpectrum('t', bins), false);
 });
 
@@ -1295,15 +1322,19 @@ function canvasFixture(t) {
     else globalThis.window = old;
   });
   const strokes = [];
+  const fills = [];
+  const labels = [];
   let path;
   const ctx = {
-    setTransform() {}, save() {}, restore() {}, scale() {}, fillRect() {}, strokeRect() {},
+    setTransform() {}, save() {}, restore() {}, scale() {}, translate() {}, strokeRect() {},
+    fillRect(x, y, w, h) { fills.push({ x, y, w, h, color: this.fillStyle }); },
     beginPath() { path = []; }, lineTo(x, y) { path.push([x, y]); }, moveTo(x, y) { path.push([x, y]); },
     stroke() { strokes.push({ color: this.strokeStyle, path }); },
     createLinearGradient: () => ({ addColorStop() {} }),
-    closePath() {}, fill() {}, rect() {}, arc() {}, clip() {}, fillText() {}, setLineDash() {},
+    closePath() {}, fill() {}, rect() {}, arc() {}, arcTo() {}, clip() {},
+    fillText(label) { labels.push(label); }, setLineDash() {},
   };
-  return { ctx, strokes, canvas: {
+  return { ctx, strokes, fills, labels, canvas: {
     addEventListener() {}, style: {}, getContext: () => ctx,
     getBoundingClientRect: () => ({ width: 320, height: 96 }),
   } };
@@ -1719,4 +1750,238 @@ test('v1.4.0 unambiguous time formatting, 3-hour overview zoom, and drag playhea
   assert.ok(scrubbed.at(-1) > scrubbed[0]);
   assert.equal(sought.length, 1);
   assert.equal(sought[0], scrubbed.at(-1));
+});
+
+
+test('piano roll renders dynamic scale lanes and a bounded viewport across 128 bars', t => {
+  const { canvas, fills, labels, strokes } = canvasFixture(t);
+  const body = { scrollLeft: 0, clientWidth: 600, clientHeight: 320, addEventListener(type, fn) { this[type] = fn; } };
+  let inserted;
+  canvas.addEventListener = (type, fn) => { canvas[type] = fn; };
+  canvas.getBoundingClientRect = () => ({ left: 0, top: 0 });
+  const roll = new ProPianoRoll({
+    bodyScroll: body, gridCanvas: canvas, onToggleNote: (pitch, step) => { inserted = [pitch, step]; },
+  });
+  const length = 128 * 16 * STEP_TICKS;
+  const lastStep = 127 * 16;
+  roll.setData({
+    tracks: [{ id: 't' }], selectedTrackId: 't',
+    clips: [{ id: 'c', track_id: 't', length_ticks: length }],
+    notes: [
+      { id: 'first', clip_id: 'c', pitch: 60, start_tick: 0, length_ticks: 240 },
+      { id: 'last', clip_id: 'c', pitch: 66, start_tick: lastStep * STEP_TICKS, length_ticks: 240 },
+    ],
+  });
+  assert.equal(roll.totalSteps, 2048);
+  assert.equal(canvas.width, body.clientWidth - roll.keysW);
+  assert.ok(labels.includes('C4'));
+  assert.ok(!labels.includes('F#4'));
+  const lane = pitch => fills.find(f => f.y === (roll.maxPitch - pitch) * roll.rowH && f.h === roll.rowH)?.color;
+  const oldFSharp = lane(66);
+  fills.length = 0;
+  roll.setScale('F', 'phrygian');
+  assert.deepEqual([...roll.scalePitchClasses].sort((a, b) => a - b), [0, 1, 3, 5, 6, 8, 10]);
+  assert.notEqual(lane(66), oldFSharp);
+  assert.equal(lane(65), '#18263a');
+  labels.length = strokes.length = 0;
+  body.scrollLeft = lastStep * roll.stepW - 20;
+  body.scroll();
+  assert.ok(labels.includes('F#4'));
+  assert.ok(!labels.includes('C4'));
+  assert.ok(strokes.length < 100, 'render only visible grid ticks and notes');
+  assert.equal(roll._hitTestActiveNote(lastStep * roll.stepW + 4, (roll.maxPitch - 66) * roll.rowH + 4).item.note.id, 'last');
+  // Check a click beyond bar 16 still inserts at clip-local time.
+  const clickStep = lastStep + 4;
+  canvas.pointerdown({
+    button: 0, clientX: clickStep * roll.stepW - body.scrollLeft + 2,
+    clientY: (roll.maxPitch - 60) * roll.rowH + 2,
+  });
+  assert.deepEqual(inserted, [60, clickStep]);
+
+  roll.setData({
+    tracks: [{ id: 't' }], selectedTrackId: 't', clips: [{ id: 'c', track_id: 't' }],
+    notes: [{ id: 'n', clip_id: 'c', pitch: 60, start_tick: length - 120, length_ticks: 120 }],
+  });
+  assert.equal(roll.totalSteps, 2048);
+});
+
+test('sampler roll labels absolute GM notes and assigned sample names', t => {
+  const { canvas, labels } = canvasFixture(t);
+  const roll = new ProPianoRoll({ keysCanvas: canvas });
+  roll.setData({
+    tracks: [{ id: 'rack', kind: 'sampler', drum_pads: [{ note: 36, audio_ref_id: 'a' }] }],
+    selectedTrackId: 'rack', clips: [], notes: [], audioRefs: [{ id: 'a', name: 'Deep kick.wav' }],
+  });
+  assert.ok(labels.includes('Deep kick.wav'));
+  for (const name of ['Rim', 'Snare', 'Clap', 'Closed Hat', 'Open Hat', 'Crash', 'Ride']) assert.ok(labels.includes(name));
+  assert.ok(roll.minPitch <= 36 && roll.maxPitch >= 51);
+});
+
+test('scale dropdowns update the roll and common mode controls', () => {
+  const { run, get } = appHarness(() => {});
+  get('arr-root').value = 'Eb';
+  get('arr-scale').value = 'lydian';
+  get('arr-scale').change();
+  assert.equal(run('pianoRoll.scale.join()'), 'Eb,lydian');
+  assert.equal(get('prod-root').value, 'Eb');
+  assert.equal(get('prod-scale').value, 'lydian');
+  get('roll-scale').value = 'harmonic_minor';
+  get('roll-scale').change();
+  assert.equal(run('pianoRoll.scale.join()'), 'Eb,harmonic_minor');
+  assert.equal(get('arr-scale').value, 'lydian');
+  const html = source('index.html');
+  for (const id of ['roll-scale', 'prod-scale', 'arr-scale']) {
+    const select = html.match(new RegExp('<select[^>]*id="' + id + '"[^>]*>([\\s\\S]*?)</select>'))[1];
+    const modes = ['major', 'minor', 'dorian', 'phrygian', 'lydian', 'mixolydian'];
+    if (id === 'roll-scale') modes.push('harmonic_minor', 'pentatonic_minor', 'pentatonic_major');
+    for (const mode of modes) assert.ok(select.includes('value="' + mode + '"'));
+  }
+  const roots = html.match(/<select[^>]*id="arr-root"[^>]*>([\s\S]*?)<\/select>/)[1];
+  assert.deepEqual([...roots.matchAll(/value="([^"]+)"/g)].map(match => match[1]),
+    ['C', 'C#', 'D', 'Eb', 'E', 'F', 'F#', 'G', 'Ab', 'A', 'Bb', 'B']);
+});
+
+test('dub delay splits and merges left and right independently at 20 BPM', () => {
+  const { engine, ctx } = graphHarness();
+  engine.setTrackRacks([{ id: 't' }]);
+  engine.trackOutput(ctx, 't');
+  engine.setBpm(20);
+  const strip = engine.trackStrips.get('t');
+  engine._ensureStripDelay(strip);
+  const { delaySend, delaySplitter, delayMerger, delayNodeL, delayNodeR,
+    delayDampL, delayDampR, delayFbL, delayFbR } = strip;
+  assert.equal(delayNodeL.max, 3);
+  assert.equal(delayNodeR.max, 3);
+  assert.equal(delayNodeL.delayTime.value, 2.25);
+  assert.equal(delayNodeR.delayTime.value, 1.5);
+  assert.deepEqual([...delaySend.outputs], [delaySplitter]);
+  assert.deepEqual(delaySplitter.links.map(({ dest, channel }) => [dest, channel]), [[delayNodeL, 0], [delayNodeR, 1]]);
+  assert.deepEqual([...delayNodeL.outputs], [delayDampL]);
+  assert.deepEqual([...delayNodeR.outputs], [delayDampR]);
+  assert.deepEqual([...delayDampL.outputs], [delayMerger, delayFbL]);
+  assert.deepEqual([...delayDampR.outputs], [delayMerger, delayFbR]);
+  assert.equal(delayDampL.links.find(link => link.dest === delayMerger).input, 0);
+  assert.equal(delayDampR.links.find(link => link.dest === delayMerger).input, 1);
+  assert.deepEqual([...delayFbL.outputs], [delayNodeR]);
+  assert.deepEqual([...delayFbR.outputs], [delayNodeL]);
+  assert.deepEqual([...delayMerger.outputs], [strip.autoGain]);
+  engine.setBpm(120);
+  assert.equal(delayNodeL.delayTime.value, 0.375);
+  engine.setBpm(20);
+  assert.equal(delayNodeL.delayTime.value, 2.25);
+});
+
+test('live peak meter maps -60 to 0 dBFS and reports uninflated raw levels', () => {
+  const engine = new DawAudioEngine();
+  engine.analyserL = { getFloatTimeDomainData: buf => buf.fill(0.03125) };
+  engine.analyserR = { getFloatTimeDomainData: buf => { buf.fill(0); buf[0] = -0.5; } };
+  const meter = engine.getMasterMeter();
+  const db = 20 * Math.log10(0.5);
+  assert.equal(meter.peakLinear, 0.5);
+  assert.equal(meter.peakDbfs, db);
+  assert.equal(meter.r, (db + 60) / 60);
+  assert.equal(meter.l, (20 * Math.log10(0.03125) + 60) / 60);
+  assert.ok(meter.rmsLinear < meter.peakLinear);
+  engine.analyserL = engine.analyserR = { getFloatTimeDomainData: buf => buf.fill(0) };
+  assert.deepEqual(engine.getMasterMeter(), { l: 0, r: 0, peakLinear: 0, peakDbfs: -Infinity, rmsLinear: 0 });
+});
+
+test('read-only actions preserve undo and redo, with a 100-edit history', async () => {
+  const { run } = appHarness(() => ({}));
+  run('for (let i = 0; i < 105; i++) pushUndoSnapshot({ i }); redoStack.push(cloneSnapshot())');
+  for (const [tool, args] of [
+    ['producer_session', { action: 'plan' }], ['producer_session', { action: 'audition' }],
+    ['media_analyze', { save: false }], ['audio_meter', {}],
+  ]) {
+    await run(`api('${tool}', { project_id: 'p', ...${JSON.stringify(args)} })`);
+  }
+  assert.equal(run('undoStack.length'), 100);
+  assert.equal(run('undoStack[0].i'), 5);
+  assert.equal(run('redoStack.length'), 1);
+});
+
+test('browser WAV import retains signed 24-bit stereo samples', () => {
+  const { run } = appHarness(() => {});
+  const bytes = run(`encodeStereoWavPcm24({
+    sampleRate: 48000, length: 3, numberOfChannels: 2,
+    getChannelData(ch) { return ch ? Float32Array.of(1, -1, 0.00000011920928955078125) : Float32Array.of(-1, 0.5, -0.00000011920928955078125); }
+  })`);
+  const view = new DataView(Uint8Array.from(bytes).buffer);
+  assert.equal(view.getUint16(32, true), 6);
+  assert.equal(view.getUint16(34, true), 24);
+  assert.equal(view.getUint32(28, true), 48000 * 6);
+  assert.equal(view.getUint32(40, true), 18);
+  assert.deepEqual(Array.from(bytes.slice(44)), [
+    0, 0, 128, 255, 255, 127, 0, 0, 64, 0, 0, 128, 255, 255, 255, 1, 0, 0,
+  ]);
+});
+
+
+test('project load initializes roll highlighting from producer musical brief', async () => {
+  const { run, get } = appHarness((tool, args) => {
+    assert.equal(tool, 'project_read');
+    const records = args.section === 'meta' ? [{ musical_brief: { root: 'F#', scale: 'dorian' } }]
+      : args.section === 'tracks' ? [{ id: 't' }] : [];
+    return {
+      revision: 2, bpm: 120, name: 'New Session',
+      total: records.length, records: records.map(record => JSON.stringify(record)),
+    };
+  });
+  await run("readProjectSnapshot('p', lastLoad)");
+  assert.equal(get('roll-root').value, 'F#');
+  assert.equal(get('roll-scale').value, 'dorian');
+  assert.equal(run('pianoRoll.scale.join()'), 'F#,dorian');
+});
+
+test('eight mixer sends can be edited independently and added up to the limit', async () => {
+  const calls = [];
+  const { run } = appHarness((tool, args) => { calls.push(args); });
+  const box = run(`
+    tracks.push(...Array.from({ length: 8 }, (_, i) => ({ id: 'bus' + i, kind: 'aux', name: 'Aux ' + i })));
+    tracks[0].sends = Array.from({ length: 7 }, (_, i) => ({ bus_id: 'bus' + i, level: 0.2 + i * 0.1, pre_fader: i % 2 === 0 }));
+    buildRoutingControls(tracks[0]);
+  `);
+  assert.equal(box.children.filter(row => row.className === 'mix-send').length, 7);
+  const add = box.lastChild;
+  assert.equal(add.textContent, '+ Add Send');
+  assert.equal(add.disabled, false);
+  add.click();
+  assert.equal(add.disabled, true);
+  const rows = box.children.filter(row => row.className === 'mix-send');
+  assert.equal(rows.length, 8);
+  const [target, tap, level] = rows[7].children;
+  target.value = 'bus7';
+  await target.change();
+  tap.value = 'pre';
+  await tap.change();
+  level.value = '45';
+  await level.change();
+  assert.equal(calls[0].sends.length, 8);
+  assert.deepEqual(JSON.parse(JSON.stringify(calls[0].sends[7])), { bus_id: 'bus7', level: 0.45, pre_fader: true });
+  rows[1].children[2].value = '90';
+  await rows[1].children[2].change();
+  assert.equal(calls[1].sends[1].level, 0.9);
+  assert.deepEqual(JSON.parse(JSON.stringify(calls[1].sends[7])), JSON.parse(JSON.stringify(calls[0].sends[7])));
+});
+
+test('percussion noise repeats at the same musical trigger time', () => {
+  const { engine } = audioHarness();
+  const ctx = engine.ctx;
+  const ramps = { setValueAtTime() {}, exponentialRampToValueAtTime() {} };
+  const node = extra => ({ connect(dest) { return dest; }, disconnect() {}, ...extra });
+  ctx.createGain = () => node({ gain: { ...ramps } });
+  ctx.createOscillator = () => node({ frequency: { ...ramps }, start() {}, stop() {} });
+  const buffers = [];
+  ctx.createBuffer = (_, len) => {
+    const samples = new Float32Array(len);
+    buffers.push(samples);
+    return { getChannelData: () => samples };
+  };
+  for (const pitch of [38, 42]) {
+    engine._playDrum(ctx, 1, pitch, 0.2, ctx.destination, true, 0.5);
+    engine._playDrum(ctx, 8, pitch, 0.2, ctx.destination, true, 0.5);
+    assert.deepEqual(buffers.at(-2), buffers.at(-1));
+    engine._playDrum(ctx, 8, pitch, 0.2, ctx.destination, true, 0.75);
+    assert.notDeepEqual(buffers.at(-2), buffers.at(-1));
+  }
 });

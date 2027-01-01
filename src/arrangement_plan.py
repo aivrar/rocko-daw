@@ -74,10 +74,14 @@ LANE_DEFS: tuple[dict[str, Any], ...] = (
     {"role": "synth", "id": "t-arr-synth", "name": "Hypnotic Seq", "color": "#22d3ee", "gain": 0.68, "pan": 0.05},
     {"role": "chord", "id": "t-arr-chord", "name": "Dub Stabs", "color": "#38bdf8", "gain": 0.66, "pan": -0.08},
     {"role": "pad", "id": "t-arr-pad", "name": "Warehouse Air", "color": "#6366f1", "gain": 0.40, "pan": 0.0},
+    {"role": "vocals", "id": "t-arr-vocals", "name": "Vocals", "color": "#a78bfa", "gain": 0.82, "pan": 0.0},
     {"role": "riser", "id": "t-arr-riser", "name": "Risers", "color": "#10b981", "gain": 0.86, "pan": 0.0},
     {"role": "impact", "id": "t-arr-impact", "name": "Impacts", "color": "#14b8a6", "gain": 0.84, "pan": 0.0},
     {"role": "unclassified", "id": "t-arr-unclassified", "name": "Unclassified Source", "color": "#64748b", "gain": .68, "pan": 0.0},
 )
+
+# Separated vocals sing over these sections when the sample bank has any.
+_VOCAL_SECTIONS = frozenset({"groove", "deep_lock", "breakdown", "drop"})
 
 _CYCLE_BLUEPRINT: tuple[dict[str, Any], ...] = (
     {
@@ -195,16 +199,16 @@ def _sample_role(record):
     if role in SAMPLE_ROLES and role != "other":
         return role
     # Map common neural stem_split labels cleanly so separated stems enter real lanes.
-    stem_aliases = {"drums": "perc", "vocals": "synth", "vocal": "synth", "instrumental": "synth"}
+    stem_aliases = {"drums": "perc", "vocals": "vocals", "vocal": "vocals", "instrumental": "synth"}
     if role in stem_aliases:
         return stem_aliases[role]
     name_lc = str(record.get("name") or "").strip().lower()
-    for token, mapped in (("drums", "perc"), ("vocals", "synth"), ("bass", "bass"), ("kick", "kick")):
+    for token, mapped in (("drums", "perc"), ("vocals", "vocals"), ("vocal", "vocals"), ("bass", "bass"), ("kick", "kick")):
         if f"({token})" in name_lc or name_lc.endswith(f"_{token}") or name_lc.endswith(f" {token}") or name_lc == token:
             return mapped
     inferred = str((record.get("analysis") or {}).get("predicted_role") or "").lower()
-    inferred = {"chords":"chord", "lead":"synth", "arp":"synth", "drums":"perc", "vocals":"synth"}.get(inferred, inferred)
-    return inferred if inferred in SAMPLE_ROLES - {"other"} else "unclassified"
+    inferred = {"chords":"chord", "lead":"synth", "arp":"synth", "drums":"perc", "vocal":"vocals"}.get(inferred, inferred)
+    return inferred if inferred in (SAMPLE_ROLES | {"vocals"}) - {"other"} else "unclassified"
 
 
 def _build_section_material(
@@ -569,6 +573,8 @@ def _prepare_core(
                     roles.append("synth")
             kept = melodic[:brief["max_foreground_melodies"]]
             roles = [r for r in roles if r not in ("synth","chord","pad") or r in kept]
+            if "vocals" in by_role and s_tpl["kind"] in _VOCAL_SECTIONS:
+                roles.append("vocals")
             tension = .7 + .55 * energy
             sections.append({
                 "index": len(sections),
@@ -595,7 +601,7 @@ def _prepare_core(
         for section in sections:
             if "pad" not in section["active_roles"]:
                 section["active_roles"].append("pad")
-    groove_or_harmonic = {"kick", "rumble", "bass", "hats", "perc", "synth", "chord", "pad"}
+    groove_or_harmonic = {"kick", "rumble", "bass", "hats", "perc", "synth", "chord", "pad", "vocals"}
     if "unclassified" in by_role and not (set(by_role) & groove_or_harmonic):
         # Allow unclassified audio to carry the track when no classified groove/harmonic role exists,
         # without stacking full mixes over classified grooves.

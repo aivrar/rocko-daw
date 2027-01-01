@@ -42,7 +42,7 @@ Brief settings include style, prompt, bpm, root, scale, bars and max_foreground_
 - **Rich dark harmonic + low-drone workflow**: combine native Berlin kick, sidechained sub rumble, hats/perc, and evolving 4-bar `dark_drone` / `acid_ostinato` / `phrygian_stab` with strictly scale-locked multi-bar FluidSynth GM MIDI tracks (e.g. Bowed Cello `42`, Warm Pad `89`, Sweep Pad `95`, Atmosphere `99`, Echoes `102`, Saw Lead `81`), keeping foreground melodies in call-and-response (`<= 1` foreground melody at a time in minimal mode) and `lowpass` `Q <= 1.6`.
 - **Large render analysis**: `media_analyze` accepts validated `data/renders/*.wav` files up to 4 GiB via bounded 60-second prefix decoding.
 
-## Complete tool reference (34 tools)
+## Complete tool reference (35 tools)
 
 Required fields are listed without a question mark. Optional fields have a question mark. Use actual JSON keys without question marks, strings for enum choices, and arrays for list fields. Bounds are inclusive.
 
@@ -342,6 +342,15 @@ Render current arrangement/mix including routes, MIDI, loops, FX and automation 
 **Effect** Render/file write.
 
 `{project_id:text<=64, format?:wav|flac, bit_depth?:16|24, sample_rate?:44100|48000, start_seconds?:number 0..inf, end_seconds?:number 0.001..inf, master_gain?:number 0..1.5, output_name?:text<=80, max_wall_seconds?:number 0.2..540, job_id?:text<=64, cancel?:boolean, tail_seconds?:number 0..12}`
+
+
+### audio_elastic
+
+Rubber Band R3 elastic audio warping (`markers`), tempo-independent pitch shifting (`r3_finer`, `r3_percussive`, `r3_formant`), time stretching, transient detection (`detect_transients` is read-only), beat slicing into a sampler track (`slice_to_sampler`), and downbeat trimming (`align_downbeat`). Writes require `expected_revision` and `request_id`.
+
+**Effect** Action-dependent.
+
+`{project_id:text<=64, expected_revision?:integer 1..inf, request_id?:text<=128, action:warp|pitch_shift|time_stretch|detect_transients|slice_to_sampler|align_downbeat, clip_id?:text<=120, audio_ref_id?:text<=120, relative_path?:text<=260, place_on_track_id?:text<=120, track_id?:text<=120, name?:text<=80, mode?:r3_finer|r3_percussive|r3_formant|varispeed, time_ratio?:number 0.25..4, pitch_semitones?:number -24..24, fine_cents?:number -100..100, formant_preserve?:boolean, markers?:[{src_s:number, dst_s:number}]<=256, target_sr?:44100|48000, sample_rate?:44100|48000, sensitivity?:number 0..1, min_gap_s?:number 0.01..2, downbeat_s?:number 0..3600, start_tick?:integer 0..48000000, target_tick?:integer 0..48000000}`
 
 
 ### audio_read

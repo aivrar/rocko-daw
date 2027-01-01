@@ -79,7 +79,7 @@ class SfxAndFxTests(unittest.TestCase):
         for chain in ([{"type": "delay", "params": {"feedback": .99}}],
                       [{"type": "bitcrusher", "params": {"bits": 2.5}}],
                       [{"type": "reverb", "params": {"wet": True}}],
-                      [{"type": "unknown"}], [{"type": "delay"}] * 7):
+                      [{"type": "unknown"}], [{"type": "delay"}] * 13):
             with self.subTest(chain=chain):
                 self.assertEqual(self.set_rack(chain)["error"]["code"], "daw.bad_field")
         self.assertEqual(self.set_rack([], track_id="missing")["error"]["code"], "daw.dangling_reference")

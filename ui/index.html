@@ -325,11 +325,15 @@
             <button class="mini-btn" id="btn-vel-shape" type="button" title="Lift softer notes with a 0.8 velocity curve">Vel Shape</button>
             <button class="mini-btn" id="btn-humanize" type="button" title="Humanize the active clip">Humanize</button>
             <select class="pt-view-select" id="roll-root" aria-label="Scale root">
-              <option>C</option><option>C#</option><option>D</option><option>D#</option><option>E</option><option>F</option>
-              <option>F#</option><option>G</option><option>G#</option><option>A</option><option>A#</option><option>B</option>
+              <option value="C" selected>C</option><option value="C#">C#</option><option value="D">D</option>
+              <option value="Eb">Eb</option><option value="E">E</option><option value="F">F</option>
+              <option value="F#">F#</option><option value="G">G</option><option value="Ab">Ab</option>
+              <option value="A">A</option><option value="Bb">Bb</option><option value="B">B</option>
             </select>
             <select class="pt-view-select" id="roll-scale" aria-label="Scale">
-              <option value="major">Major</option><option value="minor">Minor</option>
+              <option value="major" selected>Major</option><option value="minor">Minor</option><option value="dorian">Dorian</option>
+              <option value="phrygian">Phrygian</option><option value="lydian">Lydian</option><option value="mixolydian">Mixolydian</option>
+              <option value="harmonic_minor">Harmonic Minor</option><option value="pentatonic_minor">Minor Pentatonic</option><option value="pentatonic_major">Major Pentatonic</option>
             </select>
             <button class="mini-btn" id="btn-scale-snap" type="button" title="Snap the active clip to scale">Scale Snap</button>
             <button class="mini-btn" id="btn-oct-down" type="button" title="Transpose clip down an octave">Oct −1</button>
@@ -348,10 +352,10 @@
           </div>
           <div id="roll-body-scroll" class="roll-body-scroll">
             <div class="roll-stage">
-              <div class="piano-keys-sticky">
+              <div id="roll-keys-wrap" class="piano-keys-sticky">
                 <canvas id="piano-keys-canvas" aria-label="Piano keyboard"></canvas>
               </div>
-              <div class="roll-canvas-wrap">
+              <div id="roll-canvas-wrap" class="roll-canvas-wrap">
                 <canvas id="piano-roll" aria-label="Piano roll note grid"></canvas>
               </div>
             </div>
@@ -426,15 +430,16 @@
                 <label>Bars<input id="prod-bars" type="number" min="16" max="128" value="32" required class="field"></label>
                 <label>Root
                   <select id="prod-root" class="field">
-                    <option>C</option><option>C#</option><option>D</option><option>D#</option>
-                    <option>E</option><option selected>F</option><option>F#</option><option>G</option>
-                    <option>G#</option><option>A</option><option>A#</option><option>B</option>
+                    <option value="C">C</option><option value="C#">C#</option><option value="D">D</option>
+                    <option value="Eb">Eb</option><option value="E">E</option><option value="F" selected>F</option>
+                    <option value="F#">F#</option><option value="G">G</option><option value="Ab">Ab</option>
+                    <option value="A">A</option><option value="Bb">Bb</option><option value="B">B</option>
                   </select>
                 </label>
                 <label>Scale
                   <select id="prod-scale" class="field">
-                    <option value="minor">Minor</option><option value="major">Major</option>
-                    <option value="dorian">Dorian</option><option value="phrygian">Phrygian</option>
+                    <option value="major">Major</option><option value="minor" selected>Minor</option><option value="dorian">Dorian</option>
+                    <option value="phrygian">Phrygian</option><option value="lydian">Lydian</option><option value="mixolydian">Mixolydian</option>
                   </select>
                 </label>
               </div>
@@ -616,15 +621,16 @@
           <label>Duration (minutes) <input id="arr-minutes" class="field" type="number" min="0.5" max="240" step="0.5" value="4"></label>
           <label>Key Root
             <select id="arr-root" class="field">
-              <option value="F" selected>F</option><option value="D">D</option><option value="C">C</option>
-              <option value="G">G</option><option value="A">A</option><option value="E">E</option>
+              <option value="C">C</option><option value="C#">C#</option><option value="D">D</option>
+              <option value="Eb">Eb</option><option value="E">E</option><option value="F" selected>F</option>
+              <option value="F#">F#</option><option value="G">G</option><option value="Ab">Ab</option>
+              <option value="A">A</option><option value="Bb">Bb</option><option value="B">B</option>
             </select>
           </label>
           <label>Scale
             <select id="arr-scale" class="field">
-              <option value="minor" selected>Natural Minor</option>
-              <option value="phrygian">Phrygian (Dark)</option>
-              <option value="dorian">Dorian</option>
+              <option value="major">Major</option><option value="minor" selected>Minor</option><option value="dorian">Dorian</option>
+              <option value="phrygian">Phrygian</option><option value="lydian">Lydian</option><option value="mixolydian">Mixolydian</option>
             </select>
           </label>
         </div>

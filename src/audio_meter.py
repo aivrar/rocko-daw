@@ -1,16 +1,19 @@
-"""Pure-Python stdlib PCM WAV loudness & mastering headroom analyzer for Rocko DAW."""
+"""Streaming PCM loudness and mastering headroom, with optional FFmpeg decoding."""
 from __future__ import annotations
 
+from contextlib import contextmanager
 import math
 from pathlib import Path
 import re
+import shutil
 import struct
+import subprocess
 from typing import Any
 import wave
 
 import backends
 
-MAX_WAV_BYTES = 128 * 1024 * 1024
+MAX_WAV_BYTES = 4 * 1024 * 1024 * 1024
 CHUNK_FRAMES = 32_768
 SILENCE_DBFS = -120.0
 SILENCE_LINEAR = 1e-6
@@ -84,6 +87,8 @@ def resolve_meter_wav_path(
     if any(seg.rstrip(" ") == ".." for seg in raw_segments):
         raise AudioMeterError("audio_meter.invalid_path", "wav_path must not contain '..' traversal")
 
+    if any(_is_link(p) for p in (app_dir, *app_dir.absolute().parents)):
+        raise AudioMeterError("audio_meter.symlink_forbidden", "DAW directory must not traverse symlinks")
     app_root = app_dir.resolve()
     if backends.is_c_drive_path(app_root):
         raise AudioMeterError("audio_meter.c_drive_forbidden", "DAW app directory must reside off C:")
@@ -96,7 +101,8 @@ def resolve_meter_wav_path(
         ws_str = str(workspace_dir).strip()
         if not backends.is_c_drive_path(ws_str):
             ws_cand = Path(ws_str)
-            if ws_cand.is_absolute() and not _is_link(ws_cand) and ws_cand.is_dir():
+            if (ws_cand.is_absolute() and not any(_is_link(p) for p in (ws_cand, *ws_cand.parents))
+                    and ws_cand.is_dir()):
                 ws_res = ws_cand.resolve()
                 if not backends.is_c_drive_path(ws_res):
                     ws_root = ws_res
@@ -137,8 +143,8 @@ def resolve_meter_wav_path(
 
     if not target.is_file():
         raise AudioMeterError("audio_meter.not_found", f"WAV file not found: {cleaned}")
-    if target.suffix.lower() != ".wav":
-        raise AudioMeterError("audio_meter.invalid_wav", "audio_meter requires a .wav PCM file")
+    if target.suffix.lower() not in (".wav", ".flac", ".mp3", ".ogg"):
+        raise AudioMeterError("audio_meter.invalid_wav", "Expected a WAV, FLAC, MP3 or Ogg file")
 
     size = target.stat().st_size
     if size <= 44:
@@ -163,6 +169,62 @@ def resolve_meter_wav_path(
     return target, display_path
 
 
+class _WavePipe:
+    """Supply tell() so wave can skip metadata on a forward-only FFmpeg pipe."""
+
+    def __init__(self, stream):
+        self.stream = stream
+        self.position = 0
+
+    def read(self, size):
+        data = self.stream.read(size)
+        self.position += len(data)
+        return data
+
+    def tell(self):
+        return self.position
+
+    def seek(self, offset, whence=0):
+        # wave falls back to discarding metadata bytes on OSError.
+        raise OSError("Forward-only audio stream")
+
+
+@contextmanager
+def _pcm_reader(app_dir: Path, target: Path):
+    """FFmpeg's streaming WAV header carries the native clock and channel count.
+
+    Its frame count is a placeholder, so count the decoded frames through EOF.
+    """
+    if target.suffix.lower() == ".wav":
+        with wave.open(str(target), "rb") as wav:
+            yield wav, wav.getnframes()
+        return
+    ffmpeg = shutil.which("ffmpeg")
+    if not ffmpeg:
+        raise AudioMeterError("audio_meter.ffmpeg_missing", "FFmpeg is required for compressed audio")
+    backends.assert_off_c_drive(target, "meter input")
+    cmd = [ffmpeg, "-nostdin", "-v", "error", "-xerror", "-protocol_whitelist", "file,pipe",
+           "-f", target.suffix[1:].lower(), "-i", str(target), "-map", "0:a:0",
+           "-map_metadata", "-1", "-c:a", "pcm_s24le", "-f", "wav", "pipe:1"]
+    env = backends.runtime_tmp_env(app_dir, create_dirs=False)[0]
+    with subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                          stderr=subprocess.DEVNULL, env=env) as proc:
+        try:
+            with wave.open(_WavePipe(proc.stdout), "rb") as wav:
+                if wav.getsampwidth() != 3:
+                    raise AudioMeterError("audio_meter.invalid_wav", "Expected decoded PCM24")
+                yield wav, None
+            if proc.stdout.read(1):
+                raise AudioMeterError("audio_meter.too_large", "Decoded audio exceeds the PCM limit")
+            if proc.wait(timeout=10):
+                raise AudioMeterError("audio_meter.invalid_wav", "FFmpeg could not decode the full stream")
+        except subprocess.TimeoutExpired as exc:
+            raise AudioMeterError("audio_meter.invalid_wav", "FFmpeg timed out") from exc
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+
+
 def _meter_verdict(
     peak_linear: float,
     peak_dbfs: float,
@@ -170,7 +232,12 @@ def _meter_verdict(
     crest_factor_db: float,
     headroom_db: float,
     clipping_count: int,
+    true_peak_dbtp: float | None = None,
+    integrated_lufs: float | None = None,
 ) -> tuple[str, str]:
+    tp = peak_dbfs if true_peak_dbtp is None else true_peak_dbtp
+    if tp > 0.0:
+        return "clipping", f"True peak {tp:.2f} dBTP exceeds full scale. Reduce master gain."
     if peak_linear <= SILENCE_LINEAR:
         return (
             "silent",
@@ -182,10 +249,10 @@ def _meter_verdict(
             f"Digital clipping detected ({clipping_count} clipped samples, peak {peak_dbfs:.2f} dBFS). "
             "Reduce master gain by at least 1.5 dB before mastering.",
         )
-    if peak_dbfs > -1.0:
+    if tp > -1.0 or headroom_db < 1.0 or peak_dbfs > -1.0:
         return (
             "hot_master",
-            f"Hot level ({peak_dbfs:.2f} dBFS peak, {headroom_db:.2f} dB headroom). "
+            f"Hot level ({tp:.2f} dBTP true peak, {headroom_db:.2f} dB sample headroom). "
             "Target at least 1.0 dB peak headroom before codec or 48 kHz mastering.",
         )
     if peak_dbfs < -18.0:
@@ -194,10 +261,11 @@ def _meter_verdict(
             f"Low output level ({peak_dbfs:.2f} dBFS peak, {rms_dbfs:.2f} dBFS RMS). "
             "Raise mix gain toward -6.0..-1.5 dBFS peak.",
         )
+    loudness = f", {integrated_lufs:.2f} LUFS" if integrated_lufs is not None else ""
     return (
         "healthy_headroom",
         f"Healthy mastering headroom ({peak_dbfs:.2f} dBFS peak, {rms_dbfs:.2f} dBFS RMS, "
-        f"{crest_factor_db:.2f} dB crest factor).",
+        f"{crest_factor_db:.2f} dB crest factor{loudness}).",
     )
 
 
@@ -244,6 +312,7 @@ class _ProgramMeter:
         self.energy = 0.0
         self.hops = []
         self.blocks = []
+        self.short_term = []
         self.peak = self.ll = self.rr = self.lr = 0.0
 
     def _interpolate(self, ch, data, final):
@@ -298,9 +367,30 @@ class _ProgramMeter:
                 self.hops.append(self.energy)
                 self.partial = 0
                 self.energy = 0.0
-                if len(self.hops) == 4:
-                    self.blocks.append(sum(self.hops) / (4 * self.hop))
+                if len(self.hops) >= 4:
+                    self.blocks.append(sum(self.hops[-4:]) / (4 * self.hop))
+                if len(self.hops) == 30:
+                    self.short_term.append(sum(self.hops) / (30 * self.hop))
                     self.hops.pop(0)
+
+    def window_levels(self):
+        """400 ms and 3 s maxima, plus EBU Tech 3342 gated short-term range."""
+        preview = (sum(self.hops) + self.energy) / (len(self.hops) * self.hop + self.partial)
+        short = self.short_term or [preview]
+
+        def lufs(power):
+            return round(max(-70.0, -0.691 + 10 * math.log10(max(1e-12, power))), 2)
+
+        audible = [v for v in short if v >= 10 ** ((-70 + 0.691) / 10)]
+        lra = 0.0
+        if audible:
+            threshold = sum(audible) / len(audible) * 0.01  # -20 LU relative gate
+            gated = sorted(v for v in audible if v >= threshold)
+            last = len(gated) - 1
+            low, high = gated[int(0.10 * last + 0.5)], gated[int(0.95 * last + 0.5)]
+            lra = round(10 * math.log10(high / low), 2)
+        return dict(momentary_max_lufs=lufs(max(self.blocks, default=preview)),
+                    short_term_max_lufs=lufs(max(short)), loudness_range_lu=lra)
 
     def integrated_lufs(self):
         # For short previews use the available programme as one block.
@@ -327,7 +417,7 @@ def analyze_wav(
     *,
     workspace_dir: Path | str | None = None,
 ) -> dict[str, Any]:
-    """Analyze a PCM WAV file using pure Python stdlib wave + struct."""
+    """Analyze bounded chunks of PCM with continuous filters and true-peak history."""
     target, display_path = resolve_meter_wav_path(
         app_dir,
         args.get("wav_path"),
@@ -352,7 +442,7 @@ def analyze_wav(
     file_bytes = int(target.stat().st_size)
 
     try:
-        with wave.open(str(target), "rb") as wf:
+        with _pcm_reader(app_dir, target) as (wf, nframes):
             if wf.getcomptype() != "NONE":
                 raise AudioMeterError(
                     "audio_meter.invalid_wav",
@@ -361,8 +451,7 @@ def analyze_wav(
             sample_rate = int(wf.getframerate())
             channels = int(wf.getnchannels())
             sample_width = int(wf.getsampwidth())
-            nframes = int(wf.getnframes())
-            if sample_rate <= 0 or channels <= 0 or nframes <= 0:
+            if sample_rate <= 0 or channels <= 0 or nframes == 0:
                 raise AudioMeterError("audio_meter.invalid_wav", "WAV file contains zero audio frames")
             if sample_width not in (1, 2, 3, 4):
                 raise AudioMeterError(
@@ -376,14 +465,12 @@ def analyze_wav(
             clipping_count = 0
             frame_bytes = channels * sample_width
 
-            if nframes * frame_bytes > file_bytes:
+            if nframes is not None and nframes * frame_bytes > file_bytes:
                 raise AudioMeterError("audio_meter.invalid_wav", "Declared PCM data exceeds file size")
             chunk_frames = min(CHUNK_FRAMES, max(1, 262144 // frame_bytes))
             meter = _ProgramMeter(sample_rate, channels)
-            while True:
-                raw = wf.readframes(chunk_frames)
-                if not raw:
-                    break
+            raw = wf.readframes(chunk_frames)
+            while raw:
                 usable = len(raw)
                 if usable % frame_bytes:
                     raise AudioMeterError("audio_meter.invalid_wav", "Incomplete PCM frame")
@@ -405,13 +492,16 @@ def analyze_wav(
                         clipping_count += 1
                     sum_sq += norm * norm
                 total_samples += len(samples)
-                meter.add(samples, total_samples == nframes * channels)
+                raw = wf.readframes(chunk_frames)
+                meter.add(samples, not raw)
+            if nframes is None:
+                nframes = total_samples // channels
     except AudioMeterError:
         raise
     except (wave.Error, struct.error, OSError, EOFError, RuntimeError, ValueError, OverflowError) as exc:
         raise AudioMeterError("audio_meter.invalid_wav", f"Invalid PCM WAV file: {exc}") from None
 
-    if total_samples != nframes * channels:
+    if not total_samples or total_samples != nframes * channels:
         raise AudioMeterError("audio_meter.invalid_wav", "Truncated PCM data")
 
     peak_linear = min(1.0, peak_linear)
@@ -426,6 +516,8 @@ def analyze_wav(
     )
     headroom_db = round(max(0.0, -peak_dbfs), 2)
     duration_s = round(nframes / float(sample_rate), 3)
+    true_peak_dbtp = 20 * math.log10(max(SILENCE_LINEAR, true_peak))
+    integrated_lufs = meter.integrated_lufs()
     verdict, verdict_detail = _meter_verdict(
         peak_linear,
         peak_dbfs,
@@ -433,6 +525,8 @@ def analyze_wav(
         crest_factor_db,
         headroom_db,
         clipping_count,
+        true_peak_dbtp,
+        integrated_lufs,
     )
 
     return {
@@ -446,8 +540,9 @@ def analyze_wav(
         "duration_s": duration_s,
         "peak_linear": round(peak_linear, 6),
         "peak_dbfs": peak_dbfs,
-        "true_peak_dbtp": round(20 * math.log10(max(SILENCE_LINEAR, true_peak)), 2),
-        "integrated_lufs": meter.integrated_lufs(),
+        "true_peak_dbtp": round(true_peak_dbtp, 2),
+        "integrated_lufs": integrated_lufs,
+        **meter.window_levels(),
         "stereo_correlation": meter.correlation(),
         "rms_dbfs": rms_dbfs,
         "crest_factor_db": crest_factor_db,

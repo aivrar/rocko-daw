@@ -14,6 +14,10 @@ import arrangement_render as render
 import automation
 import db
 
+MAX_STEMS = 24
+# Inserts that treat a sum like the sum of its parts. Only these let a bus be split between its members.
+_LINEAR_INSERTS = frozenset({"eq3", "lowpass", "highpass", "delay", "chorus", "reverb"})
+
 
 class BounceError(Exception):
     def __init__(self, code: str, message: str):
@@ -26,6 +30,13 @@ def _track(proj, track_id):
         if track["id"] == track_id:
             return track
     raise BounceError("daw.not_found", f"Track {track_id!r} not found")
+
+
+def _clock(proj, rate):
+    try:
+        return render._Clock(proj, rate)
+    except render.ArrangementRenderError as exc:
+        raise BounceError(exc.code, str(exc)) from exc
 
 
 def _timeline(proj):
@@ -51,9 +62,8 @@ def _timeline(proj):
     for track in proj["tracks"]:
         if render._frozen(track):
             ref = refs.get(track["frozen_audio_ref_id"], {})
-            ends[track["id"]] = ref.get("length_ticks") or round(
-                ref.get("duration_s", 0) * proj["bpm"] * render.PPQ / 60
-            )
+            # At one frame per second, frames are seconds.
+            ends[track["id"]] = ref.get("length_ticks") or round(_clock(proj, 1).tick(ref.get("duration_s", 0)))
     return ends
 
 
@@ -87,7 +97,7 @@ def _directory(app_dir, *parts):
 
 
 @contextmanager
-def _staged(app_dir, proj, track_id, kind, *, ticks=None, depth=24, rate=44100):
+def _staged(app_dir, proj, track_id, kind, *, ticks=None, depth=24, rate=44100, through_buses=False, options=()):
     """Use a private staging name. Publish by hash without replacing existing audio."""
     staged = None
     try:
@@ -96,19 +106,25 @@ def _staged(app_dir, proj, track_id, kind, *, ticks=None, depth=24, rate=44100):
             pid = re.sub(r"[^A-Za-z0-9_-]", "_", str(proj["id"]))[:64]
             parts.append(f"{pid}-r{int(proj['revision'])}")
         folder = _directory(app_dir, *parts)
-        opts = {"sample_rate": rate, "bit_depth": depth, "master_gain": 1.0,
+        opts = {**dict(options), "sample_rate": rate, "bit_depth": depth, "master_gain": 1.0,
                 "output_name": "print-" + uuid.uuid4().hex}
         if ticks:
-            opts["end_seconds"] = ticks * 60 / (proj["bpm"] * render.PPQ)
-        result = render.render_track(app_dir, proj, track_id, opts, pre_fader=kind != "stems")
+            opts["end_seconds"] = _clock(proj, rate).seconds(ticks)
+        tap = {"pre_fader": kind != "stems", "through_buses": through_buses}
+        result = render.render_track(app_dir, proj, track_id, opts, **tap)
         staged = app_dir / result["relative_path"]
-        # Integer PCM cannot store over-unity inserts or sums. Only reprint hot
-        # tracks, with one constant scale for the entire file and both channels.
-        peak = result.get("pre_fader_peak", 0)
+        # Integer PCM cannot store over-unity inserts or sums. Only reprint hot tracks.
+        peak = result["pre_fader_peak"]
         if peak > 1:
-            opts["master_gain"] = 1 / peak
-            result = render.render_track(app_dir, proj, track_id, opts, pre_fader=True)
-            result["playback_gain"] = peak
+            if kind == "stems":
+                # Stems are summed outside the app, where nothing could undo a scale. Float keeps the overs.
+                opts["bit_depth"] = 32
+            else:
+                # One constant scale for the entire file and both channels.
+                opts["master_gain"] = 1 / peak
+            result = render.render_track(app_dir, proj, track_id, opts, **tap)
+            if kind != "stems":
+                result["playback_gain"] = peak
         prefix = ""
         if kind == "stems":
             prefix = re.sub(r"[^A-Za-z0-9_-]", "_", track_id)[:40] + "-"
@@ -175,7 +191,7 @@ def _print_track(app_dir, con, proj, track_id, kind):
     with _staged(app_dir, proj, track_id, kind, ticks=ticks) as (staged, final, audio):
         with wave.open(str(staged), "rb") as wav:
             frames = wav.getnframes()
-            length = max(1, round(frames * proj["bpm"] * render.PPQ / (60 * wav.getframerate())))
+            length = max(1, round(_clock(proj, wav.getframerate()).tick(frames)))
         ref = {k: audio[k] for k in ("relative_path", "sha256", "bytes", "sample_rate",
                                      "sample_width", "channels", "duration_s")}
         if "playback_gain" in audio:
@@ -238,31 +254,87 @@ def bounce_track_in_place(app_dir: Path, con: sqlite3.Connection, proj: dict, tr
     return _print_track(app_dir, con, proj, track_id, "bounce")
 
 
-def export_stems(app_dir: Path, proj: dict, args: dict) -> dict:
-    ends = _timeline(proj)
-    ticks = max(ends.values(), default=0)
-    ids = args.get("track_ids")
-    if ids is None:
-        # A group or return can carry audio even when it has no clips of its own.
+class _StemMap:
+    """Work out which prints add up to the mix.
+
+    A source or return is normally printed through its parent buses, so its stem is its exact
+    share of the mix. Some buses only exist as a whole: returns, buses that receive sends or
+    hold clips, frozen or sidechained buses, and buses with an insert that reacts to level.
+    Such a bus is printed itself and stands for everything routed into it.
+    """
+
+    def __init__(self, proj, ends, *, grouped=False):
+        self.tracks = {t["id"]: t for t in proj["tracks"]}
+        self.ends, self.grouped = ends, grouped
         try:
+            # Stems ignore solo. This also rejects routing cycles and unknown buses.
             graph = render._Routing([dict(t, solo=False) for t in proj["tracks"]])
         except render.ArrangementRenderError as exc:
             raise BounceError(exc.code, str(exc)) from exc
-        populated = set()
+        self.sent = {send["bus_id"] for t in graph.tracks for send in t.get("sends") or []
+                     if render._safe_level(send.get("level"), 0, 1.5, 1.0)}
+        # A group or return can carry audio even when it has no clips of its own.
+        self.audible = set()
         for track in graph.tracks:
             tid = track["id"]
-            if ends.get(tid) or tid in populated:
-                populated.add(tid)
-                populated.update(dest for dest, _, _ in graph.routes[tid] if dest is not None)
-        ids = [t["id"] for t in proj["tracks"] if t["id"] in populated]
+            if ends.get(tid) or tid in self.audible:
+                self.audible.add(tid)
+                self.audible.update(dest for dest, _, _ in graph.routes[tid] if dest is not None)
+
+    def _is_bus(self, tid):
+        return tid in self.tracks and self.tracks[tid].get("kind") in ("bus", "aux")
+
+    def _whole(self, bus):
+        track = self.tracks[bus]
+        return bool(
+            self.grouped or track["kind"] == "aux" or bus in self.sent or self.ends.get(bus)
+            or render._frozen(track) or track.get("sidechain_source_track_id")
+            or any(isinstance(fx, dict) and fx.get("enabled", True) is not False
+                   and fx.get("type") not in _LINEAR_INSERTS for fx in track.get("fx_chain") or ())
+        )
+
+    def separable(self, tid):
+        """Whether the track has a path of its own through every parent bus to the master."""
+        while self._is_bus(tid := str(self.tracks[tid].get("output_bus_id") or "")):
+            if self._whole(tid) or self.tracks[tid].get("mute") or self.tracks[tid].get("muted"):
+                return False
+        return True
+
+    def partition(self):
+        return [tid for tid in self.tracks if tid in self.audible and self.separable(tid)
+                and (not self._is_bus(tid) or self._whole(tid))]
+
+
+def export_stems(app_dir: Path, proj: dict, args: dict) -> dict:
+    """Print aligned post-fader stems without the master stage.
+
+    By default no audio appears in two stems, and together they add up to the mix before its
+    master gain and limiter. Explicit track_ids are printed as given, including whole buses.
+    A stem that peaks above full scale is written as 32-bit float instead of clipping.
+    """
+    ends = _timeline(proj)
+    ticks = max(ends.values(), default=0)
+    ids = args.get("track_ids")
+    stems = _StemMap(proj, ends)
+    if ids is None:
+        ids = stems.partition()
+        if len(ids) > MAX_STEMS:
+            # Fewer, larger stems still add up. Dropping the rest would not.
+            stems = _StemMap(proj, ends, grouped=True)
+            ids = stems.partition()
+        if len(ids) > MAX_STEMS:
+            raise BounceError("bounce.too_many_stems", f"This mix needs {len(ids)} stems. Group tracks into buses, "
+                                                       f"or export up to {MAX_STEMS} at a time with track_ids")
     if not isinstance(ids, list) or not all(isinstance(k, str) for k in ids):
         raise BounceError("daw.bad_field", "track_ids must be a list of track IDs")
-    tracks = [_track(proj, tid) for tid in list(dict.fromkeys(ids))[:24]]
+    tracks = [_track(proj, tid) for tid in list(dict.fromkeys(ids))[:MAX_STEMS]]
+    options = {k: args[k] for k in ("dither", "strict_midi_engine") if k in args}
     result = {"project_id": proj["id"], "revision": proj["revision"], "stems": []}
     for track in tracks:
         tid = track["id"]
-        with _staged(app_dir, proj, tid, "stems", ticks=ticks, depth=args.get("bit_depth", 16),
-                     rate=args.get("sample_rate", 44100)) as (staged, final, audio):
+        with _staged(app_dir, proj, tid, "stems", ticks=ticks, depth=args.get("bit_depth", 24),
+                     rate=args.get("sample_rate", 44100), through_buses=stems.separable(tid),
+                     options=options) as (staged, final, audio):
             stem = {k: audio[k] for k in ("relative_path", "sha256", "bytes", "duration_s")}
             stem.update(track_id=tid, name=str(track.get("name") or tid)[:80])
             result["stems"].append(stem)

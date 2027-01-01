@@ -20,7 +20,7 @@ jobs:
         with:
           node-version: '24'
       - name: Run UI tests
-        run: node --test tests/studio_tools.test.mjs
+        run: node --test tests/studio_tools.test.mjs tests/arrangement_scrub.test.mjs
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python-version }}

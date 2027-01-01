@@ -259,19 +259,35 @@ def _stereo_pcm16(left, right, n: int) -> bytes:
     return pcm
 
 
+def _stereo_pcm24(left, right, n: int) -> bytes:
+    if _np is not None:
+        buf = _np.column_stack((left[:n], right[:n]))
+        pcm = _np.clip(_np.rint(buf * 8388608.0), -8388608, 8388607).astype("<i4")
+        return pcm.view(_np.uint8).reshape(-1, 4)[:, :3].tobytes()
+    out = bytearray()
+    for i in range(n):
+        for x in (left[i], right[i]):
+            value = max(-8388608, min(8388607, round(x * 8388608.0)))
+            out.extend(value.to_bytes(3, "little", signed=True))
+    return bytes(out)
+
+
 def convert_import(source: Path, target: Path, max_bytes: int, *, deadline=None) -> tuple[dict, list[int]]:
     """Normalize a full song one waveform bin at a time, independently of the DSP frame limit."""
+    if backends.is_c_drive_path(target):
+        raise SamplePrepError("sample.unsafe_path", "Sample output requires a non-system drive")
     try:
         with wave.open(str(source), "rb") as wf:
             ch, sw, sr, frames = wf.getparams()[:4]
             if ch not in (1, 2) or sw not in (1, 2, 3, 4) or not 8000 <= sr <= 192000 or frames <= 0:
                 raise SamplePrepError("sample.bad_wav", "Unsupported WAV format or empty audio")
-            if frames * 4 + 44 > max_bytes:
+            width = 3 if sw == 3 else 2
+            if frames * 2 * width + 44 > max_bytes:
                 raise SamplePrepError("daw.too_large", "Converted stereo WAV exceeds the import limit")
             peaks = []
             bins = min(frames, 128)
             with wave.open(str(target), "wb") as out:
-                out.setparams((2, 2, sr, frames, "NONE", "not compressed"))
+                out.setparams((2, width, sr, frames, "NONE", "not compressed"))
                 for i in range(bins):
                     _check_split_deadline(deadline)
                     n = (i + 1) * frames // bins - i * frames // bins
@@ -290,26 +306,36 @@ def convert_import(source: Path, target: Path, max_bytes: int, *, deadline=None)
                     else:
                         left, right, _ = _decode_pcm(raw, n, ch, sw, sr)
                         peaks.extend(compute_waveform_peaks(left, right, 1))
-                        out.writeframesraw(_stereo_pcm16(left, right, n))
+                        encode = _stereo_pcm24 if width == 3 else _stereo_pcm16
+                        out.writeframesraw(encode(left, right, n))
     except (wave.Error, EOFError) as exc:
         raise SamplePrepError("sample.bad_wav", f"Failed to read WAV: {exc}") from None
     with target.open("rb") as fh:
         digest = hashlib.file_digest(fh, "sha256").hexdigest()
     return {
         "sha256": digest, "bytes": target.stat().st_size, "sample_rate": sr, "channels": 2,
-        "sample_width": 2, "frames": frames, "duration_s": round(frames / float(sr), 4),
+        "sample_width": width, "frames": frames, "duration_s": round(frames / float(sr), 4),
     }, peaks
 
 
 def write_wav_stereo_pcm16(path: Path, left: list[float], right: list[float], sr: int) -> dict[str, Any]:
     """Atomically write stereo 16-bit PCM WAV and return technical metadata."""
+    return _write_stereo(path, left, right, sr, 2)
+
+
+def write_wav_stereo_pcm24(path: Path, left: list[float], right: list[float], sr: int) -> dict[str, Any]:
+    """Atomically write packed signed little-endian stereo PCM24."""
+    return _write_stereo(path, left, right, sr, 3)
+
+
+def _write_stereo(path, left, right, sr, width):
     if backends.is_c_drive_path(path):
         raise SamplePrepError("sample.unsafe_path", "Sample output requires a non-system drive")
     n = min(len(left), len(right))
     if n <= 0:
         raise SamplePrepError("sample.empty", "Processed sample has zero frames")
 
-    pcm = _stereo_pcm16(left, right, n)
+    encode = _stereo_pcm24 if width == 3 else _stereo_pcm16
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp: Path | None = None
     try:
@@ -317,11 +343,14 @@ def write_wav_stereo_pcm16(path: Path, left: list[float], right: list[float], sr
             tmp = Path(tf.name)
         with wave.open(str(tmp), "wb") as wf:
             wf.setnchannels(2)
-            wf.setsampwidth(2)
+            wf.setsampwidth(width)
             wf.setframerate(sr)
-            wf.writeframes(pcm)
-        raw_bytes = tmp.read_bytes()
-        sha = hashlib.sha256(raw_bytes).hexdigest()
+            for start in range(0, n, 65536):
+                stop = min(n, start + 65536)
+                wf.writeframesraw(encode(left[start:stop], right[start:stop], stop - start))
+        with tmp.open("rb") as stream:
+            sha = hashlib.file_digest(stream, "sha256").hexdigest()
+        size = tmp.stat().st_size
         tmp.replace(path)
         tmp = None
     finally:
@@ -330,10 +359,10 @@ def write_wav_stereo_pcm16(path: Path, left: list[float], right: list[float], sr
 
     return {
         "sha256": sha,
-        "bytes": len(raw_bytes),
+        "bytes": size,
         "sample_rate": sr,
         "channels": 2,
-        "sample_width": 2,
+        "sample_width": width,
         "frames": n,
         "duration_s": round(n / float(sr), 4),
     }
@@ -373,33 +402,12 @@ def _apply_biquad(samples: list[float], kind: str, cutoff_hz: float, q: float, s
 
 
 def _resample_linear(samples: list[float], ratio: float, src_sr: int = 44100) -> list[float]:
-    """Resample by speed ratio (>1 raises pitch / shortens, <1 lowers pitch / lengthens).
-
-    Applies a cascaded 4th-order Butterworth anti-alias pre-filter when downsampling
-    (ratio > 1.02) using actual src_sr, and refuses outputs exceeding MAX_SAMPLE_FRAMES.
-    """
-    n_in = len(samples)
-    if n_in <= 1 or abs(ratio - 1.0) < 1e-6:
-        return list(samples)
-    n_out = max(1, int(round(n_in / ratio)))
-    if n_out > MAX_SAMPLE_FRAMES:
-        raise SamplePrepError("sample.too_long", f"Resampled output ({n_out} frames) exceeds {MAX_SAMPLE_FRAMES} frame limit")
-    src = samples
-    if ratio > 1.02:
-        # 4th-order cascaded Butterworth lowpass at 0.38 * effective target Nyquist (strong alias suppression)
-        cutoff = max(40.0, min(src_sr * 0.44, (0.38 * src_sr) / ratio))
-        src = _apply_biquad(src, "lowpass", cutoff, 0.5412, src_sr)
-        src = _apply_biquad(src, "lowpass", cutoff, 1.3065, src_sr)
-    out = [0.0] * n_out
-    for i in range(n_out):
-        pos = i * ratio
-        idx = int(pos)
-        if idx >= n_in - 1:
-            out[i] = src[-1]
-        else:
-            frac = pos - idx
-            out[i] = src[idx] * (1.0 - frac) + src[idx + 1] * frac
-    return out
+    """Compatibility entry point for band-limited speed-ratio conversion."""
+    import elastic
+    try:
+        return elastic.resample_sinc(samples, ratio, src_sr)
+    except elastic.ElasticError as exc:
+        raise SamplePrepError(exc.code, str(exc)) from exc
 
 
 def _apply_seamless_loop_wrap(
@@ -592,6 +600,12 @@ def _check_synth_deadline(deadline):
         raise SamplePrepError("producer.timeout", "Synth Kit render deadline reached")
 
 
+def _lift_octave(freq: float, min_hz: float) -> float:
+    while 0.0 < freq < min_hz:
+        freq *= 2.0
+    return freq
+
+
 def _synth_techno_loop(
     preset: str,
     *,
@@ -658,7 +672,7 @@ def _synth_techno_loop(
     if preset == "techno_kick_4x4":
         # Tight analog-modeled 909/Berlin club kick: crisp transient, punchy sub, clean release
         num_beats = int(math.ceil(total_beats))
-        f_base = max(42.0, min(56.0, base_hz))
+        f_base = _lift_octave(base_hz, 42.0)
         for b in range(num_beats):
             start = int(round(b * beat_sec * sr))
             hit_len = min(n - start, int(round(beat_sec * 0.62 * sr)))
@@ -682,7 +696,7 @@ def _synth_techno_loop(
         # True Berlin reverb-kick sub rumble: diffused off-beat low reflections, strictly ducked
         # under beat 1 so it NEVER creates a continuous electrical hum!
         step_sec = beat_sec / 4.0
-        f_sub = max(40.0, min(54.0, base_hz))
+        f_sub = _lift_octave(base_hz, 40.0)
         num_beats = int(math.ceil(total_beats))
         # Generate rhythmic diffused sub-tail bursts on off-beat 16ths (steps 1, 2, 3 of each beat)
         tap_offsets = ((0.30, 0.42), (0.48, 0.78), (0.68, 0.64), (0.84, 0.36))
@@ -1081,10 +1095,11 @@ def _synth_techno_loop(
 
     elif preset == "sub_impact":
         # Clean punchy warehouse drop boom + wide dark airy tail
+        f_base = _lift_octave(base_hz, 36.0)
         phase = 0.0
         for i in frame_indices(n):
             t = i / float(sr)
-            freq = 36.0 + 95.0 * math.exp(-t * 4.5)
+            freq = f_base + 95.0 * math.exp(-t * 4.5)
             phase += 2.0 * math.pi * freq / sr
             sub = math.sin(phase) * math.exp(-t * 1.9) * min(1.0, t / 0.002) * 0.80
             air_l = rng.uniform(-1.0, 1.0) * math.exp(-t * 2.2) * 0.34
@@ -1106,8 +1121,8 @@ def _synth_techno_loop(
                     continue
                 hlen = min(n - start, int(round(dur_b * beat_sec * sr)))
                 semi = scale_ivs[deg % len(scale_ivs)]
-                f_tgt = max(36.0, min(72.0, base_hz * (2.0 ** (semi / 12.0))))
-                ph = 0.0
+                f_tgt = _lift_octave(base_hz * (2.0 ** (semi / 12.0)), 36.0)
+                ph = math.tau * ((start * f_tgt / sr) % 1.0)
                 for i in frame_indices(hlen):
                     t = i / float(sr)
                     f = f_tgt + 78.0 * math.exp(-t * 48.0)
@@ -1123,6 +1138,7 @@ def _synth_techno_loop(
 
     elif preset == "breakbeat_kit":
         # Syncopated crisp breakbeat kick + snappy snare + shuffled ghost hats
+        f_base = _lift_octave(base_hz, 42.0)
         step_sec = beat_sec / 4.0
         num_steps = int(math.ceil(total_beats * 4.0))
         kick_steps = {0, 10}
@@ -1139,7 +1155,7 @@ def _synth_techno_loop(
                 ph = 0.0
                 for i in frame_indices(hlen):
                     t = i / float(sr)
-                    ph += 2.0 * math.pi * (50.0 + 115.0 * math.exp(-t * 42.0)) / sr
+                    ph += 2.0 * math.pi * (f_base + 115.0 * math.exp(-t * 42.0)) / sr
                     sig = math.tanh(math.sin(ph) * 1.3) * math.exp(-t * 13.0) * 0.82
                     left[start + i] += sig
                     right[start + i] += sig
@@ -1199,24 +1215,26 @@ def _synth_techno_loop(
 
     elif preset == "reese_bass":
         # Dark detuned stereo Reese bass with slow phase movement & warm analog lowpass
-        f0 = max(41.0, min(65.0, base_hz))
+        f0 = _lift_octave(base_hz, 41.0)
+        # Detune the octave layer so beating never cancels the tuned fundamental.
+        saw_hz = 2 * f0
         ph_l1 = ph_l2 = ph_r1 = ph_r2 = 0.0
         dur_s = max(1.0, total_beats * beat_sec)
         for i in frame_indices(n):
             t = i / float(sr)
             lfo = 0.5 + 0.5 * math.sin(2.0 * math.pi * t / (dur_s * 0.5))
             det = 0.006 + 0.004 * lfo
-            d1 = (f0 * (1.0 - det)) / sr
-            d2 = (f0 * (1.0 + det)) / sr
-            d3 = (f0 * (1.0 - det * 0.85)) / sr
-            d4 = (f0 * (1.0 + det * 1.15)) / sr
+            d1 = (saw_hz * (1.0 - det)) / sr
+            d2 = (saw_hz * (1.0 + det)) / sr
+            d3 = (saw_hz * (1.0 - det * 0.85)) / sr
+            d4 = (saw_hz * (1.0 + det * 1.15)) / sr
             ph_l1 = (ph_l1 + d1) % 1.0
             ph_l2 = (ph_l2 + d2) % 1.0
             ph_r1 = (ph_r1 + d3) % 1.0
             ph_r2 = (ph_r2 + d4) % 1.0
             s_l = (2.0 * ph_l1 - 1.0 - _polyblep(ph_l1, d1)) + (2.0 * ph_l2 - 1.0 - _polyblep(ph_l2, d2))
             s_r = (2.0 * ph_r1 - 1.0 - _polyblep(ph_r1, d3)) + (2.0 * ph_r2 - 1.0 - _polyblep(ph_r2, d4))
-            sub = math.sin(2.0 * math.pi * f0 * t) * 0.55
+            sub = math.sin(2.0 * math.pi * f0 * t) * 0.80
             left[i] = math.tanh((s_l * 0.42 + sub) * 1.15) * 0.65
             right[i] = math.tanh((s_r * 0.42 + sub) * 1.15) * 0.65
         left = _apply_biquad(left, "lowpass", 420.0, 1.35, sr)
@@ -1252,7 +1270,7 @@ def _synth_techno_loop(
 
     elif preset == "deep_sub_pulse":
         # Tight offbeat club sub bass pulse (clears kick transient completely!)
-        f0 = max(39.0, min(55.0, base_hz))
+        f0 = _lift_octave(base_hz, 39.0)
         ph = 0.0
         for i in frame_indices(n):
             t = i / float(sr)
@@ -1398,10 +1416,19 @@ def prepare_sample(
     app_dir: Path,
     *,
     deadline: float | None = None,
+    preserve_tempo: bool = False,
 ) -> dict[str, Any]:
     """Condition an existing project sample/WAV or synthesize a BPM-locked loop stem."""
+    import elastic
+
     pid = str(project["id"])
     proj_bpm = int(project["bpm"])
+    preserve_tempo = args.get("preserve_tempo", preserve_tempo)
+    if type(preserve_tempo) is not bool:
+        raise SamplePrepError("sample.bad_field", "preserve_tempo must be boolean")
+    bit_depth = args.get("bit_depth")
+    if bit_depth is not None and (type(bit_depth) is not int or bit_depth not in (16, 24)):
+        raise SamplePrepError("sample.bad_field", "bit_depth must be 16 or 24")
 
     bpm = args.get("bpm", proj_bpm)
     if isinstance(bpm, bool) or not isinstance(bpm, int) or not (20 <= bpm <= 320):
@@ -1524,14 +1551,17 @@ def prepare_sample(
                         pass
         src_path = _checked_data_file(app_dir, source_rel or "")
         left, right, sr = read_wav_stereo_float(src_path)
+        if bit_depth is None:
+            with wave.open(str(src_path), "rb") as source:
+                bit_depth = 24 if source.getsampwidth() == 3 else 16
         req_sr = args.get("sample_rate")
         if req_sr is not None:
             if isinstance(req_sr, bool) or not isinstance(req_sr, int) or req_sr not in (44100, 48000):
                 raise SamplePrepError("sample.bad_field", "sample_rate must be 44100 or 48000")
             if req_sr != sr:
                 ratio = float(sr) / float(req_sr)
-                left = _resample_linear(left, ratio)
-                right = _resample_linear(right, ratio)
+                left = _resample_linear(left, ratio, src_sr=sr)
+                right = _resample_linear(right, ratio, src_sr=sr)
                 sr = req_sr
                 dsp_applied.append(f"resample:{sr}hz")
         default_name = f"{src_path.stem}_prep"
@@ -1561,7 +1591,26 @@ def prepare_sample(
     pitch_st = args.get("pitch_semitones", 0.0)
     if isinstance(pitch_st, bool) or not isinstance(pitch_st, (int, float)) or not (-24.0 <= float(pitch_st) <= 24.0):
         raise SamplePrepError("sample.bad_field", "pitch_semitones must be between -24 and 24")
-    if abs(float(pitch_st)) > 1e-4:
+    elastic_applied = False
+    if preserve_tempo and abs(pitch_st) >= 0.05 and elastic.has_rubberband():
+        # Stage exactly the trimmed/resampled audio including any true overlap tail.
+        n_main = len(left)
+        try:
+            _, tmp_dir = backends.runtime_tmp_env(app_dir)
+            with tempfile.TemporaryDirectory(dir=tmp_dir) as work:
+                staged = Path(work) / "source.wav"
+                write_wav_stereo_pcm24(staged, left + extra_tail_l if extra_tail_l else left,
+                                       right + extra_tail_r if extra_tail_r else right, sr)
+                warped, info = elastic.render_warped_wav(app_dir, staged, pitch_semitones=pitch_st)
+                comb_l, comb_r, sr = read_wav_stereo_float(warped)
+        except (elastic.ElasticError, backends.BackendError) as exc:
+            raise SamplePrepError(exc.code, str(exc)) from exc
+        if info["tempo_preserved"]:
+            left, extra_tail_l = comb_l[:n_main], comb_l[n_main:] or None
+            right, extra_tail_r = comb_r[:n_main], comb_r[n_main:] or None
+            dsp_applied.append(f"pitch_elastic:{pitch_st:+.2f}st")
+            elastic_applied = True
+    if not elastic_applied and abs(float(pitch_st)) > 1e-4:
         ratio = 2.0 ** (float(pitch_st) / 12.0)
         if extra_tail_l and extra_tail_r:
             n_main_res = max(1, int(round(len(left) / ratio)))
@@ -1573,7 +1622,7 @@ def prepare_sample(
             left = _resample_linear(left, ratio, src_sr=sr)
             right = _resample_linear(right, ratio, src_sr=sr)
         dsp_applied.append(f"pitch:{float(pitch_st):+.2f}st")
-        if abs(float(pitch_st)) >= 0.25 and (synth_preset is None or target_bars is not None):
+        if abs(pitch_st) >= 0.05:
             dsp_applied.append("warning:varispeed_tempo_shifted")
 
     # Cut song-ending fades and silence, which would otherwise dip on every loop pass
@@ -1720,7 +1769,8 @@ def prepare_sample(
     _check_output(app_dir, samples_dir)
     staged_path = samples_dir / f".stage-{slug}-{uuid.uuid4().hex}.wav"
     _check_output(app_dir, staged_path)
-    wav_info = write_wav_stereo_pcm16(staged_path, left, right, sr)
+    writer = write_wav_stereo_pcm24 if bit_depth == 24 else write_wav_stereo_pcm16
+    wav_info = writer(staged_path, left, right, sr)
     final_name = f"{slug}-{wav_info['sha256'][:12]}.wav"
     final_path = samples_dir / final_name
     rel_out = final_path.relative_to(app_dir).as_posix()
@@ -1739,6 +1789,7 @@ def prepare_sample(
         "bytes": wav_info["bytes"],
         "sample_rate": wav_info["sample_rate"],
         "channels": wav_info["channels"],
+        "bit_depth": wav_info["sample_width"] * 8,
         "sample_width": wav_info["sample_width"],
         "duration_s": wav_info["duration_s"],
         "peaks": peaks,
@@ -1817,6 +1868,8 @@ def prepare_sample(
         "bytes": wav_info["bytes"],
         "sample_rate": wav_info["sample_rate"],
         "channels": wav_info["channels"],
+        "sample_width": wav_info["sample_width"],
+        "bit_depth": wav_info["sample_width"] * 8,
         "duration_s": wav_info["duration_s"],
         "dsp_applied": dsp_applied,
     }

@@ -1,11 +1,12 @@
 """Pure-Python Standard MIDI File (SMF Type 1, 480 PPQ) encoder and decoder."""
 from __future__ import annotations
 
+from collections import defaultdict, deque
 import re
 import struct
 from typing import Any
 
-PPQ = 480
+from timemap import PPQ, TimeMap
 
 # Whole-word phrases mapped to (family, zero-based GM program, names a specific
 # instrument). The first match wins, so compound names precede their parts.
@@ -150,6 +151,18 @@ def _make_track(events: list[tuple[int, bytes]]) -> bytes:
     return b"MTrk" + struct.pack(">I", len(out)) + bytes(out)
 
 
+def _loop_period(clip: dict, notes: list[dict]) -> int:
+    if not clip.get("loop_enabled") or int(clip.get("length_ticks") or 0) <= 0:
+        return 0
+    period = int(clip.get("loop_length_ticks") or 0)
+    if period > 0:
+        return period
+    bar = PPQ * 4
+    last = max((int(n.get("start_tick", 0)) + max(1, int(n.get("length_ticks", PPQ)))
+                for n in notes), default=bar)
+    return max(bar, ((last + bar - 1) // bar) * bar)
+
+
 def clip_note_events(clip: dict, notes: list[dict], *, end_tick: int | None = None):
     """Yield (note, timeline start, duration) for gates intersecting the clip window."""
     start = max(0, int(clip.get("start_tick") or 0))
@@ -159,14 +172,7 @@ def clip_note_events(clip: dict, notes: list[dict], *, end_tick: int | None = No
         end_tick = start + length if end_tick is None else min(end_tick, start + length)
     if end_tick is not None and end_tick <= start:
         return
-    period = 0
-    if clip.get("loop_enabled") and length > 0:
-        period = int(clip.get("loop_length_ticks") or 0)
-        if period <= 0:
-            bar = PPQ * 4
-            last = max((int(n.get("start_tick", 0)) + max(1, int(n.get("length_ticks", 480)))
-                        for n in notes), default=bar)
-            period = max(bar, ((last + bar - 1) // bar) * bar)
+    period = _loop_period(clip, notes)
     for note in notes:
         onset = start - offset + max(0, int(note.get("start_tick", 0)))
         duration = max(1, int(note.get("length_ticks", 480)))
@@ -184,25 +190,90 @@ def clip_note_events(clip: dict, notes: list[dict], *, end_tick: int | None = No
             onset += period
 
 
+def _expression_events(clip, notes, chan):
+    start = max(0, int(clip.get("start_tick") or 0))
+    offset = max(0, int(clip.get("offset_ticks") or 0))
+    length = int(clip.get("length_ticks") or 0)
+    period = _loop_period(clip, notes)
+    for key in ("cc_events", "pitch_bend", "aftertouch"):
+        for event in clip.get(key) or ():
+            value = int(event["value"])
+            if key == "pitch_bend":
+                bend = max(0, min(16383, value + 8192))
+                payload = bytes([0xE0 | chan, bend & 127, bend >> 7])
+            elif not 0 <= value <= 127:
+                raise ValueError("MIDI controller values must be 0..127")
+            elif key == "cc_events" or "pitch" in event:
+                number = event["cc" if key == "cc_events" else "pitch"]
+                if _midi_byte(number) is None:
+                    raise ValueError("Invalid MIDI controller or pitch")
+                payload = bytes([(0xB0 if key == "cc_events" else 0xA0) | chan, number, value])
+            else:
+                payload = bytes([0xD0 | chan, value])
+            source_tick = max(0, int(event["tick"]))
+            tick = source_tick - offset
+            if period and tick < 0:
+                tick %= period
+            # Keep an explicitly authored final controller release, but don't
+            # start a new cycle's automation at the right edge of the clip.
+            include_end = not period or source_tick == period
+            while tick >= 0 and (length <= 0 or tick < length or (tick == length and include_end)):
+                yield start + tick, payload
+                if not period:
+                    break
+                tick += period
+
+
+# Sequencer-specific meta data preserves the exact floating BPM and original
+# ramp nodes. Conventional players follow the accompanying FF 51 events.
+_TEMPO_TAG = b"\x7dRockoT1"
+
+
+def _conductor(tm: TimeMap) -> bytes:
+    events = []
+    points = tm.tempo_events()
+    for i, point in enumerate(points):
+        tick, bpm = point["tick"], point["bpm"]
+        linear = point["curve"] == "linear"
+        end = points[i + 1]["tick"] if linear and i + 1 < len(points) else tick
+        us = round(60_000_000 / bpm)
+        events.append((tick, b"\xff\x51\x03" + us.to_bytes(3, "big")))
+        if linear or 60_000_000 / us != bpm:
+            tag = _TEMPO_TAG + struct.pack(">d?Q", bpm, linear, end)
+            events.append((tick, b"\xff\x7f" + _vlq_encode(len(tag)) + tag))
+        # Approximate the log integral at short intervals for standard SMF players.
+        # Correct cumulative rounding at each step, including the initial point.
+        stride = max(PPQ // 32, (end - tick + 4095) // 4096)
+        elapsed = us * min(stride, end - tick)
+        for t in range(tick + stride, end, stride):
+            stop = min(t + stride, end)
+            target = (tm.tick_to_seconds(stop) - tm.tick_to_seconds(tick)) * PPQ * 1e6
+            step = max(1, min(0xFFFFFF, round((target - elapsed) / (stop - t))))
+            events.append((t, b"\xff\x51\x03" + step.to_bytes(3, "big")))
+            elapsed += step * (stop - t)
+    for event in tm.meter_events():
+        denom = event["denominator"].bit_length() - 1
+        events.append((event["tick"], bytes([0xFF, 0x58, 4, event["numerator"], denom, 24, 8])))
+    return _make_track(events)
+
+
 def build(project: dict[str, Any]) -> bytes:
     """Serialize a rocko-daw project dict into Standard MIDI File bytes."""
-    bpm = max(20, min(320, int(project.get("bpm") or 120)))
-    tempo_us = int(round(60_000_000 / bpm))
+    tm = TimeMap.from_project(project)
     tracks_in = sorted(
         [t for t in project.get("tracks", []) if t.get("kind", "midi") == "midi"],
         key=lambda t: (int(t.get("order", 0)), str(t.get("id", ""))),
     )
-    clips_by_id = {c["id"]: c for c in project.get("clips", []) if isinstance(c, dict) and "id" in c}
-    notes_by_track: dict[str, list[dict[str, Any]]] = {t["id"]: [] for t in tracks_in}
+    clips_by_track = defaultdict(list)
+    for clip in project.get("clips", []):
+        if isinstance(clip, dict) and "id" in clip and not (clip.get("mute") or clip.get("muted")):
+            clips_by_track[clip.get("track_id")].append(clip)
+    notes_by_clip = defaultdict(list)
     for n in project.get("notes", []):
-        clip = clips_by_id.get(n.get("clip_id"))
-        if clip and not clip.get("muted") and clip.get("track_id") in notes_by_track:
-            notes_by_track[clip["track_id"]].append((clip, n))
+        if not (n.get("mute") or n.get("muted")):
+            notes_by_clip[n.get("clip_id")].append(n)
 
-    smf_tracks: list[bytes] = []
-    # Track 0: tempo map
-    tempo_ev = b"\xff\x51\x03" + tempo_us.to_bytes(3, "big")
-    smf_tracks.append(_make_track([(0, tempo_ev)]))
+    smf_tracks = [_conductor(tm)]
 
     melodic_chans = [c for c in range(16) if c != 9]
     reserved_chans: set[int] = set()
@@ -252,17 +323,15 @@ def build(project: dict[str, Any]) -> bytes:
         evs.append((0, b"\xff\x03" + _vlq_encode(len(name_bytes)) + name_bytes))
         evs.extend((0, event) for event in patch)
         patched_ticks = {0}
-        # Group notes by clip so looped MIDI clips expand consistently with arrangement_render
-        notes_by_clip: dict[str, list[dict[str, Any]]] = {}
-        clip_objs: dict[str, dict[str, Any]] = {}
-        for clip, n in notes_by_track.get(tr["id"], []):
-            cid = str(clip["id"])
-            clip_objs[cid] = clip
-            notes_by_clip.setdefault(cid, []).append(n)
         max_export_notes = 20_000
         emitted_notes = 0
-        for cid, c_notes in notes_by_clip.items():
-            for n, start, length in clip_note_events(clip_objs[cid], c_notes):
+        for clip in clips_by_track[tr["id"]]:
+            c_notes = notes_by_clip[clip["id"]]
+            for event in _expression_events(clip, c_notes, chan):
+                if len(evs) >= 200_000:
+                    raise ValueError("MIDI controller loop expansion exceeds export limit")
+                evs.append(event)
+            for n, start, length in clip_note_events(clip, c_notes):
                 if emitted_notes >= max_export_notes:
                     raise ValueError(f"MIDI loop expansion exceeds {max_export_notes} note export limit")
                 pitch = max(0, min(127, int(n.get("pitch", 60))))
@@ -279,8 +348,44 @@ def build(project: dict[str, Any]) -> bytes:
     return header + b"".join(smf_tracks)
 
 
-def parse(data: bytes) -> list[dict[str, int]]:
-    """Parse Standard MIDI File bytes into a flat list of note dicts scaled to 480 PPQ."""
+class ParsedMidi(list):
+    """Legacy note sequence with named access to the conductor and channel clips.
+
+    SMF has no clip boundaries, so each track/channel becomes one clip at tick 0.
+    Both result["notes"] and iteration expose the original flat note format.
+    """
+
+    def __init__(self):
+        super().__init__()
+        self.tempo_map = []
+        self.meter_map = []
+        self.clips = []
+        self.cc_events = []
+        self.pitch_bend = []
+        self.aftertouch = []
+
+    @property
+    def notes(self):
+        return list(self)
+
+    def __getitem__(self, key):
+        if isinstance(key, str):
+            if key == "notes" or key in vars(self):
+                return getattr(self, key)
+            raise KeyError(key)
+        return super().__getitem__(key)
+
+    def __contains__(self, item):
+        if isinstance(item, str):
+            return item == "notes" or item in vars(self)
+        return super().__contains__(item)
+
+    def get(self, key, default=None):
+        return self[key] if key == "notes" or key in vars(self) else default
+
+
+def parse(data: bytes) -> ParsedMidi:
+    """Read SMF notes and timed events, scaling all positions to 480 PPQ."""
     if len(data) < 14 or data[:4] != b"MThd":
         raise ValueError("Not a valid Standard MIDI File (missing MThd)")
     hlen, _fmt, ntracks, division = struct.unpack(">IHHH", data[4:14])
@@ -288,9 +393,9 @@ def parse(data: bytes) -> list[dict[str, int]]:
         raise ValueError("SMPTE MIDI time division is unsupported")
     scale = PPQ / float(division)
     pos = 8 + hlen
-    notes: list[dict[str, int]] = []
+    result = ParsedMidi()
 
-    for _ in range(ntracks):
+    for track_idx in range(ntracks):
         if pos + 8 > len(data) or data[pos : pos + 4] != b"MTrk":
             break
         tlen = struct.unpack(">I", data[pos + 4 : pos + 8])[0]
@@ -298,10 +403,13 @@ def parse(data: bytes) -> list[dict[str, int]]:
         end = min(len(data), pos + tlen)
         tick = 0
         running_status = 0
-        active: dict[tuple[int, int], tuple[int, int]] = {}
+        active = defaultdict(deque)
+        channels = {}
+        ramp_end = 0
         while pos < end:
             delta, pos = _vlq_decode(data, pos)
             tick += delta
+            scaled = round(tick * scale)
             if pos >= end:
                 break
             status = data[pos]
@@ -314,30 +422,63 @@ def parse(data: bytes) -> list[dict[str, int]]:
             if status == 0xFF:
                 if pos >= end:
                     break
-                _meta_type = data[pos]
+                meta_type = data[pos]
                 pos += 1
                 mlen, pos = _vlq_decode(data, pos)
+                if pos + mlen > end:
+                    raise ValueError("Truncated MIDI meta event")
+                payload = data[pos:pos + mlen]
                 pos += mlen
+                if meta_type == 0x51 and mlen == 3 and tick >= ramp_end:
+                    us = int.from_bytes(payload, "big")
+                    if us:
+                        result.tempo_map.append(dict(tick=scaled, bpm=60_000_000 / us, curve="step"))
+                elif (meta_type == 0x7F and payload.startswith(_TEMPO_TAG)
+                      and mlen == len(_TEMPO_TAG) + 17 and result.tempo_map
+                      and result.tempo_map[-1]["tick"] == scaled):
+                    bpm, linear, stop = struct.unpack(">d?Q", payload[len(_TEMPO_TAG):])
+                    if 20 <= bpm <= 320:
+                        result.tempo_map[-1].update(bpm=bpm, curve="linear" if linear else "step")
+                        ramp_end = stop if linear else tick
+                elif meta_type == 0x58 and mlen == 4:
+                    result.meter_map.append(dict(tick=scaled, numerator=payload[0], denominator=1 << payload[1]))
             elif status in (0xF0, 0xF7):
                 slen, pos = _vlq_decode(data, pos)
                 pos += slen
             else:
                 kind = status & 0xF0
                 chan = status & 0x0F
+                if chan not in channels:
+                    channels[chan] = dict(track_index=track_idx, channel=chan, start_tick=0,
+                                          notes=[], cc_events=[], pitch_bend=[], aftertouch=[])
+                clip = channels[chan]
                 if kind in (0xC0, 0xD0):
+                    if pos >= end:
+                        break
+                    if kind == 0xD0:
+                        clip["aftertouch"].append(dict(tick=scaled, value=data[pos]))
+                    else:
+                        clip["program"] = data[pos]
                     pos += 1
                 elif kind in (0x80, 0x90, 0xA0, 0xB0, 0xE0):
                     if pos + 2 > end:
                         break
                     d1, d2 = data[pos], data[pos + 1]
                     pos += 2
-                    if kind == 0x90 and d2 > 0:
-                        active[(chan, d1)] = (tick, d2)
+                    if kind == 0xB0:
+                        clip["cc_events"].append(dict(tick=scaled, cc=d1, value=d2))
+                        if d1 in (0, 32):
+                            clip["bank_msb" if d1 == 0 else "bank_lsb"] = d2
+                    elif kind == 0xE0:
+                        clip["pitch_bend"].append(dict(tick=scaled, value=(d2 << 7) + d1 - 8192))
+                    elif kind == 0xA0:
+                        clip["aftertouch"].append(dict(tick=scaled, pitch=d1, value=d2))
+                    elif kind == 0x90 and d2 > 0:
+                        active[chan, d1].append((tick, d2))
                     elif kind == 0x80 or (kind == 0x90 and d2 == 0):
-                        started = active.pop((chan, d1), None)
-                        if started is not None:
-                            s_tick, vel = started
-                            notes.append(
+                        if active[chan, d1]:
+                            s_tick, vel = active[chan, d1].popleft()
+                            clip["notes"].append(
                                 {
                                     "pitch": int(d1),
                                     "start_tick": int(round(s_tick * scale)),
@@ -348,5 +489,13 @@ def parse(data: bytes) -> list[dict[str, int]]:
                 else:
                     break
         pos = end
-    notes.sort(key=lambda n: (n["start_tick"], n["pitch"]))
-    return notes
+        for clip in channels.values():
+            clip["notes"].sort(key=lambda n: (n["start_tick"], n["pitch"]))
+            result.extend(clip["notes"])
+            result.clips.append(clip)
+            for key in ("cc_events", "pitch_bend", "aftertouch"):
+                result[key].extend(clip[key])
+    result.sort(key=lambda n: (n["start_tick"], n["pitch"]))
+    for key in ("tempo_map", "meter_map", "cc_events", "pitch_bend", "aftertouch"):
+        result[key].sort(key=lambda event: event["tick"])
+    return result

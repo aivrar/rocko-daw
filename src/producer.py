@@ -98,6 +98,33 @@ STYLE_TEMPLATES = {
         "breakbeat_kit", "minimal_hats", "trap_808_sub", "fm_pluck_arp", "dark_drone",
         "reverse_cymbal_swell", "sub_impact"),
 }
+for _name, _spec in STYLE_TEMPLATES.items():
+    _spec["style"] = _name
+
+# Prompts are matched as whole words once "_", "-" and "&" are normalised, so
+# "metallic" is not metal, "warehouse" is not house and "Rocko" is not rock.
+_STYLE_WORDS = (*((name.replace("_", " "), name) for name in STYLE_TEMPLATES),
+                ("trap", "trap_808"), ("techno", "dark_minimal_techno"))
+_UNSUPPORTED_GENRE_RE = re.compile(
+    r"\b(?:jazz|rock|metal|thrash|punk|boom ?bap|lo ?fi|dnb|d and b|drum and bass|drum n bass|liquid|dubstep|funk|soul|"
+    r"orchestral|symphony|waltz|classical|blues|reggae|country|bossa|pop|rnb|r and b|folk)\b")
+
+
+def _prompt_words(prompt):
+    return " ".join(re.sub(r"[_\-]", " ", prompt.lower()).replace("&", " and ").split())
+
+
+def _prompt_style(prompt):
+    """Return the native style a prompt names, or None when it names none."""
+    words = _prompt_words(prompt)
+    return next((style for phrase, style in _STYLE_WORDS if re.search(rf"\b{re.escape(phrase)}\b", words)), None)
+
+
+def _refuse_unsupported_genre(prompt):
+    if _prompt_style(prompt) is None and _UNSUPPORTED_GENRE_RE.search(_prompt_words(prompt)):
+        raise ProducerError("producer.unsupported_style",
+                            "Requested genre in prompt is not yet covered by native templates "
+                            f"({', '.join(STYLE_TEMPLATES)}); specify an explicit style or compose with MIDI/instruments.")
 
 
 def _integer(args, key, default, low, high):
@@ -111,9 +138,11 @@ def _settings(args, proj, *, takes=False):
     prompt = args.get("prompt", "")
     if not isinstance(prompt, str) or len(prompt) > 1000:
         raise ProducerError("producer.bad_field", "prompt must be at most 1000 characters")
-    words = prompt.lower().replace("_", " ").replace("-", " ")
-    inferred = next((s for s in STYLE_TEMPLATES if s.replace("_", " ") in words), None)
-    style = args.get("style", inferred or ("trap_808" if "trap" in words else "dark_minimal_techno"))
+    # Takes may go to ACE-Step, which is not limited to the native templates. _takes
+    # applies the same refusal once it knows the synth kit will render them.
+    if "style" not in args and not takes:
+        _refuse_unsupported_genre(prompt)
+    style = args.get("style", _prompt_style(prompt) or "dark_minimal_techno")
     if not isinstance(style, str) or style not in STYLE_TEMPLATES:
         raise ProducerError("producer.bad_field", "Unknown producer style")
     spec = STYLE_TEMPLATES[style]
@@ -167,6 +196,11 @@ def _part(id_, name, preset, role, gain, mask, rack, template):
     return part
 
 
+def _is_berlin_minimal(style, brief):
+    """The Berlin parts, pacing and dark filter moves belong to one style, not to every sparse brief."""
+    return style == "dark_minimal_techno" and brief["density"] == "minimal"
+
+
 def _session_parts(spec, brief):
     tracks = spec["tracks"]
     for item, part in zip(tracks, PARTS):
@@ -176,7 +210,7 @@ def _session_parts(spec, brief):
         rack = {"highpass": {"frequency": 150}, "eq3": {"mid_gain": -1.5},
                 "compressor": {"threshold": -15, "ratio": 2.5}, "saturator": {"wet": .2}}
         item["fx_chain"] = fx.normalize([dict(e, params=rack[e["type"]]) for e in item["fx_chain"]])
-    if brief["density"] == "minimal":
+    if _is_berlin_minimal(spec["style"], brief):
         kick, tops, bass, motif, texture, lift, accent = tracks
         tracks = [
             _part("kick", "Kick", "techno_kick_4x4", "kick", 1.45, (0,1,2,4,5),
@@ -207,6 +241,8 @@ def _session_parts(spec, brief):
         tracks.append(_part("chords", "Chords", "phrygian_stab", "chord", .38, (2,3,4),
                             [{"type":"highpass", "params":{"frequency":170}}, {"type":"eq3"}], tracks[3]))
     foreground = [item for item in tracks if item["role"] in FOREGROUND_ROLES]
+    if spec["style"] == "ambient":
+        foreground.sort(key=lambda item: item["role"] != "pad")  # A one-voice ambient brief keeps its pad.
     excluded = {item["id"] for item in foreground[brief["max_foreground_melodies"]:]}
     return [item for item in tracks if item["id"] not in excluded]
 
@@ -216,7 +252,7 @@ def build_session_plan(app_dir: Path, proj: dict, args: dict) -> dict:
     spec = deepcopy(STYLE_TEMPLATES[plan["style"]])
     bars = plan["bars"]
     brief = _brief(args, plan["style"], plan["root"], plan["scale"])
-    minimal = brief["density"] == "minimal"
+    minimal = _is_berlin_minimal(plan["style"], brief)
     chord_args = {"root": plan["root"], "scale": plan["scale"], "preset": spec["progression"]}
     if brief["harmonic_mode"] == "pedal":
         chord_args["numerals"] = ["i" if theory.SCALES[plan["scale"]][2] == 3 else "I"]
@@ -324,8 +360,9 @@ class _Renders:
                        "seamless_loop_ms": 40, "loop_crossfade_ms": 40, "fade_in_ms": 0, "fade_out_ms": 0, **options,
                        "synth_preset": preset, "target_bars": bars}
             if variation:
-                # Gentle tuning and brightness differences even on deterministic oscillators.
-                options.update(pitch_semitones=((seed % 7) - 3) * .018, lowpass_hz=11500 + (seed * 997 % 8200))
+                # Brightness separates takes of deterministic oscillators. Detuning is varispeed
+                # here, so it would also change the loop length and drift off the grid.
+                options["lowpass_hz"] = 11500 + (seed * 997 % 8200)
         else:
             render = backends.ace_flash_render
             render_kwargs = {"created_files": self.files, "deadline": self.deadline}
@@ -438,15 +475,13 @@ def _session(batch, proj, args):
                 else 2 if key in ("motif", "texture", "chords", "tops", "perc") and brief["density"] != "balanced"
                 else 2 if key in ("motif", "texture") else 1)
         tracks.append(track)
-        variants = {}
+        ref = None
         for placement in (p for p in plan["clips"] if p["track_id"] == key):
             start, length, section = placement["start_tick"], placement["length_ticks"], placement["section"]
-            root = plan["root"]
-            if brief["harmonic_mode"] == "progressive" and item["role"] in FOREGROUND_ROLES | LOW_ROLES:
-                marker = next(m for m in reversed(plan["chords"]) if m["tick"] <= start)
-                root = re.match(r"[A-G][#b]?", marker["name"]).group()
-            if root not in variants:
-                options = {"root": root, "scale": plan["scale"], "prompt": args.get("prompt", ""), "darkness": brief["darkness"]}
+            if ref is None:
+                # Every part renders in the project key. Moving the whole scale to each
+                # chord root would put notes outside it.
+                options = {"root": plan["root"], "scale": plan["scale"], "prompt": args.get("prompt", ""), "darkness": brief["darkness"]}
                 if brief["density"] != "balanced":
                     options.update(seamless_loop_ms=40, loop_crossfade_ms=40, fade_in_ms=0, fade_out_ms=0)
                     if item["role"] in FOREGROUND_ROLES | {"fx"}:
@@ -457,9 +492,7 @@ def _session(batch, proj, args):
                     options.update(seamless_loop_ms=0, loop_crossfade_ms=0, fade_in_ms=1, fade_out_ms=3)
                 ref = batch.render((seed + i) % 2**32, preset=item["preset"], role=item["role"], bars=bars, **options)
                 ref["provenance"] = provenance
-                variants[root] = ref
                 refs.append(ref)
-            ref = variants[root]
             clip = _clip(tid, ref, start, length)
             sec_gains = (-1.0, 0.0, 1.0, -1.0, 2.0, -1.5) if brief["density"] == "minimal" else (-3, -1, 0, -3, 0, -4)
             clip.update(loop_enabled=length > bars * BAR, loop_length_ticks=bars * BAR,
@@ -830,8 +863,9 @@ def _set_effect(track, kind, params):
     rack = deepcopy(track.get("fx_chain", []))
     effect = next((e for e in rack if e.get("type") == kind), None)
     if effect is None:
-        if len(rack) >= 6:
-            rack.pop()  # Reserve an insert for the requested corrective effect.
+        if len(rack) >= fx.MAX_CHAIN:
+            name = str(track.get("name") or track.get("id"))[:80]
+            raise ProducerError("fx.chain_full", f"'{name}' already has {fx.MAX_CHAIN} inserts; remove one before adding a {kind}")
         effect = {"type":kind, "params":{}}
         rack.append(effect)
     effect.setdefault("params", {}).update(params)
@@ -1032,6 +1066,8 @@ def _takes(batch, proj, args):
         engine = "ace_step" if backends.detect_ace_step(batch.folder)["ready"] else "synth_kit"
     if engine not in ("ace_step", "synth_kit"):
         raise ProducerError("producer.bad_field", "Unknown engine")
+    if engine == "synth_kit" and not args.keys() & {"style", "preset"}:
+        _refuse_unsupported_genre(prompt)
     parts = STYLE_TEMPLATES[settings["style"]]["tracks"]
     tokens = prompt.lower().replace("_", " ").split()
     matching = next((t for t in parts if t["id"] in tokens or t["role"] in tokens), None)

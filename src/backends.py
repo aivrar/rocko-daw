@@ -17,6 +17,7 @@ except ImportError:  # pragma: no cover - Windows host fallback
 import hashlib
 import hmac
 import json
+import math
 import os
 from pathlib import Path, PurePosixPath
 import re
@@ -1821,6 +1822,153 @@ def _extract_audio_bytes_from_http(resp, raw_body: bytes) -> bytes:
         raise BackendError("ace_step.render_failed", "ACE-Step returned invalid base64 audio") from None
 
 
+ACE_TASKS = ("text2music", "cover", "repaint", "lego", "extract", "complete")
+_ACE_BASE_TASKS = frozenset({"lego", "extract", "complete"})  # Only ACE-Step base checkpoints support these.
+_ACE_TRACKS = ("vocals", "backing_vocals", "drums", "bass", "guitar", "keyboard",
+               "percussion", "strings", "synth", "fx", "brass", "woodwinds")
+_ACE_METERS = {"2/4": "2", "3/4": "3", "4/4": "4", "6/8": "6"}
+_ACE_KEY_RE = re.compile(r"[A-Ga-g](?:#|b|♯|♭)?(?: ?(?:major|minor|maj|min|m))?\Z")
+_ACE_CFG_SCALE = 4.0
+MAX_ACE_SOURCE_BYTES = 128 * 1024 * 1024
+
+
+def _ace_seconds(args: dict, name: str) -> float | None:
+    value = args.get(name)
+    if value is None:
+        return None
+    if type(value) not in (int, float) or not 0 <= value <= 600:
+        raise BackendError("backend.bad_field", f"{name} must be a number 0..600")
+    return float(value)
+
+
+def _ace_options(con: sqlite3.Connection, pid: str, args: dict, app_root: Path) -> tuple[dict, Path | None]:
+    """Validate the musical and audio-editing options shared by every ACE-Step route."""
+    task = args.get("task_type") or "text2music"
+    if task not in ACE_TASKS:
+        raise BackendError("backend.bad_field", f"task_type must be one of {', '.join(ACE_TASKS)}")
+    options: dict = {"task_type": task}
+
+    cfg_scale = args.get("cfg_scale")
+    if cfg_scale is not None:
+        if type(cfg_scale) not in (int, float) or not 0 <= cfg_scale <= 20:
+            raise BackendError("backend.bad_field", "cfg_scale must be a number 0..20")
+        options["cfg_scale"] = float(cfg_scale)
+    elif task not in _ACE_BASE_TASKS:
+        options["cfg_scale"] = _ACE_CFG_SCALE
+
+    key = args.get("key")
+    if key is not None:
+        key = key.strip() if isinstance(key, str) else ""
+        if not _ACE_KEY_RE.match(key):
+            raise BackendError("backend.bad_field", "key must look like 'F minor', 'C# major' or 'Am'")
+        options.update(key=key, keyscale=key)
+    meter = args.get("time_signature")
+    if meter is not None:
+        meter = next((name for name, beats in _ACE_METERS.items() if str(meter).strip() in (name, beats)), None)
+        if meter is None:
+            raise BackendError("backend.bad_field", f"time_signature must be one of {', '.join(_ACE_METERS)}")
+        options.update(time_signature=meter, timesignature=_ACE_METERS[meter])
+
+    ref_id, raw_path = args.get("source_audio_ref_id"), args.get("src_audio_path")
+    source = None
+    if ref_id is not None and raw_path is not None:
+        raise BackendError("backend.bad_field", "Provide source_audio_ref_id or src_audio_path, not both")
+    if ref_id is not None:
+        row = con.execute("SELECT record_json FROM daw_records WHERE project_id=? AND section='audio_refs' AND id=?",
+                          (pid, str(ref_id))).fetchone()
+        if row is None:
+            raise BackendError("backend.not_found", f"Audio ref {str(ref_id)[:80]!r} not found in this project")
+        raw_path = json.loads(row[0]).get("relative_path") or ""
+    if raw_path is not None:
+        source = resolve_project_audio_path(app_root, raw_path)
+        if source.stat().st_size > MAX_ACE_SOURCE_BYTES:
+            raise BackendError("backend.bad_field", "Source audio exceeds the 128 MiB limit")
+    if (source is None) != (task == "text2music"):
+        raise BackendError("backend.bad_field", "text2music takes no source audio" if source is not None else
+                           f"task_type {task!r} requires source_audio_ref_id or src_audio_path")
+
+    start, end = _ace_seconds(args, "repaint_start_s"), _ace_seconds(args, "repaint_end_s")
+    if task == "repaint":
+        start = start or 0.0
+        if end is None or end <= start:
+            raise BackendError("backend.bad_field", "repaint requires repaint_end_s greater than repaint_start_s")
+        # The Omni worker reads mask_*_s; upstream ACE-Step servers read repaint_*.
+        options.update(repaint_start=start, repaint_end=end, repaint_start_s=start, repaint_end_s=end,
+                       mask_start_s=start, mask_end_s=end)
+    elif start is not None or end is not None:
+        raise BackendError("backend.bad_field", "repaint_start_s and repaint_end_s require task_type 'repaint'")
+
+    names = args.get("track_name")
+    if task in _ACE_BASE_TASKS:
+        tracks = [item.strip().lower() for item in names.split(",")] if isinstance(names, str) else []
+        if not tracks or any(item not in _ACE_TRACKS for item in tracks) or (task != "complete" and len(tracks) > 1):
+            count = "one or more comma-separated names" if task == "complete" else "one name"
+            raise BackendError("backend.bad_field", f"{task} requires track_name with {count} from {', '.join(_ACE_TRACKS)}")
+        options["track_name"] = ",".join(tracks)
+    elif names is not None:
+        raise BackendError("backend.bad_field", "track_name requires task_type lego, extract or complete")
+    return options, source
+
+
+def _best_cuda_device() -> str | None:
+    """Return the nvidia-smi index of the GPU with the most memory (an RTX 3090 wins a tie)."""
+    binary = shutil.which("nvidia-smi")
+    if not binary:
+        return None
+    try:
+        proc = subprocess.run([binary, "--query-gpu=index,memory.total,name", "--format=csv,noheader,nounits"],
+                              capture_output=True, text=True, timeout=10, check=False)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    gpus = []
+    for line in (proc.stdout or "").splitlines():
+        parts = [item.strip() for item in line.split(",", 2)]
+        if len(parts) == 3 and parts[0].isdigit() and parts[1].isdigit():
+            gpus.append((int(parts[1]), "3090" in parts[2], -int(parts[0])))
+    return str(-max(gpus)[2]) if proc.returncode == 0 and gpus else None
+
+
+def _select_cuda_device(env: dict[str, str]) -> None:
+    if "CUDA_VISIBLE_DEVICES" in env:
+        return
+    device = _best_cuda_device()
+    env["CUDA_VISIBLE_DEVICES"] = device or "0"
+    if device is not None:
+        # nvidia-smi numbers GPUs by PCI bus. CUDA's own default order is fastest first.
+        env["CUDA_DEVICE_ORDER"] = "PCI_BUS_ID"
+
+
+_OMNI_RUNNER = """\
+import base64, json, sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+import ace_step_loaders as asl, config
+cfg = json.loads(Path(sys.argv[2]).read_text(encoding='utf-8'))
+task = cfg.get('task_type') or 'text2music'
+model = 'ace-1.5'
+if task in ('lego', 'extract', 'complete'):
+    model = next((m for m in ('ace-base', 'ace-xl-base') if config.is_ace_step_model_installed(m)), None)
+    if model is None:
+        sys.exit(task + ' needs an ACE-Step base checkpoint (ace-base or ace-xl-base)')
+st = asl._AceStepState()
+asl.load_model(st, model, bf16=True, cpu_offload=False)
+lm_id = next((c for c in ('ace-lm-1.7b','ace-lm-4b','ace-lm-0.6b') if config.ace_step_lm_available_path(c)), None)
+if lm_id: asl.load_lm(st, lm_id, lm_device='cuda:0')
+req = {'prompt': cfg['prompt'], 'lyrics': cfg.get('lyrics') or '[Instrumental]',
+       'duration_s': float(cfg['duration_s']), 'bpm': int(cfg['bpm']), 'timesignature': cfg.get('timesignature') or '4',
+       'thinking': bool(lm_id), 'use_cot_metas': False, 'use_cot_caption': False, 'use_cot_language': False}
+if model == 'ace-1.5': req['steps'] = 8
+for name in ('seed', 'cfg_scale', 'keyscale', 'mask_start_s', 'mask_end_s', 'track_name'):
+    if cfg.get(name) is not None: req[name] = cfg[name]
+if cfg.get('src_audio_path'):
+    req['init_audio_base64'] = base64.b64encode(Path(cfg['src_audio_path']).read_bytes()).decode('ascii')
+infer = {'text2music': asl.infer_generate, 'cover': asl.infer_cover, 'repaint': asl.infer_repaint,
+         'lego': asl.infer_lego, 'extract': asl.infer_extract, 'complete': asl.infer_complete}[task]
+res = infer(st, req)
+Path(sys.argv[3]).write_bytes(base64.b64decode(res['audio_base64']))
+"""
+
+
 def _try_ace_http_render(
     base_url: str,
     payload: dict,
@@ -1831,7 +1979,10 @@ def _try_ace_http_render(
     clean = validate_loopback_url(base_url)
     body = json.dumps(payload, separators=(",", ":")).encode("utf-8")
     end_time = deadline if deadline is not None else (time.monotonic() + timeout_seconds)
-    for route in ("/infer/ace_generate", "/generate"):
+    # /infer/ace_generate is text-only, so an edit must never fall back to it.
+    task = payload.get("task_type", "text2music")
+    task_route = "/infer/ace_generate" if task == "text2music" else f"/infer/ace_{task}"
+    for route in (task_route, "/generate"):
         remaining = end_time - time.monotonic()
         if remaining <= 0:
             raise BackendError("ace_step.timeout", f"ACE-Step render timed out after {timeout_seconds}s")
@@ -1879,7 +2030,7 @@ def _try_ace_http_render(
             if time.monotonic() >= end_time:
                 raise BackendError("ace_step.timeout", f"ACE-Step render timed out after {timeout_seconds}s") from None
             return None, endpoint
-    return None, f"{clean}/infer/ace_generate"
+    return None, f"{clean}{task_route}"
 
 
 def ace_flash_render(con: sqlite3.Connection, project: dict, args: dict, app_dir: Path, *,
@@ -1898,7 +2049,11 @@ def ace_flash_render(con: sqlite3.Connection, project: dict, args: dict, app_dir
     start_tick = args.get("start_tick", 0)
     if type(start_tick) is not int or not 0 <= start_tick <= 48_000_000:
         raise BackendError("backend.bad_field", "start_tick must be an integer 0..48000000")
-    duration = args.get("duration_seconds", 30)
+    options, source_audio = _ace_options(con, pid, args, app_root)
+    default_duration = 30
+    if source_audio is not None and source_audio.suffix.lower() == ".wav":
+        default_duration = max(5, min(360, math.ceil(inspect_wav_file(source_audio)["duration_s"])))
+    duration = args.get("duration_seconds", default_duration)
     if type(duration) is not int or not (5 <= duration <= 360):
         raise BackendError("backend.bad_field", "duration_seconds must be an integer 5..360")
     bpm = args.get("bpm", int(project.get("bpm") or 120))
@@ -1932,13 +2087,18 @@ def ace_flash_render(con: sqlite3.Connection, project: dict, args: dict, app_dir
         "prompt": prompt,
         "duration": duration,
         "duration_seconds": duration,
+        "duration_s": duration,  # The field the Omni worker reads; it renders 60 s without it.
         "bpm": bpm,
         "model": model,
+        **options,
     }
     if lyrics:
         payload["lyrics"] = lyrics
     if seed is not None:
         payload["seed"] = seed
+    if source_audio is not None:
+        payload.update(src_audio_path=str(source_audio),
+                       init_audio_base64=base64.b64encode(source_audio.read_bytes()).decode("ascii"))
 
     render_limit = time.monotonic() + timeout_s
     deadline = min(deadline, render_limit) if deadline is not None else render_limit
@@ -1956,8 +2116,10 @@ def ace_flash_render(con: sqlite3.Connection, project: dict, args: dict, app_dir
                 endpoint_used = ep
                 break
 
-        # 2. Fall back to installed acemusic CLI if present
-        if not source_used:
+        # 2. Fall back to installed acemusic CLI if present (text-to-music only)
+        if not source_used and source_audio is None:
+            # The CLI has no key or meter switches, so they go in the caption.
+            cli_prompt = ", ".join([prompt, *(options[name] for name in ("key", "time_signature") if name in options)])
             rt_cli = ace_flash.detect_runtime(app_root)
             cli_bin = str(rt_cli.get("binary") or "")
             if cli_bin:
@@ -1977,10 +2139,10 @@ def ace_flash_render(con: sqlite3.Connection, project: dict, args: dict, app_dir
                     remaining = deadline - time.monotonic()
                     if remaining <= 0:
                         raise BackendError("ace_step.timeout", f"acemusic timed out after {timeout_s}s")
-                    options = [item for key, value in flags.items() for item in (key, str(value))]
+                    switches = [item for key, value in flags.items() for item in (key, str(value))]
                     try:
                         proc = subprocess.run(
-                            [*cmd, *options, "--", prompt],
+                            [*cmd, *switches, "--", cli_prompt],
                             env=env,
                             capture_output=True,
                             text=True,
@@ -2014,31 +2176,14 @@ def ace_flash_render(con: sqlite3.Connection, project: dict, args: dict, app_dir
                     raise BackendError("ace_step.timeout", f"ACE-Step render timed out after {timeout_s}s")
                 runner_py = tmp_dir / f"ace-omni-run-{os.getpid()}-{time.time_ns()}.py"
                 req_json = tmp_dir / f"ace-omni-req-{os.getpid()}-{time.time_ns()}.json"
-                runner_code = (
-                    "import base64, json, os, sys\n"
-                    "from pathlib import Path\n"
-                    "sys.path.insert(0, sys.argv[1])\n"
-                    "import ace_step_loaders as asl, config\n"
-                    "cfg = json.loads(Path(sys.argv[2]).read_text(encoding='utf-8'))\n"
-                    "st = asl._AceStepState()\n"
-                    "asl.load_model(st, 'ace-1.5', bf16=True, cpu_offload=False)\n"
-                    "lm_id = next((c for c in ('ace-lm-1.7b','ace-lm-4b','ace-lm-0.6b') if config.ace_step_lm_available_path(c)), None)\n"
-                    "if lm_id: asl.load_lm(st, lm_id, lm_device='cuda:0')\n"
-                    "req = {'prompt': cfg['prompt'], 'lyrics': cfg.get('lyrics') or '[Instrumental]', "
-                    "'duration_s': float(cfg['duration_s']), 'bpm': int(cfg['bpm']), 'timesignature': '4', "
-                    "'steps': 8, 'cfg': 4.0, 'thinking': bool(lm_id), 'use_cot_metas': False, 'use_cot_caption': False, 'use_cot_language': False}\n"
-                    "if cfg.get('seed') is not None: req['seed'] = int(cfg['seed'])\n"
-                    "res = asl.infer_generate(st, req)\n"
-                    "Path(sys.argv[3]).write_bytes(base64.b64decode(res['audio_base64']))\n"
-                )
+                request = {**options, "prompt": prompt, "lyrics": lyrics, "duration_s": duration, "bpm": bpm, "seed": seed}
+                if source_audio is not None:
+                    request["src_audio_path"] = str(source_audio)
                 try:
-                    runner_py.write_text(runner_code, encoding="utf-8")
-                    req_json.write_text(
-                        json.dumps({"prompt": prompt, "lyrics": lyrics, "duration_s": duration, "bpm": bpm, "seed": seed}),
-                        encoding="utf-8",
-                    )
+                    runner_py.write_text(_OMNI_RUNNER, encoding="utf-8")
+                    req_json.write_text(json.dumps(request), encoding="utf-8")
                     gpu_env = dict(env)
-                    gpu_env.setdefault("CUDA_VISIBLE_DEVICES", "0")
+                    _select_cuda_device(gpu_env)
                     remaining = deadline - time.monotonic()
                     if remaining <= 0:
                         raise BackendError("ace_step.timeout", "ACE-Step render deadline reached")

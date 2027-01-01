@@ -28,9 +28,12 @@ EFFECTS = {
 }
 
 
+MAX_CHAIN = 12
+
+
 def normalize(chain):
-    if not isinstance(chain, list) or len(chain) > 6:
-        raise ValueError("chain must be a list of at most six effects")
+    if not isinstance(chain, list) or len(chain) > MAX_CHAIN:
+        raise ValueError(f"chain must be a list of at most {MAX_CHAIN} effects")
     result = []
     for effect in chain:
         if not isinstance(effect, dict) or effect.keys() - {"type", "params", "enabled"}:

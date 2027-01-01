@@ -10,6 +10,7 @@ from pathlib import Path
 import shutil
 import stat
 import subprocess
+import tempfile
 import uuid
 import wave
 
@@ -417,6 +418,78 @@ def render_builtin(app_dir: Path, project: dict) -> dict:
     }
 
 
+def _find_fluidsynth() -> str | None:
+    return shutil.which("fluidsynth")
+
+
+def _valid_instrument(path: Path, rate: int, depths: tuple[int, ...]) -> bool:
+    if _is_symlink_or_junction(path) or not path.is_file():
+        return False
+    try:
+        with wave.open(str(path), "rb") as wav:
+            channels, width, sr, frames = wav.getparams()[:4]
+            if channels != 2 or sr != rate or width * 8 not in depths or frames <= 0:
+                return False
+            wav.setpos(frames - 1)
+            return len(wav.readframes(1)) == 2 * width
+    except (OSError, EOFError, wave.Error, ValueError, OverflowError):
+        return False
+
+
+def render_track_wav(app_dir: Path, project: dict, track_id: str, *,
+                     sample_rate: int = 48000, bit_depth: int = 24) -> Path | None:
+    """Cache the isolated, pre-mixer FluidSynth output for one audible MIDI track."""
+    track = next((t for t in _audible_midi_tracks(project) if t["id"] == track_id), None)
+    fs = _find_fluidsynth()
+    if not track or not fs:
+        return None
+    sf = _find_soundfont(app_dir)
+    if sf is None:
+        return None
+    if (type(sample_rate) is not int or not 8000 <= sample_rate <= 192000
+            or type(bit_depth) is not int or bit_depth not in (16, 24)):
+        raise RenderError("render.bad_field", "Invalid instrument sample rate or bit depth")
+    smf = midi_io.build({**project, "tracks": [track]})
+    if not midi_io.parse(smf):  # Includes trims, mutes and loop expansion.
+        return None
+    settings = [str(Path(sf).resolve()), sample_rate, bit_depth, track.get("bank_msb"),
+                track.get("bank_lsb"), midi_io.gm_program(track)]
+    digest = hashlib.sha256(smf + json.dumps(settings).encode()).hexdigest()
+    cache = app_dir / "data" / "cache" / "instruments"
+    backends.assert_off_c_drive(cache, "instrument cache")
+    if any(_is_symlink_or_junction(p) for p in (cache, *cache.absolute().parents)):
+        raise RenderError("render.symlink_forbidden", "Instrument cache must not traverse links")
+    cache.mkdir(parents=True, exist_ok=True)
+    target = _checked_render_target(cache, f"fs-{digest[:16]}.wav")
+    depths = (24, 16) if bit_depth == 24 else (16,)
+    if _valid_instrument(target, sample_rate, depths):
+        return target
+
+    env = backends.runtime_tmp_env(app_dir)[0]
+    bank = ["-o", "synth.midi-bank-select=mma"] if track.get("bank_lsb") else []
+    with tempfile.TemporaryDirectory(dir=cache) as stage:
+        mid, wav = Path(stage) / "track.mid", Path(stage) / "track.wav"
+        mid.write_bytes(smf)
+        formats = (["-O", "s24"], []) if bit_depth == 24 else ([],)
+        for fmt in formats:
+            wav.unlink(missing_ok=True)
+            cmd = [fs, "-ni", "-r", str(sample_rate), *fmt, *bank,
+                   "-T", "wav", "-F", str(wav), str(sf), str(mid)]
+            try:
+                proc = subprocess.run(cmd, env=env, capture_output=True, text=True,
+                                      errors="replace", timeout=120, check=False)
+            except (OSError, subprocess.TimeoutExpired) as exc:
+                raise RenderError("fluidsynth.failed", str(exc)) from exc
+            if _is_symlink_or_junction(wav):
+                raise RenderError("render.symlink_forbidden", "Linked FluidSynth output")
+            if proc.returncode == 0 and _valid_instrument(wav, sample_rate, depths):
+                _checked_render_target(cache, target.name)
+                os.replace(wav, target)
+                return target
+        detail = (proc.stderr or proc.stdout or "Invalid or truncated PCM output").strip()
+        raise RenderError("fluidsynth.failed", f"FluidSynth failed ({proc.returncode}) {detail[:240]}")
+
+
 def render(
     app_dir: Path,
     project_id: str,
@@ -435,7 +508,7 @@ def render(
             raise RenderError("render.project_required", "project dict is required for builtin render")
         return render_builtin(app_dir, project)
 
-    fs = shutil.which("fluidsynth")
+    fs = _find_fluidsynth()
     sf = _find_soundfont(app_dir) if fs else None
 
     if mode == "auto" and (not fs or sf is None):
