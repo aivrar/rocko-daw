@@ -1,9 +1,79 @@
 // Zero-dependency polyphonic Web Audio synthesizer, rolling lookahead audio-clip
 // scheduler, live automation & send-FX mixer, and stereo bus metering for Rocko DAW.
-import { buildRack } from './fx_rack.js';
+import { buildRack, sidechainParams } from './fx_rack.js';
 
 const LOOKAHEAD_SEC = 0.25;
 const SCHEDULER_INTERVAL_MS = 40;
+const isFrozen = track => Boolean(track?.frozen && track.frozen_audio_ref_id);
+
+// Match the offline pair ordering, including multiple takes inside a bed.
+// Each pair has its own gain stage so simultaneous envelopes multiply.
+function overlapPlan(clips, rate, ticksPerSec) {
+  const lanes = new Map(), windows = new Map();
+  const frames = ticks => Math.round((ticks || 0) / ticksPerSec * rate);
+  for (const clip of clips) {
+    if (!clip?.audio_ref_id || clip.muted || !(clip.length_ticks > 0)) continue;
+    if (!lanes.has(clip.track_id)) lanes.set(clip.track_id, []);
+    const start = frames(clip.start_tick);
+    lanes.get(clip.track_id).push({ clip, start, end: start + frames(clip.length_ticks) });
+    windows.set(clip, []);
+  }
+  for (const lane of lanes.values()) {
+    lane.sort((a, b) => a.start - b.start || b.end - a.end);
+    for (let i = 0; i < lane.length; i++) {
+      const a = lane[i];
+      for (let j = i + 1; j < lane.length; j++) {
+        const b = lane[j];
+        if (b.start >= a.end) break;
+        const contained = b.end < a.end;
+        const end = Math.min(a.end, b.end);
+        const mid = contained ? Math.floor((b.start + end) / 2) : end;
+        if (contained || !a.clip.fade_out_ticks) windows.get(a.clip).push([b.start, mid, false]);
+        if (!b.clip.fade_in_ticks) windows.get(b.clip).push([b.start, mid, true]);
+        if (contained) {
+          windows.get(a.clip).push([mid, end, true]);
+          if (!b.clip.fade_out_ticks) windows.get(b.clip).push([mid, end, false]);
+        }
+      }
+    }
+  }
+  return { clips, ticksPerSec, windows };
+}
+
+function scheduleCrossfade(ctx, nodes, head, windows, start, duration, when) {
+  const rate = ctx.sampleRate;
+  for (const [a, b, incoming] of windows || []) {
+    const lo = Math.max(start, a / rate);
+    const hi = Math.min(start + duration, b / rate);
+    if (hi <= lo + 1e-10) continue;
+    const node = ctx.createGain();
+    nodes.push(node);
+    head.connect(node);
+    head = node;
+    const param = node.gain;
+    const at = when + (lo - start);
+    const span = hi - lo;
+    const curve = new Float32Array(65);
+    for (let i = 0; i < curve.length; i++) {
+      const frame = (lo + span * i / (curve.length - 1)) * rate;
+      const phase = Math.max(0, Math.min(1, (frame - a) / Math.max(1, b - a - 1)));
+      curve[i] = incoming ? Math.sin(phase * Math.PI / 2) : Math.cos(phase * Math.PI / 2);
+    }
+    if (typeof param.setValueCurveAtTime === 'function') {
+      param.setValueCurveAtTime(curve, at, span);
+    } else {
+      param.setValueAtTime(curve[0], at);
+      for (let i = 1; i < curve.length; i++) {
+        param.linearRampToValueAtTime(curve[i], at + span * i / (curve.length - 1));
+      }
+    }
+    // A contained pair's second half has a separate node. Leave this
+    // node transparent outside its own interval.
+    if (!incoming && hi < start + duration - 1e-10) param.setValueAtTime(1, at + span);
+  }
+  return head;
+}
+
 const MAX_AUDIO_CACHE_BYTES = 384 * 1024 * 1024; // 384 MiB decoded PCM cache cap (supports full-song multi-track stems)
 
 function linearQToDb(linearQ) {
@@ -73,6 +143,7 @@ export class DawAudioEngine {
     this._lastReportedStep = -1;
     this._clipCursorSec = 0;
     this._clipLoopEpoch = 0;
+    this._printEpochs = new Map();
     this._getSchedule = null;
     this._clipProvider = null;
 
@@ -217,18 +288,23 @@ export class DawAudioEngine {
   updateLiveArrangement({ tracks, clips, automation }) {
     if (tracks) this.setTrackRacks(tracks);
     if (automation) this.setAutomationLanes(automation);
+    this._overlapPlan = null;
     if (!clips) return;
     const timing = JSON.stringify(clips.map(c => [
       c.id, c.track_id, c.audio_ref_id, c.start_tick, c.length_ticks, c.offset_ticks,
-      c.loop_enabled, c.loop_length_ticks, c.reverse, c.muted,
+      c.loop_enabled, c.loop_length_ticks, c.reverse, c.muted, c.fade_in_ticks, c.fade_out_ticks, c.gain_db,
     ]).sort(([a], [b]) => String(a).localeCompare(String(b))));
+    const prints = JSON.stringify((tracks || []).filter(isFrozen).map(t => [t.id, t.frozen_audio_ref_id]));
+    const printsChanged = this._prints !== undefined && prints !== this._prints;
+    this._prints = prints;
     const changed = this._clipTiming !== undefined && timing !== this._clipTiming;
     this._clipTiming = timing;
-    if (changed && this.playing) this.resyncPlayingClips();
+    if ((changed || printsChanged) && this.playing) this.resyncPlayingClips();
   }
 
   setTrackRacks(tracks) {
     const keepIds = new Set();
+    const freezeChanged = (tracks || []).some(t => Boolean(this.trackMeta.get(t.id)?.frozen) !== isFrozen(t));
     this.chains = new Map();
     this.trackMeta = new Map();
     for (const track of tracks || []) {
@@ -238,18 +314,30 @@ export class DawAudioEngine {
         pan: Number.isFinite(track.pan) ? Math.max(-1, Math.min(1, track.pan)) : 0,
         mute: Boolean(track.mute),
         solo: Boolean(track.solo),
+        frozen: isFrozen(track),
+        pads: track.kind === 'sampler' ? new Map((track.drum_pads || []).map(p => [p.note, p.audio_ref_id])) : null,
       });
-      if (Array.isArray(track.fx_chain) && track.fx_chain.length) {
-        this.chains.set(track.id, { chain: track.fx_chain, key: JSON.stringify(track.fx_chain) });
-      }
     }
     const previousRoutes = this.routes;
     this.routes = this._planRoutes(tracks || []);
+    for (const track of tracks || []) {
+      const meta = this.trackMeta.get(track.id);
+      let chain = Array.isArray(track.fx_chain) && !meta.frozen ? track.fx_chain : [];
+      if (meta.keySource) {
+        const index = chain.findIndex(f => f?.type === 'compressor' && f.enabled !== false);
+        meta.duck = sidechainParams(chain[index]);
+        // External detection replaces self-compression. Keep the other slot indices stable.
+        if (index >= 0) chain = chain.map((fx, i) => i === index ? null : fx);
+      }
+      if (chain.length || meta.frozen) {
+        this.chains.set(track.id, { chain, key: meta.frozen ? 'frozen' : JSON.stringify(chain) });
+      }
+    }
     if (this._fftTap && !keepIds.has(this._fftTap.trackId)) this.releaseTrackFft();
     // Detach changed edges before connecting new ones (including reversed routes).
     const rewire = [];
     for (const [id, strip] of this.trackStrips) {
-      if (JSON.stringify(previousRoutes.get(id)) === JSON.stringify(this.routes.get(id))) continue;
+      if (!freezeChanged && JSON.stringify(previousRoutes.get(id)) === JSON.stringify(this.routes.get(id))) continue;
       strip.clearRoutes();
       if (keepIds.has(id)) rewire.push([id, strip]);
     }
@@ -268,6 +356,7 @@ export class DawAudioEngine {
     }
     for (const [id, strip] of rewire) this._connectRoutes(this.ctx, id, strip);
     this._syncAllStripMixers();
+    if (this.ctx) this._updateSidechains();
   }
 
   _planRoutes(tracks) {
@@ -304,14 +393,26 @@ export class DawAudioEngine {
         for (const peer of reachable(graph, id)) this.trackMeta.get(peer).soloPath = true;
       }
     }
+    // Include all key dependencies before testing reachability so every
+    // member of a cycle is rejected, independent of track order.
+    for (const { id, sidechain_source_track_id: src } of tracks) {
+      if (edges.has(src) && !this.trackMeta.get(id).frozen) edges.get(src).push(id);
+    }
+    for (const { id, sidechain_source_track_id: src } of tracks) {
+      const meta = this.trackMeta.get(id);
+      if (!meta.frozen && edges.has(src) && !reachable(edges, id).has(src)) meta.keySource = src;
+    }
     return routes;
   }
 
   _connectRoutes(ctx, id, strip) {
     const route = this.routes.get(id);
     const destination = target => this._ensureTrackStrip(ctx, target).input;
-    strip.output.connect(route?.output ? destination(route.output) : this.masterGain || ctx.destination);
+    if (!this.trackMeta.get(route?.output)?.frozen) {
+      strip.output.connect(route?.output ? destination(route.output) : this.masterGain || ctx.destination);
+    }
     for (const send of route?.sends || []) {
+      if (this.trackMeta.get(send.target)?.frozen) continue;
       const node = ctx.createGain();
       const source = send.pre ? strip.autoGain : strip.output;
       const meta = this.trackMeta.get(id);
@@ -413,6 +514,9 @@ export class DawAudioEngine {
       const panner = typeof ctx.createStereoPanner === 'function' ? ctx.createStereoPanner() : null;
       const output = ctx.createGain();
 
+      const sidechainGain = ctx.createGain();
+      sidechainGain.gain.value = 1;
+      sidechainGain.connect(autoHp);
       autoHp.connect(autoLp);
       autoLp.connect(dryBus);
       dryBus.connect(autoGain);
@@ -445,6 +549,7 @@ export class DawAudioEngine {
 
       strip = {
         input,
+        sidechainGain,
         autoHp,
         autoLp,
         dryBus,
@@ -473,7 +578,7 @@ export class DawAudioEngine {
         dispose() {
           this.clearRoutes();
           for (const node of [
-            input, autoHp, autoLp, dryBus, delaySend, delayNodeL, delayNodeR,
+            input, sidechainGain, autoHp, autoLp, dryBus, delaySend, delayNodeL, delayNodeR,
             delayFbL, delayFbR, delayDamp, reverbSend, reverbConv,
             autoGain, mixGain, panner, ...Object.values(meters),
           ]) {
@@ -545,13 +650,14 @@ export class DawAudioEngine {
       }
     };
     for (const [trackId, strip] of this.trackStrips) {
-      const byParam = this.automationByTrack.get(trackId);
+      const lanes = this.automationByTrack.get(trackId);
+      const byParam = this.trackMeta.get(trackId)?.frozen ? null : lanes;
       const meta = this.trackMeta.get(trackId) || { gain: 0.8, pan: 0 };
       const hp = this._evalAutomation(byParam?.get('highpass_hz'), tick, 20, true);
       const lp = this._evalAutomation(byParam?.get('lowpass_hz'), tick, 20000, true);
       const lpq = this._evalAutomation(byParam?.get('lowpass_q'), tick, 0.707, false);
       const gainDb = this._evalAutomation(byParam?.get('gain_db'), tick, 0, false);
-      const pan = this._evalAutomation(byParam?.get('pan'), tick, meta.pan, false);
+      const pan = this._evalAutomation(lanes?.get('pan'), tick, meta.pan, false);
       const scDepth = this._evalAutomation(byParam?.get('sidechain_depth'), tick, 0, false);
       const delayWet = this._evalAutomation(byParam?.get('delay_wet'), tick, 0, false);
       const reverbWet = this._evalAutomation(byParam?.get('reverb_wet'), tick, 0, false);
@@ -728,6 +834,7 @@ export class DawAudioEngine {
       this.audioBuffers.set(audioRef.id, {
         sha256: sha,
         buffer: decoded,
+        playbackGain: Number.isFinite(audioRef.playback_gain) ? audioRef.playback_gain : 1,
         revBuffer: null,
         bytes,
         lastUsed: performance.now(),
@@ -804,6 +911,7 @@ export class DawAudioEngine {
   }
 
   _stopAudioClips() {
+    this._printEpochs.clear();
     for (const entry of this.activeSources) {
       try { entry.src.stop(); } catch { /* ignore */ }
       for (const n of entry.nodes) {
@@ -814,7 +922,7 @@ export class DawAudioEngine {
   }
 
   _scheduleAudioWindow(clips, tracks, windowStartSec, windowEndSec, timelineToAudioFn) {
-    if (!this.ctx || !Array.isArray(clips) || !clips.length || windowEndSec <= windowStartSec) return;
+    if (!this.ctx || !Array.isArray(clips) || windowEndSec <= windowStartSec) return;
     const ticksPerSec = (Math.max(20, this.bpm) / 60) * 480;
     const epochEndSec = this._effectiveLoopBounds().end * 120 / ticksPerSec;
     const clampedEndSec = Math.min(windowEndSec, epochEndSec);
@@ -823,10 +931,37 @@ export class DawAudioEngine {
     const trackMap = new Map((tracks || []).map((t) => [t.id, t]));
     const maxFreq = Math.min(20000, this.ctx.sampleRate * 0.45);
 
+    if (this._overlapPlan?.clips !== clips || this._overlapPlan.ticksPerSec !== ticksPerSec) {
+      this._overlapPlan = overlapPlan(clips, this.ctx.sampleRate, ticksPerSec);
+    }
+    for (const tr of trackMap.values()) {
+      if (!isFrozen(tr) || this._printEpochs.get(tr.id) === this._clipLoopEpoch) continue;
+      const entry = this.audioBuffers.get(tr.frozen_audio_ref_id);
+      if (!entry?.buffer) continue;
+      const when = timelineToAudioFn(windowStartSec);
+      const offset = windowStartSec + Math.max(0, this.ctx.currentTime - when);
+      const duration = Math.min(entry.buffer.duration, epochEndSec) - offset;
+      if (duration <= 0) continue;
+      const src = this.ctx.createBufferSource();
+      const trim = this.ctx.createGain();
+      src.buffer = entry.buffer;
+      trim.gain.value = entry.playbackGain ?? 1;
+      src.connect(trim).connect(this.trackOutput(this.ctx, tr.id));
+      const source = { src, nodes: [src, trim] };
+      src.onended = () => {
+        this.activeSources.delete(source);
+        src.disconnect();
+        trim.disconnect();
+      };
+      src.start(Math.max(when, this.ctx.currentTime), offset, duration);
+      this.activeSources.add(source);
+      this._printEpochs.set(tr.id, this._clipLoopEpoch);
+    }
+
     for (const clip of clips) {
       if (!clip?.audio_ref_id || clip.muted) continue;
       const tr = trackMap.get(clip.track_id);
-      if (!tr) continue;
+      if (!tr || isFrozen(tr)) continue;
       const cStartSec = (Number(clip.start_tick) || 0) / ticksPerSec;
       const cLenSec = (Number(clip.length_ticks) || 0) / ticksPerSec;
       const cEndSec = Math.min(clampedEndSec, cStartSec + cLenSec);
@@ -839,7 +974,8 @@ export class DawAudioEngine {
       const clipOffsetSec = (Number(clip.offset_ticks) || 0) / ticksPerSec;
       const fiSec = Math.min(cLenSec * 0.5, (Number(clip.fade_in_ticks) || 0) / ticksPerSec);
       const foSec = Math.min(cLenSec * 0.5, (Number(clip.fade_out_ticks) || 0) / ticksPerSec);
-      const clipLinGain = Math.pow(10, (Number(clip.gain_db) || 0) / 20);
+      const clipLinGain = Math.pow(10, (Number(clip.gain_db) || 0) / 20)
+        * (this.audioBuffers.get(clip.audio_ref_id)?.playbackGain ?? 1);
 
       const spawnSegment = (segStartSec, segEndSec, bufOffsetSec) => {
         const maxPlayable = Math.min(segEndSec - segStartSec, buf.duration - bufOffsetSec);
@@ -899,6 +1035,8 @@ export class DawAudioEngine {
           for (const node of nodes) node.disconnect();
           return;
         }
+        head = scheduleCrossfade(this.ctx, nodes, head, this._overlapPlan.windows.get(clip),
+          segStartSec + late, maxPlayable - late, safeWhen);
         head.connect(clipGain).connect(outNode);
         const entry = { src, nodes };
         src.onended = () => {
@@ -940,7 +1078,7 @@ export class DawAudioEngine {
     const rack = buildRack(ctx, config?.chain || [], fade);
     fade.gain.value = previous ? 0 : 1;
     strip.input.connect(rack.input);
-    fade.connect(strip.autoHp);
+    fade.connect(this.trackMeta.get(trackId)?.frozen ? strip.autoGain : strip.sidechainGain);
     this.racks.set(trackId, {
       key: config?.key, fade, getReductionDb: rack.getReductionDb,
       eqSlots: rack.eqSlots, eqInput: rack.eqInput, eqOutput: rack.eqOutput,
@@ -1017,7 +1155,7 @@ export class DawAudioEngine {
     const src = ctx.createBufferSource();
     const amp = ctx.createGain();
     src.buffer = buffer;
-    amp.gain.value = level;
+    amp.gain.value = level * (this.audioBuffers.get(audioRefId)?.playbackGain ?? 1);
     src.connect(amp);
     amp.connect(output);
     this._trackMidiVoice([src], [src, amp]);
@@ -1309,7 +1447,7 @@ export class DawAudioEngine {
     return Math.min(total - 0.001, raw);
   }
 
-  _rmsFromAnalyser(analyser, buf) {
+  _rmsFromAnalyser(analyser, buf, raw = false) {
     if (!analyser?.getFloatTimeDomainData) return 0;
     analyser.getFloatTimeDomainData(buf);
     let sum = 0;
@@ -1321,6 +1459,7 @@ export class DawAudioEngine {
       if (a > peak) peak = a;
     }
     const rms = Math.sqrt(sum / buf.length);
+    if (raw) return Math.max(rms, peak);
     return Math.min(1, Math.max(rms * 2.4, peak * 1.15));
   }
 
@@ -1331,11 +1470,11 @@ export class DawAudioEngine {
     };
   }
 
-  getTrackMeter(trackId) {
+  getTrackMeter(trackId, raw = false) {
     const strip = this.trackStrips.get(trackId);
     return {
-      l: this._rmsFromAnalyser(strip?.analyserL, this._meterBufL),
-      r: this._rmsFromAnalyser(strip?.analyserR, this._meterBufR),
+      l: this._rmsFromAnalyser(strip?.analyserL, this._meterBufL, raw),
+      r: this._rmsFromAnalyser(strip?.analyserR, this._meterBufR, raw),
     };
   }
 
@@ -1398,8 +1537,11 @@ export class DawAudioEngine {
         const when = toAudio(pos * stepSec);
         if (when < this.ctx.currentTime - 0.12) continue;
         const ticks = Math.min(ev.lengthTicks ?? 120, epochEnd * 120 - tick);
-        if (ev.samplerPad) {
-          this.triggerSamplerPad(ev.trackId, ev.pitch, ev.audioRefId, ev.velocity, when);
+        const meta = this.trackMeta.get(ev.trackId);
+        if (meta?.frozen) continue;
+        if (meta?.pads || ev.samplerPad) {
+          const ref = meta?.pads ? meta.pads.get(ev.pitch) : ev.audioRefId;
+          this.triggerSamplerPad(ev.trackId, ev.pitch, ref, ev.velocity, when);
           continue;
         }
         this.playNote(ev.voice, ev.pitch, ticks * stepSec / 120, ev.velocity, ev.gain, ev.trackId, when);
@@ -1407,9 +1549,34 @@ export class DawAudioEngine {
     }
   }
 
+  _updateSidechains() {
+    const levels = new Map();
+    for (const [id, strip] of this.trackStrips) {
+      const meta = this.trackMeta.get(id);
+      const src = meta?.keySource;
+      if (!src && !strip.ducking) continue;
+      let target = 1;
+      if (src) {
+        if (!levels.has(src)) {
+          const { l, r } = this.getTrackMeter(src, true);
+          levels.set(src, Math.max(l, r, 1e-9));
+        }
+        const { threshold, ratio, release } = meta.duck;
+        const over = Math.max(0, 20 * Math.log10(levels.get(src)) - threshold);
+        target = 10 ** (-over * (1 - 1 / ratio) / 20);
+        strip.release = release;
+      }
+      const gain = strip.sidechainGain.gain;
+      const tau = target < gain.value && src ? meta.duck.attack : strip.release;
+      gain.setTargetAtTime(target, this.ctx.currentTime, Math.max(0.001, tau));
+      strip.ducking = target < 1;
+    }
+  }
+
   _pumpScheduler() {
     if (!this.playing || !this.ctx) return;
     const now = this.ctx.currentTime;
+    this._updateSidechains();
     const horizon = now + LOOKAHEAD_SEC;
     const stepSec = this.getStepDurationMs() / 1000;
     const total = Math.max(1, this.totalSteps);
@@ -1473,6 +1640,11 @@ export class DawAudioEngine {
     this.playing = false;
     this._stopAudioClips();
     this._stopMidiNodes();
+    for (const strip of this.trackStrips.values()) {
+      if (!strip.ducking) continue;
+      strip.sidechainGain.gain.setTargetAtTime(1, this.ctx.currentTime, Math.max(0.001, strip.release));
+      strip.ducking = false;
+    }
     if (this.timer) {
       clearInterval(this.timer);
       this.timer = null;

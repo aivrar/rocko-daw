@@ -510,10 +510,19 @@ test('primary mix export polls the job and downloads raw FLAC pages in order', a
     return { total_bytes: 4, base64: btoa(done ? 'aC' : 'fL'), next_offset: args.offset + 2, done };
   });
   run('let saved; downloadBlob = (blob, name) => { saved = { blob, name }; }; engine.setMasterGain(0.63);');
+  get('arr-render-depth').value = '24';
   get('arr-render-fmt').value = 'flac';
+  get('arr-render-fmt').change();
+  assert.equal(get('arr-depth-24').disabled, true);
+  assert.equal(get('arr-render-depth').value, '16');
+  get('arr-render-depth').value = '24'; // A stale form state must still export valid FLAC.
   get('arr-render-start').value = '7';
   await get('btn-render').click();
   assert.equal(calls[0].args.master_gain, 0.63);
+  assert.equal(calls[0].args.bit_depth, 16);
+  get('arr-render-fmt').value = 'wav';
+  get('arr-render-fmt').change();
+  assert.equal(get('arr-depth-24').disabled, false);
   assert.equal(calls[0].args.tail_seconds, 1.5);
   assert.equal(calls[0].args.start_seconds, undefined);
   assert.equal(get('btn-download-mix').disabled, false);
@@ -696,6 +705,12 @@ test('marquee selects active notes only, group moves on a triplet grid and delet
   canvas.pointermove(ptr(58, 64));
   canvas.pointerup();
   assert.deepEqual(moves, [{ id: '0', start_tick: 230, pitch: 62 }, { id: '1', start_tick: 350, pitch: 64 }]);
+  canvas.pointerdown(ptr(44, 62));
+  canvas.pointermove(ptr(3000, 62));
+  assert.equal(roll._moving.dt, 1520);
+  canvas.pointermove(ptr(-3000, 62));
+  assert.equal(roll._moving.dt, -80);
+  canvas.pointerup();
   assert.ok(roll.deleteSelectedNotes());
   assert.deepEqual(removed, ['0', '1']);
   assert.equal(roll.deleteSelectedNotes(), false);
@@ -775,6 +790,7 @@ test('inline rename commits once, Escape cancels, transforms and stems use curre
   await get('btn-quantize').click();
   await get('btn-oct-down').click();
   get('arr-render-depth').value = '24';
+  get('arr-render-sr').value = '48000';
   await get('btn-export-stems').click();
   assert.deepEqual(calls.map(c => c.action), ['rename', 'quantize', 'transpose', 'export_stems']);
   assert.deepEqual(calls.map(c => c.expected_revision), [1, 2, 3, 4]);
@@ -786,6 +802,7 @@ test('inline rename commits once, Escape cancels, transforms and stems use curre
   assert.equal(calls[1].clip_id, 'c');
   assert.equal(calls[2].semitones, -12);
   assert.equal(calls[3].bit_depth, 24);
+  assert.equal(calls[3].sample_rate, 48000);
   assert.equal(calls[3].tool, 'track_action');
 });
 
@@ -957,4 +974,183 @@ test('mix selectors omit self, route to a bus and key from another track', async
   assert.equal(calls[0].output_bus_id, 'bus');
   assert.equal(calls[1].sidechain_source_track_id, 's');
   assert.deepEqual(JSON.parse(JSON.stringify(calls[2].sends)), [{ bus_id: 'bus', level: 0.35, pre_fader: true }]);
+});
+
+test('frozen playback uses one clean print per pass, live routing and exact seek offsets', () => {
+  const { engine, ctx, starts } = graphHarness();
+  const print = { duration: 3 };
+  engine.audioBuffers.set('print', { buffer: print, playbackGain: 3.75 });
+  const track = { id: 't', frozen: true, frozen_audio_ref_id: 'print', gain: 0.25, pan: 0.4,
+    fx_chain: [{ type: 'compressor' }], output_bus_id: 'bus', solo: true,
+    sends: [{ bus_id: 'aux', level: 0.5, pre_fader: true }] };
+  const tracks = [track, { id: 'bus', kind: 'bus' }, { id: 'aux', kind: 'aux' }];
+  const clips = [{ track_id: 't', audio_ref_id: 'a', length_ticks: 1920 }];
+  const automation = [{ track_id: 't', param: 'gain_db', points: [{ tick: 0, value: -12 }] }];
+  engine.updateLiveArrangement({ tracks, clips, automation });
+  engine.playNote = engine.triggerSamplerPad = () => assert.fail('printed MIDI retriggered');
+  try {
+    engine.start(() => [{ trackId: 't', pitch: 36 }], 0, () => ({ tracks, clips }));
+    ctx.currentTime = 0.1;
+    engine._pumpScheduler();
+    assert.equal(starts.length, 1);
+    assert.equal(starts[0].buffer, print);
+    assert.equal(starts[0].offset, 0);
+    assert.equal(starts[0].duration, 3);
+    const strip = engine.trackStrips.get('t');
+    assert.equal([...engine.activeSources][0].nodes[1].gain.value, 3.75);
+    assert.ok(engine.racks.get('t').fade.outputs.has(strip.autoGain));
+    assert.equal(strip.autoGain.gain.value, 1);
+    assert.equal(strip.mixGain.gain.value, 0.25);
+    assert.equal(engine.trackMeta.get('t').pan, 0.4);
+    assert.ok(strip.output.outputs.has(engine.trackStrips.get('bus').input));
+    assert.equal(strip.sends[0].node.gain.value, 0.5);
+    engine.setTrackRacks([{ ...track, mute: true }, ...tracks.slice(1)]);
+    assert.equal(strip.mixGain.gain.value, 0);
+    assert.equal(strip.sends[0].node.gain.value, 0);
+    engine._rescheduleFrom(8);
+    assert.equal(starts[1].offset, 1);
+    assert.equal(starts[1].duration, 2);
+  } finally { engine.stop(); }
+});
+
+test('rolling keyed gain follows compressor attack and release, silence, clearing and cycles', () => {
+  const { engine, ctx } = graphHarness();
+  const key = { id: 'key' };
+  const target = { id: 'pad', sidechain_source_track_id: 'key' };
+  const params = { threshold: -20, ratio: 2, attack: 0.02, release: 0.4 };
+  const tracks = [key, { ...target, fx_chain: [{ type: 'compressor', params }] }];
+  engine.setTrackRacks(tracks);
+  const strip = engine._ensureTrackStrip(ctx, 'pad');
+  assert.ok(strip.sidechainGain.outputs.has(strip.autoHp));
+  const gain = strip.sidechainGain.gain;
+  const changes = [];
+  gain.setTargetAtTime = (value, at, tau) => { gain.value = value; changes.push({ value, at, tau }); };
+  let level = 1;
+  engine.getTrackMeter = id => { assert.equal(id, 'key'); return { l: 0, r: level }; };
+  try {
+    engine.start(() => [], 0);
+    assert.ok(Math.abs(gain.value - 10 ** -0.5) < 1e-6);
+    assert.equal(changes[0].tau, 0.02);
+    level = 0;
+    ctx.currentTime = 0.04;
+    engine._pumpScheduler();
+    assert.deepEqual(changes.at(-1), { value: 1, at: 0.04, tau: 0.4 });
+    level = 1;
+    engine.setTrackRacks([key, target]);
+    assert.ok(Math.abs(gain.value - 10 ** (-13.5 / 20)) < 1e-6);
+    engine.setTrackRacks([key, { id: 'pad' }]);
+    assert.equal(gain.value, 1);
+    engine.setTrackRacks([{ ...key, sidechain_source_track_id: 'pad' }, target]);
+    assert.equal(gain.value, 1);
+    assert.equal(engine.trackMeta.get('key').keySource, undefined);
+    engine.setTrackRacks([target]);
+    assert.equal(gain.value, 1);
+  } finally { engine.stop(); }
+});
+
+test('live equal-power windows include separate contained takes, seeks and mock ramps', () => {
+  const { engine, tracks } = audioHarness();
+  const clips = [[0, 960], [120, 240], [600, 240]].map(([start_tick, length_ticks]) =>
+    ({ track_id: 't', audio_ref_id: 'a', start_tick, length_ticks }));
+  const curves = [], ramps = [];
+  const createGain = engine.ctx.createGain;
+  let native = true;
+  engine.ctx.createGain = () => {
+    const node = createGain();
+    if (native) node.gain.setValueCurveAtTime = (curve, at, span) => curves.push({ curve, at, span });
+    node.gain.linearRampToValueAtTime = v => ramps.push(v);
+    return node;
+  };
+  engine._scheduleAudioWindow(clips, tracks, 0, 1, t => t);
+  assert.equal(curves.length, 8);
+  for (const at of [0.125, 0.25, 0.625, 0.75]) {
+    const pair = curves.filter(c => c.at === at);
+    assert.equal(pair.length, 2);
+    assert.equal(pair[0].span, 0.125);
+    for (const i of [0, 16, 32, 48, 64]) {
+      assert.ok(Math.abs(pair[0].curve[i] ** 2 + pair[1].curve[i] ** 2 - 1) < 1e-6);
+    }
+    assert.ok(Math.abs(pair[0].curve[32] - Math.SQRT1_2) < 0.001);
+  }
+  curves.length = 0;
+  engine._scheduleAudioWindow(clips, tracks, 0.6875, 0.72, t => t);
+  assert.equal(curves.length, 2);
+  assert.ok(Math.abs(curves[0].curve[0] - Math.SQRT1_2) < 0.001);
+  native = false;
+  engine._scheduleAudioWindow(clips, tracks, 0.125, 0.25, t => t);
+  assert.ok(ramps.some(v => Math.abs(v - Math.SQRT1_2) < 0.001));
+});
+
+test('sampler and frozen references load without audio clips and sampler assignments persist', async () => {
+  const calls = [];
+  const { run, get } = appHarness((tool, args) => { calls.push({ tool, ...args }); return {}; });
+  await run(`
+    tracks = [
+      { id: 't', kind: 'sampler', drum_pads: [{ note: 36, name: 'Custom', audio_ref_id: 'kick' }] },
+      { id: 'f', frozen: true, frozen_audio_ref_id: 'print' },
+      { id: 'm', kind: 'sampler', mute: true, drum_pads: [{ note: 36, audio_ref_id: 'silent' }] },
+    ];
+    clips = [{ id: 'c', track_id: 't' }, { id: 'p', track_id: 'f' }];
+    notes = ['c', 'p'].map(clip_id => ({ clip_id, pitch: 36, start_tick: 0 }));
+    audioRefs = ['kick', 'print', 'silent', 'new'].map(id => ({ id }));
+    arrangement.draw = arrangement.setPlayhead = () => {};
+    engine.loadAudioBuffer = async ref => engine.audioBuffers.set(ref.id, {});
+    engine.ensureCtx = () => engine.ctx;
+    engine.ctx = { currentTime: 0 };
+    engine.start = () => { engine.playing = true; };
+    engine.getFractionalStep = () => 0;
+    engine.triggerSamplerPad = (...args) => { globalThis.lastHit = args; };
+    dockOpen = true;
+    dockTab = 'pads';
+    renderPads();
+    startTransport(0);
+  `);
+  assert.equal(run('[...engine.audioBuffers.keys()].sort().join()'), 'kick,print');
+  assert.equal(run('scheduleForStep(0).length'), 1);
+  assert.equal(run('scheduleForStep(0)[0].audioRefId'), 'kick');
+  assert.equal(run('scheduleForStep(0)[0].samplerPad'), true);
+  assert.equal(get('pad-sample').value, 'kick');
+  await get('btn-record').click();
+  run("hitPad(0); triggerLiveMidiPitch(36, 99)");
+  assert.equal(run('armedTrackIds.has("t")'), true);
+  assert.equal(run('lastHit.join()'), 't,36,kick,99');
+  assert.equal(run('recordedNotesBuffer.length'), 2);
+  await get('pad-sample').change({ target: { value: 'new' } });
+  assert.equal(calls[0].tool, 'project_edit');
+  const track = JSON.parse(calls[0].edits[0].record);
+  assert.deepEqual(track.drum_pads, [{ note: 36, name: 'Custom', audio_ref_id: 'new' }]);
+  await get('pad-sample').change({ target: { value: '' } });
+  assert.deepEqual(JSON.parse(calls[1].edits[0].record).drum_pads, [{ note: 36, name: 'Custom' }]);
+});
+
+test('sampler MIDI uses assigned PCM or built-in percussion by pitch', () => {
+  const { engine, starts } = graphHarness();
+  engine.setTrackRacks([{ id: 'rack', kind: 'sampler', drum_pads: [{ note: 36, audio_ref_id: 'a' }] }]);
+  const drums = [];
+  engine._playDrum = (_, when, pitch) => drums.push(pitch);
+  try {
+    engine.start(step => step ? [] : [36, 38].map(pitch => ({ pitch, trackId: 'rack', velocity: 80 })));
+    assert.equal(starts[0].buffer, engine.audioBuffers.get('a').buffer);
+    assert.deepEqual(drums, [38]);
+  } finally { engine.stop(); }
+});
+
+test('track and piano roll controls dispatch bounded reorder, bounce, velocity and rack creation', async () => {
+  const calls = [];
+  const { run, get } = appHarness((tool, args) => { calls.push({ tool, ...args }); return {}; });
+  run("tracks.push({ id: 'b' }); clips = [{ id: 'c', track_id: 't' }]; syncTrackTools()");
+  assert.equal(get('track-up').disabled, true);
+  await get('track-down').click();
+  run("tracks.reverse(); syncTrackTools()");
+  assert.equal(get('track-down').disabled, true);
+  await get('track-up').click();
+  await get('track-bounce').click();
+  await get('btn-vel-shape').click();
+  await get('btn-add-sampler').click();
+  assert.deepEqual(calls.map(c => c.action), ['reorder', 'reorder', 'bounce_in_place', 'velocity_curve', 'create_bus']);
+  assert.deepEqual(calls.slice(0, 2).map(c => c.order), [1, 0]);
+  assert.equal(calls[2].track_id, 't');
+  assert.equal(calls[3].clip_id, 'c');
+  assert.equal(calls[3].curve, 0.8);
+  assert.equal(calls[4].kind, 'sampler');
 });

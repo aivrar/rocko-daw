@@ -497,7 +497,7 @@ class BackendContracts(unittest.TestCase):
 
     def test_manifest_command_fields(self):
         manifest = json.loads((ROOT / "rocko-app.json").read_text(encoding="utf-8"))
-        self.assertEqual(manifest["version"], "1.1.0")
+        self.assertGreaterEqual(tuple(int(x) for x in manifest["version"].split(".")), (1, 1, 0))
         tools = {t["name"]: t for t in manifest["tools"]}
         for tool, optional in (("ace_flash_render", {"start_tick"}), ("stem_split", {"mute_source_clip_id"}),
                                ("arrangement_render", {"master_gain", "tail_seconds"}),

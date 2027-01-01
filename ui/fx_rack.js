@@ -71,6 +71,17 @@ export function defaultParamsFor(type) {
   return Object.fromEntries(Object.entries(spec).map(([k, [v]]) => [k, v]));
 }
 
+function effectParams(type, params) {
+  return Object.fromEntries(Object.entries(EFFECTS[type]).map(([name, [fallback, min, max]]) => {
+    const value = params?.[name];
+    return [name, Number.isFinite(value) && value >= min && value <= max ? value : fallback];
+  }));
+}
+
+export function sidechainParams(compressor) {
+  return effectParams('compressor', compressor ? compressor.params : { threshold: -18, ratio: 4 });
+}
+
 export function buildRack(ctx, chain, destination = ctx.destination) {
   const nodes = [];
   const oscillators = [];
@@ -89,10 +100,7 @@ export function buildRack(ctx, chain, destination = ctx.destination) {
     if (!item || item.enabled === false) continue;
     const { type, params } = item;
     if (!Object.hasOwn(EFFECTS, type)) continue;
-    const p = Object.fromEntries(Object.entries(EFFECTS[type]).map(([name, [fallback, min, max]]) => {
-      const value = params?.[name];
-      return [name, Number.isFinite(value) && value >= min && value <= max ? value : fallback];
-    }));
+    const p = effectParams(type, params);
 
     let effectIn = null;
     let effectOut = null;

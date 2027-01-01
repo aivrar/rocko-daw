@@ -176,6 +176,77 @@ class MixingTests(unittest.TestCase):
         left, _ = self.mix()
         self.assertAlmostEqual(rms(left[34800:37200]), 0.1, delta=0.002)
 
+    def test_multiple_contained_takes_fade_out_and_back(self):
+        self.source("bed", [8192] * SR)
+        self.proj["audio_refs"].append({"id": "silent", "relative_path": self.wav("silent", [0] * SR)})
+        for tick in (120, 600):
+            self.proj["clips"].append(dict(id=str(tick), track_id="bed", audio_ref_id="silent",
+                                           start_tick=tick, length_ticks=240))
+        for backend in (ar._np, None):
+            with patch.object(ar, "_np", backend), patch.object(ar, "CHUNK_SECONDS", 0.09):
+                left, _ = self.mix()
+                for start in (6000, 30000):
+                    for offset, gain in ((0, 1), (3000, 2**-0.5), (6000, 0), (9000, 2**-0.5), (12000, 1)):
+                        self.assertAlmostEqual(left[start + offset], 0.25 * gain, delta=0.0002)
+
+    def test_sampler_uses_stereo_wav_velocity_loop_and_drum_fallback(self):
+        path = self.wav("hit", [8192, -4096] * 4800, channels=2)
+        self.proj.update(
+            tracks=[dict(id="rack", kind="sampler", gain=1, drum_pads=[dict(note=50, audio_ref_id="hit")])],
+            audio_refs=[dict(id="hit", relative_path=path)],
+            clips=[dict(id="c", track_id="rack", start_tick=60, length_ticks=960,
+                        loop_enabled=True, loop_length_ticks=480)],
+            notes=[dict(clip_id="c", pitch=50, velocity=64, start_tick=60, length_ticks=1),
+                   dict(clip_id="c", pitch=38, velocity=127, start_tick=240, length_ticks=1)],
+        )
+        for backend in (ar._np, None):
+            with patch.object(ar, "_np", backend), patch.object(ar, "CHUNK_SECONDS", 0.06):
+                left, right = self.mix()
+                self.assertFalse(any(left[:6000]))
+                for index in (6000, 10500, 30000):
+                    self.assertAlmostEqual(left[index], 0.25 * 64 / 127, delta=0.0001)
+                    self.assertAlmostEqual(right[index], -0.125 * 64 / 127, delta=0.0001)
+                self.assertGreater(rms(left[15000:17000]), 0.01)
+                self.assertEqual(list(left[15000:17000]), list(right[15000:17000]))
+
+    def test_print_preserves_clean_and_over_unity_peaks_and_redirects_keys(self):
+        con = self.enterContext(closing(db.connect(str(self.app / "data" / "print.db"))))
+        con.execute("INSERT INTO daw_projects VALUES ('song','Test',120,1,0,0)")
+        path = self.wav("key", [30704] * 44100, rate=44100)
+        self.proj["audio_refs"].append(dict(id="key", relative_path=path))
+        self.proj["tracks"].append(dict(id="key", kind="audio", gain=0.25))
+        self.proj["clips"].append(dict(id="key", track_id="key", audio_ref_id="key", length_ticks=960))
+        self.proj["tracks"].extend(dict(id=tid, kind="audio", sidechain_source_track_id="key")
+                                  for tid in ("one", "two"))
+        for section in ("tracks", "clips", "audio_refs"):
+            for rec in self.proj[section]:
+                bounce._put(con, "song", section, rec)
+        for gain_db, backend in ((0, ar._np), (12, ar._np), (12, None)):
+            with patch.object(ar, "_np", backend):
+                self.proj = main._load(con, "song")
+                clip = next(c for c in self.proj["clips"] if c["id"] == "key")
+                clip["gain_db"] = gain_db
+                bounce._put(con, "song", "clips", clip)
+                before = max(self.mix(sample_rate=44100)[0])
+                if gain_db:
+                    self.assertGreater(before, 0.9)
+                frozen = bounce.freeze_track(self.app, con, self.proj, "key")
+                self.proj = main._load(con, "song")
+                if not gain_db:
+                    with wave.open(str(self.app / frozen["relative_path"]), "rb") as wf:
+                        peak = max(ar._decode_pcm(wf.readframes(44100), 3, 2)[0])
+                        self.assertAlmostEqual(peak, 0.937, delta=0.002)
+                self.assertLess(abs(20 * math.log10(max(self.mix(sample_rate=44100)[0]) / before)), 0.2)
+                bounce.unfreeze_track(con, self.proj, "key")
+        self.proj = main._load(con, "song")
+        result = bounce.bounce_track_in_place(self.app, con, self.proj, "key")
+        self.proj = main._load(con, "song")
+        self.assertLess(abs(20 * math.log10(max(self.mix(sample_rate=44100)[0]) / before)), 0.2)
+        tracks = {t["id"]: t for t in self.proj["tracks"]}
+        self.assertTrue(tracks["key"]["mute"])
+        for tid in ("one", "two"):
+            self.assertEqual(tracks[tid]["sidechain_source_track_id"], result["new_track_id"])
+
     def test_stems_include_routed_inputs_and_keep_the_project_span(self):
         self.source("short", tone(), output_bus_id="group")
         self.proj["clips"][0]["length_ticks"] = 480

@@ -960,7 +960,7 @@ def _mix_midi_chunk(
 ) -> bool:
     """Derive oscillator age from the untrimmed note, even across job boundaries."""
     voice = str(track.get("voice") or "synth").lower()
-    drums = voice == "drums" or track.get("channel") == 9
+    drums = track.get("kind") == "sampler" or voice == "drums" or track.get("channel") == 9
     frames_per_tick = sr / ticks_per_sec
     chunk_end = chunk_start_frame + chunk_frames
     mixed_any = False
@@ -975,10 +975,12 @@ def _mix_midi_chunk(
         for note in mc["notes"]:
             first_tick = origin + note["start_tick"]
             length = note["length_ticks"]
+            pad = note.get("pad_sample")
             first = last = 0
             if loop:
                 # Include previous iterations whose gates or releases overlap this block.
-                span = (0 if drums else length) + 0.5 * ticks_per_sec
+                span = (pad["len"] / frames_per_tick if pad else
+                        (0 if drums else length) + 0.5 * ticks_per_sec)
                 first = max(0, math.floor((start / frames_per_tick - span - first_tick) / loop))
                 last = math.floor((end / frames_per_tick - first_tick) / loop)
             for repeat in range(first, last + 1):
@@ -986,6 +988,13 @@ def _mix_midi_chunk(
                 onset = round(tick * frames_per_tick)
                 off = round((tick + length) * frames_per_tick)
                 if onset >= end or (not drums and off <= clip_start):
+                    continue
+                if pad:
+                    if onset < clip_start:
+                        continue
+                    hit = dict(pad, start=onset, end=onset + pad["len"])
+                    if _mix_audio_clip_into(hit, left, right, chunk_start_frame, end):
+                        mixed_any = True
                     continue
                 pitch = note["pitch"]
                 if drums:
@@ -1441,13 +1450,14 @@ def _render(app_dir: Path, project: dict, args: dict, jobs_dir: Path, jid: str |
         rel_start = max(0, int(n.get("start_tick") or 0))
         n_len = max(1, int(n.get("length_ticks") or 120))
         midi = max(0, min(127, int(n.get("pitch", 60))))
-        vel_amp = max(0.0, min(1.0, float(n.get("velocity", 90)) / 127.0)) * 0.28
+        velocity = max(0.0, min(1.0, float(n.get("velocity", 90)) / 127.0))
         freq = 440.0 * (2.0 ** ((midi - 69) / 12.0))
         notes_by_clip.setdefault(cid, []).append({
             "start_tick": rel_start,
             "length_ticks": n_len,
             "pitch": midi,
-            "vel_amp": vel_amp,
+            "velocity": velocity,
+            "vel_amp": velocity * 0.28,
             "freq": freq,
         })
 
@@ -1556,6 +1566,30 @@ def _render(app_dir: Path, project: dict, args: dict, jobs_dir: Path, jid: str |
     sources: dict[tuple, _WavSource] = {}
     pages = max(1, MAX_SAMPLE_CACHE_BYTES // (8 * _WINDOW_FRAMES))
     read_window = lru_cache(maxsize=pages)(_WavSource.window)
+    # Pad hits share the seekable WAV cache with clips, but never crossfade
+    # with one another. Each hit is a one-shot independent of the MIDI gate.
+    for track in active_tracks:
+        if track.get("kind") != "sampler":
+            continue
+        pads = {p["note"]: p.get("audio_ref_id") for p in track.get("drum_pads", [])}
+        for mc in midi_clips_by_track.get(str(track["id"]), []):
+            for note in mc["notes"]:
+                aid = pads.get(note["pitch"])
+                if not aid:
+                    continue
+                ref = audio_refs.get(aid, {})
+                rel = ref.get("relative_path")
+                if not rel:
+                    raise ArrangementRenderError("sample.not_found", f"Missing pad audio reference {aid!r}")
+                key = (rel, False, None, None)
+                if key not in sources:
+                    sources[key] = _WavSource(_source_path(app_dir, rel), sr, False, None, None)
+                source = sources[key]
+                note["pad_sample"] = {
+                    "window": partial(read_window, source), "buf_len": source.length, "len": source.length,
+                    "offset_f": 0, "loop": False, "loop_period_f": source.length, "fade_in": 0, "fade_out": 0,
+                    "gain": note["velocity"] * _safe_level(ref.get("playback_gain"), 0, 1e6, 1),
+                }
     lanes_by_track = _precompute_lanes(automation_records)
     for tid in frozen:
         # All pre-fader processing was printed. Pan remains a live fader control.
@@ -1604,27 +1638,29 @@ def _render(app_dir: Path, project: dict, args: dict, jobs_dir: Path, jid: str |
                 "offset_f": offset_f,
                 "fade_in": fade_in_f,
                 "fade_out": fade_out_f,
-                "gain": gain_lin,
+                "gain": gain_lin * _safe_level(audio_refs[aid].get("playback_gain"), 0, 1e6, 1),
                 "window": partial(read_window, source),
                 "buf_len": buf_len,
             })
-        cc_list.sort(key=lambda clip: clip["start"])
-        for earlier, later in zip(cc_list, cc_list[1:]):
-            overlap = min(earlier["end"], later["end"]) - later["start"]
-            if overlap <= 0:
-                continue
-            # A contained take fades back into the underlying clip at its end.
-            contained = later["end"] < earlier["end"]
-            span = overlap // 2 if contained else overlap
-            offset = later["start"] - earlier["start"]
-            if contained or not earlier["fade_out"]:
-                earlier.setdefault("crossfades", []).append((offset, offset + span, False))
-            if not later["fade_in"]:
-                later.setdefault("crossfades", []).append((0, span, True))
-            if contained:
-                earlier.setdefault("crossfades", []).append((offset + span, offset + overlap, True))
-                if not later["fade_out"]:
-                    later.setdefault("crossfades", []).append((span, overlap, False))
+        cc_list.sort(key=lambda clip: (clip["start"], -clip["end"]))
+        for i, earlier in enumerate(cc_list):
+            for j in range(i + 1, len(cc_list)):
+                later = cc_list[j]
+                if later["start"] >= earlier["end"]:
+                    break
+                overlap = min(earlier["end"], later["end"]) - later["start"]
+                # A contained take fades back into the underlying clip at its end.
+                contained = later["end"] < earlier["end"]
+                span = overlap // 2 if contained else overlap
+                offset = later["start"] - earlier["start"]
+                if contained or not earlier["fade_out"]:
+                    earlier.setdefault("crossfades", []).append((offset, offset + span, False))
+                if not later["fade_in"]:
+                    later.setdefault("crossfades", []).append((0, span, True))
+                if contained:
+                    earlier.setdefault("crossfades", []).append((offset + span, offset + overlap, True))
+                    if not later["fade_out"]:
+                        later.setdefault("crossfades", []).append((span, overlap, False))
         compiled_clips[tid] = cc_list
 
     # Build track metadata + continuous DSP state
@@ -1770,13 +1806,18 @@ def _render(app_dir: Path, project: dict, args: dict, jobs_dir: Path, jid: str |
 
         return master
 
+    pre_fader_peak = 0.0
+
     def _encode_pcm(mix_l: Any, mix_r: Any, slice_start: int, slice_end: int) -> tuple[bytes, float, float, int, int]:
+        nonlocal pre_fader_peak
         n = slice_end - slice_start
         if _np is not None:
             raw = _np.empty((n, 2), dtype=_np.float64)
             raw[:, 0] = mix_l[slice_start:slice_end] * master_gain_f
             raw[:, 1] = mix_r[slice_start:slice_end] * master_gain_f
             raw[~_np.isfinite(raw)] = 0.0
+            if pre_fader and n:
+                pre_fader_peak = max(pre_fader_peak, float(_np.max(_np.abs(raw))))
             pre_over = int(_np.sum(_np.abs(raw) > 1.0))
             limited = raw
             if capture is not None:
@@ -1802,6 +1843,8 @@ def _render(app_dir: Path, project: dict, args: dict, jobs_dir: Path, jid: str |
         for i in range(slice_start, slice_end):
             rl = mix_l[i] * master_gain_f
             rr = mix_r[i] * master_gain_f
+            if pre_fader and math.isfinite(rl) and math.isfinite(rr):
+                pre_fader_peak = max(pre_fader_peak, abs(rl), abs(rr))
             if abs(rl) > 1.0:
                 pre_over += 1
             if abs(rr) > 1.0:
@@ -2167,5 +2210,6 @@ def _render(app_dir: Path, project: dict, args: dict, jobs_dir: Path, jid: str |
         "rms_dbfs": round(20.0 * math.log10(max(1e-7, rms)), 2),
         "clipped_samples": clipped_samples,
         "pre_limiter_overload_samples": pre_overload_samples,
+        **({"pre_fader_peak": pre_fader_peak} if pre_fader else {}),
         "backend_accel": _backend_accel_label(),
     }

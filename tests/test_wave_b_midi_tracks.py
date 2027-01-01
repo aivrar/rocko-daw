@@ -200,6 +200,33 @@ class TrackAndMidiTests(unittest.TestCase):
         with closing(sqlite3.connect(self.ctx["db_path"])) as con:
             self.assertEqual(con.execute("SELECT state_revision FROM app_state").fetchone()[0], self.rev)
 
+    def test_track_audio_references_protect_deletion_and_allow_atomic_reassignment(self):
+        track = dict(id="rack", kind="sampler", frozen=True, frozen_audio_ref_id="print",
+                     drum_pads=[dict(note=36, audio_ref_id="kick")])
+        self.write("project_edit", edits=[put("tracks", track), put("audio_refs", {"id": "print"}),
+                                          put("audio_refs", {"id": "kick"})])
+        for aid in ("kick", "print"):
+            deletion = dict(op="delete", section="audio_refs", id=aid)
+            failed = self.command("project_edit", edits=[deletion])
+            self.assertEqual(failed["error"]["code"], "daw.dangling_reference")
+            self.assertEqual(set(self.saved("audio_refs")), {"kick", "print"})
+        self.write("project_edit", edits=[dict(op="delete", section="audio_refs", id="kick"),
+                                          put("tracks", dict(track, drum_pads=[dict(note=36)]))])
+        self.assertEqual(set(self.saved("audio_refs")), {"print"})
+
+    def test_quantize_keeps_last_note_inside_each_fixed_clip(self):
+        self.write("project_edit", edits=[
+            put("notes", dict(id="n1", clip_id="c1", pitch=60, length_ticks=1, start_tick=1919)),
+            put("clips", dict(id="short", track_id="t1", length_ticks=60, start_tick=1920)),
+            put("notes", dict(id="n3", clip_id="short", pitch=70, length_ticks=1, start_tick=59)),
+        ])
+        self.write("quantize", track_id="t1", grid_ticks=80, swing=0.75)
+        notes = self.saved("notes")
+        self.assertEqual(notes["n1"]["start_tick"], 1840)
+        self.assertEqual(notes["n3"]["start_tick"], 0)
+        snapped = midi.transform_notes([{"start_tick": 1919}], "quantize", {"max_start_tick": 1680})
+        self.assertEqual(snapped[0]["start_tick"], 1680)
+
     def test_quantize_strength_swing_scope_and_replay(self):
         self.write("project_edit", edits=[
             put("notes", {"id": "n1", "clip_id": "c1", "pitch": 70, "start_tick": 220}),

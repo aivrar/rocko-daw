@@ -102,6 +102,13 @@ def _staged(app_dir, proj, track_id, kind, *, ticks=None, depth=24, rate=44100):
             opts["end_seconds"] = ticks * 60 / (proj["bpm"] * render.PPQ)
         result = render.render_track(app_dir, proj, track_id, opts, pre_fader=kind != "stems")
         staged = app_dir / result["relative_path"]
+        # Integer PCM cannot store over-unity inserts or sums. Only reprint hot
+        # tracks, with one constant scale for the entire file and both channels.
+        peak = result.get("pre_fader_peak", 0)
+        if peak > 1:
+            opts["master_gain"] = 1 / peak
+            result = render.render_track(app_dir, proj, track_id, opts, pre_fader=True)
+            result["playback_gain"] = peak
         prefix = ""
         if kind == "stems":
             prefix = re.sub(r"[^A-Za-z0-9_-]", "_", track_id)[:40] + "-"
@@ -171,6 +178,8 @@ def _print_track(app_dir, con, proj, track_id, kind):
             length = max(1, round(frames * proj["bpm"] * render.PPQ / (60 * wav.getframerate())))
         ref = {k: audio[k] for k in ("relative_path", "sha256", "bytes", "sample_rate",
                                      "sample_width", "channels", "duration_s")}
+        if "playback_gain" in audio:
+            ref["playback_gain"] = audio["playback_gain"]
         aid = f"aref-{kind}-" + uuid.uuid4().hex[:12]
         ref.update(id=aid, name=name, role="other", frames=frames, length_ticks=length,
                    bpm=proj["bpm"], bars=round(length / (4 * render.PPQ), 4),
@@ -193,6 +202,9 @@ def _print_track(app_dir, con, proj, track_id, kind):
                     live.setdefault("gain", 1.0)
                 new = dict(live, id=new_id, name=name + " (Bounce)", kind="audio", mute=False)
                 _put(con, pid, "tracks", new)
+                for receiver in proj.get("tracks", []):
+                    if receiver["id"] != track_id and receiver.get("sidechain_source_track_id") == track_id:
+                        _put(con, pid, "tracks", dict(receiver, sidechain_source_track_id=new_id))
                 for lane in proj.get("automation", []):
                     if lane.get("track_id") == track_id and lane.get("param") == "pan":
                         lane_id = automation.deterministic_lane_id(new_id, "pan")

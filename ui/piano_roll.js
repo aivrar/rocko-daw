@@ -889,7 +889,9 @@ export class ProPianoRoll {
       if (this._moving) {
         const move = this._moving;
         const dt = Math.round((x - move.x) * STEP_TICKS / this.stepW / this.gridTicks) * this.gridTicks;
-        move.dt = Math.max(move.minTick, Math.min(move.maxTick, dt));
+        const min = Math.ceil(move.minTick / this.gridTicks) * this.gridTicks;
+        const max = Math.floor(move.maxTick / this.gridTicks) * this.gridTicks;
+        move.dt = Math.max(min, Math.min(max, dt));
         move.dp = Math.max(move.minPitch, Math.min(move.maxPitch, Math.round((move.y - y) / this.rowH)));
         this.draw();
         return;

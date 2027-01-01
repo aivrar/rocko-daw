@@ -45,12 +45,14 @@ def _scale_map(params):
     return [min(candidates, key=lambda p: abs(p - pitch)) for pitch in range(128)]
 
 
-def transform_notes(notes: list[dict], action: str, params: dict) -> list[dict]:
+def transform_notes(notes: list[dict], action: str, params: dict, *,
+                    clip_bounds: dict | None = None) -> list[dict]:
     """Validate once per command, preserving order, IDs and unrelated note fields."""
     if not isinstance(notes, list) or not isinstance(params, dict):
         raise MidiToolsError("Expected a list of notes and a parameter object")
     if action == "quantize":
         grid = _number(params, "grid_ticks", 240, 60, 1920, integer=True)
+        max_start = _number(params, "max_start_tick", 2**63 - 1, 0, 2**63 - 1, integer=True)
         strength = _number(params, "strength", 1, 0, 1)
         swing = _number(params, "swing", 0, 0, 0.75)
     elif action == "humanize":
@@ -85,7 +87,7 @@ def transform_notes(notes: list[dict], action: str, params: dict) -> list[dict]:
         if action == "quantize":
             index = (2 * start + grid) // (2 * grid)
             target = index * grid + (index % 2) * swing * grid * 0.5
-            note["start_tick"] = round(start + strength * (target - start))
+            note["start_tick"] = min(max_start, round(start + strength * (target - start)))
         elif action == "humanize":
             note["start_tick"] = max(0, start + rng.randint(-timing, timing))
             note["velocity"] = min(127, max(1, vel + rng.randint(-velocity, velocity)))
@@ -100,6 +102,14 @@ def transform_notes(notes: list[dict], action: str, params: dict) -> list[dict]:
         else:
             pitch = _number(note, "pitch", None, 0, 127, integer=True)
             note["pitch"] = scale_map[pitch] if action == "scale_snap" else min(127, max(0, pitch + shift))
+        if action in ("quantize", "humanize") and clip_bounds and note["clip_id"] in clip_bounds:
+            lo, end = clip_bounds[note["clip_id"]]
+            # Preserve intentionally trimmed material outside the visible source interval.
+            if lo <= start < end:
+                pos = max(lo, note["start_tick"])
+                if pos >= end:
+                    pos = max(lo, end - grid) if action == "quantize" else end - 1
+                note["start_tick"] = pos
         result.append(note)
     return result
 

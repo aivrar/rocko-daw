@@ -242,6 +242,9 @@
               <span id="clip-inspector-readout" class="roll-meta-readout">Smart Tool: upper=Select · lower=Move · edges=Trim · corners=Fade · S=Split</span>
             </div>
             <div class="roll-controls">
+              <button id="track-up" class="mini-btn" type="button" aria-label="Move track up" title="Move track up" disabled>↑</button>
+              <button id="track-down" class="mini-btn" type="button" aria-label="Move track down" title="Move track down" disabled>↓</button>
+              <button id="track-bounce" class="mini-btn" type="button" title="Bounce selected track in place" disabled>Bounce</button>
               <button id="btn-clip-loop" class="mini-btn" type="button" title="Toggle Loop on selected clip" disabled>Loop Clip</button>
               <button id="btn-clip-rev" class="mini-btn" type="button" title="Reverse selected audio clip" disabled>Rev</button>
               <button id="btn-stem-split-sel" class="mini-btn active" type="button" title="Split selected audio clip into 3 exact stems (Sub/Kick, Drums/Perc, Harmonic)">3-Stem Split</button>
@@ -301,6 +304,7 @@
             </label>
             <label>Swing % <input class="pt-view-select" id="roll-swing" type="number" min="0" max="100" value="0"></label>
             <button class="mini-btn" id="btn-quantize" type="button" title="Quantize the active clip">Quantize</button>
+            <button class="mini-btn" id="btn-vel-shape" type="button" title="Lift softer notes with a 0.8 velocity curve">Vel Shape</button>
             <button class="mini-btn" id="btn-humanize" type="button" title="Humanize the active clip">Humanize</button>
             <select class="pt-view-select" id="roll-root" aria-label="Scale root">
               <option>C</option><option>C#</option><option>D</option><option>D#</option><option>E</option><option>F</option>
@@ -448,7 +452,9 @@
           <div class="pad-rack">
             <div id="pad-grid" role="group" aria-label="Drum pads"></div>
             <div class="pad-editor">
-              <strong id="pad-track">Select a MIDI track</strong>
+              <div class="row"><strong id="pad-track">Select a MIDI track</strong>
+                <button id="btn-add-sampler" class="mini-btn" type="button">+ Drum Rack</button>
+              </div>
               <label>Pad <select id="pad-select" class="pt-view-select"></select></label>
               <label>Sample <select id="pad-sample" class="pt-view-select"></select></label>
               <label>Velocity <input id="pad-velocity" class="hw-slider" type="range" min="1" max="127" value="104"></label>
@@ -572,7 +578,7 @@
           </label>
           <label>Bit Depth
             <select id="arr-render-depth" class="field">
-              <option value="16">16-bit</option><option value="24">24-bit</option>
+              <option value="16">16-bit</option><option id="arr-depth-24" value="24">24-bit</option>
             </select>
           </label>
           <label>Audition Start (s, optional) <input id="arr-render-start" class="field" type="number" min="0" step="1" placeholder="0"></label>

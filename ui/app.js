@@ -371,6 +371,12 @@ function computeTotalSteps(clipList, noteList, forArrangement = false) {
     const end = (clip.start_tick || 0) + (n.start_tick || 0) - (clip.offset_ticks || 0) + (n.length_ticks || STEP_TICKS);
     if (end > maxTick) maxTick = end;
   }
+  if (forArrangement) {
+    for (const tr of tracks.filter(isFrozenTrack)) {
+      const ref = audioRefs.find(r => r.id === tr.frozen_audio_ref_id);
+      maxTick = Math.max(maxTick, ref?.length_ticks || 0);
+    }
+  }
   const rawBars = Math.max(4, Math.ceil(maxTick / TICKS_PER_BAR));
   const bars = forArrangement ? Math.min(20000, rawBars) : Math.min(16, rawBars);
   return bars * 16;
@@ -402,17 +408,18 @@ function rebuildMidiStepIndex() {
     const clip = clipMap.get(n.clip_id);
     if (!clip || clip.muted) continue;
     const tr = trackMap.get(clip.track_id);
-    if (!tr) continue; // mute and solo are applied by the live strip
+    if (!tr || isFrozenTrack(tr)) continue; // mute and solo are applied by the live strip
     const cStart = Number(clip.start_tick) || 0;
     const cLen = Number(clip.length_ticks) || 0;
     const cEnd = cLen > 0 ? cStart + cLen : Infinity;
     let first = cStart + (Number(n.start_tick) || 0) - (clip.offset_ticks || 0);
     const nLen = Math.max(1, Number(n.length_ticks) || STEP_TICKS);
+    const audioRefId = padRef(tr.id, n.pitch, tr);
     const baseEv = {
       trackId: tr.id,
       voice: tr.voice || 'synth',
-      samplerPad: n.id?.startsWith('n-pad-') || (tr.voice === 'drums' && Boolean(padRef(tr.id, n.pitch))),
-      audioRefId: padRef(tr.id, n.pitch),
+      samplerPad: tr.kind === 'sampler' || n.id?.startsWith('n-pad-') || (tr.voice === 'drums' && Boolean(audioRefId)),
+      audioRefId,
       pitch: n.pitch,
       velocity: n.velocity || 90,
       gain: tr.gain ?? 0.8,
@@ -570,15 +577,31 @@ function renderSampleBankList() {
   }
 }
 
+function isFrozenTrack(track) {
+  return Boolean(track?.frozen && track.frozen_audio_ref_id);
+}
+
+function playbackAudio() {
+  const frozen = new Set(tracks.filter(isFrozenTrack).map(t => t.id));
+  const activeClips = clips.filter(c => !c.muted && c.audio_ref_id && !frozen.has(c.track_id));
+  const priority = new Set();
+  for (const tr of tracks) {
+    if (frozen.has(tr.id)) priority.add(tr.frozen_audio_ref_id);
+    else if (tr.kind === 'sampler' && !tr.mute) {
+      for (const pad of tr.drum_pads || []) if (pad.audio_ref_id) priority.add(pad.audio_ref_id);
+    }
+  }
+  for (const kit of padAssignments.values()) for (const id of kit.values()) priority.add(id);
+  return { activeClips, priority, allNeeded: new Set([...priority, ...activeClips.map(c => c.audio_ref_id)]) };
+}
+
 async function preloadProjectAudioBuffers(
   projectId,
   myGen,
   { onProgress = null, silent = false, refIds = null, startStep = 0 } = {},
 ) {
   if (!projectId || !audioRefs.length) return { ok: true, cancelled: false, failed: [] };
-  const activeClips = clips.filter((c) => !c.muted && c.audio_ref_id);
-  const allNeeded = new Set(activeClips.map((c) => c.audio_ref_id));
-  for (const kit of padAssignments.values()) for (const id of kit.values()) allNeeded.add(id);
+  const { activeClips, allNeeded } = playbackAudio();
   const targetSet = refIds ? new Set(refIds) : allNeeded;
   const startTick = Math.max(0, Number(startStep) || 0) * STEP_TICKS;
   const earliestDist = new Map();
@@ -621,7 +644,7 @@ async function preloadProjectAudioBuffers(
             audio_ref_id: audioRefId,
             offset,
             limit: 25500,
-            preview: true,
+            preview: !ref.dsp_applied?.includes('freeze') && !ref.dsp_applied?.includes('bounce'),
           }),
           allNeeded,
         );
@@ -763,7 +786,7 @@ async function readProjectSnapshot(pid, load) {
     });
   }
 
-  const missingPreview = clips.some((c) => !c.muted && c.audio_ref_id && !engine.audioBuffers.has(c.audio_ref_id));
+  const missingPreview = [...playbackAudio().allNeeded].some(id => !engine.audioBuffers.has(id));
   if (missingPreview) {
     preloadProjectAudioBuffers(pid, null, { silent: true }).catch(() => {});
   }
@@ -897,6 +920,7 @@ function studioAction(tool, action, params) {
         $('arr-render-result').textContent = paths || result?.relative_path || result?.output_dir || 'Stem export complete.';
         return;
       }
+      if (action === 'create_bus' && params.kind === 'sampler' && result?.track_id) selectedTrackId = result.track_id;
       if (commit) commit();
       else clearHistory(); // Track actions may also change routing, automation or frozen audio.
       await reloadProject(pid);
@@ -921,6 +945,10 @@ function syncTrackTools() {
   $('track-tools').hidden = Boolean(pendingDelete);
   $('track-delete-pill').hidden = !pendingDelete;
   $('track-actions').disabled = !track;
+  const index = tracks.indexOf(track);
+  $('track-up').disabled = index <= 0;
+  $('track-down').disabled = index < 0 || index === tracks.length - 1;
+  $('track-bounce').disabled = !track;
   const frozen = track?.frozen || track?.is_frozen || track?.frozen_audio_ref_id;
   $('track-freeze').disabled = !track;
   $('track-freeze').value = frozen ? 'unfreeze' : 'freeze';
@@ -992,6 +1020,17 @@ function wireTrackTools() {
       return trackAction('create_bus', { kind, name: (kind === 'aux' ? 'Aux ' : 'Bus ') + number });
     });
   }
+  $('btn-add-sampler').addEventListener('click', () => trackAction('create_bus', { kind: 'sampler' }));
+  for (const [id, delta] of [['track-up', -1], ['track-down', 1]]) {
+    $(id).addEventListener('click', () => {
+      const index = tracks.findIndex(t => t.id === selectedTrackId);
+      const order = index + delta;
+      if (index >= 0 && tracks[order]) return trackAction('reorder', { track_id: selectedTrackId, order });
+    });
+  }
+  $('track-bounce').addEventListener('click', () => {
+    if (selectedTrackId) return trackAction('bounce_in_place', { track_id: selectedTrackId });
+  });
   $('track-freeze').addEventListener('click', () => {
     if (selectedTrackId) return trackAction($('track-freeze').value, { track_id: selectedTrackId });
   });
@@ -1129,7 +1168,7 @@ function renderTracks() {
     viewSel.title = 'Automation lanes · Alt-click a point to cycle linear, exponential and step';
     viewSel.setAttribute('aria-label', `${tr.name} lane display`);
     const viewOpts = [
-      ['waveform', tr.kind === 'midi' ? 'clips / midi' : 'waveform'],
+      ['waveform', canRecordMidi(tr) ? 'clips / midi' : 'waveform'],
       ...Object.entries(AUTOMATION_META).map(([k, m]) => [k, `auto: ${m.short}`]),
     ];
     for (const [val, lbl] of viewOpts) {
@@ -1168,7 +1207,7 @@ function renderTracks() {
     const ioCol = document.createElement('div');
     ioCol.className = 'pt-io-col';
 
-    if (['audio', 'bus', 'aux'].includes(tr.kind)) {
+    if (['audio', 'bus', 'aux', 'sampler'].includes(tr.kind)) {
       const ioBadge = document.createElement('div');
       ioBadge.className = 'pt-io-badge';
       ioBadge.textContent = tr.kind === 'audio' ? 'A 1-2' : tr.kind;
@@ -1281,7 +1320,7 @@ function buildRoutingControls(tr) {
   ]) {
     const field = document.createElement('label');
     const select = selector(label, none, choices, tr[key]);
-    select.addEventListener('change', () => persist({ [key]: select.value || null }));
+    select.addEventListener('change', () => persist({ [key]: select.value || '' }));
     field.append(label, select);
     box.append(field);
   }
@@ -2049,7 +2088,12 @@ const padLoads = new Map();
 const padAssignments = new Map(); // Session kit per track, keyed by MIDI pitch.
 let activePad = 0;
 
-function padRef(trackId, pitch) {
+function canRecordMidi(track) {
+  return track?.kind === 'midi' || track?.kind === 'sampler';
+}
+
+function padRef(trackId, pitch, track = tracks.find(t => t.id === trackId)) {
+  if (track?.kind === 'sampler') return track.drum_pads?.find(p => p.note === pitch)?.audio_ref_id || null;
   return padAssignments.get(trackId)?.get(pitch) || null;
 }
 
@@ -2068,11 +2112,13 @@ function renderPads() {
   sample.disabled = !track;
   $('pad-track').textContent = track?.name || 'Select a MIDI track';
   $('pad-track').title = $('pad-track').textContent;
-  $('pad-status').textContent = recording ? 'Recording MIDI on this track' : 'Press Record to capture MIDI. Samples apply to this session.';
+  $('pad-status').textContent = recording ? 'Recording MIDI on this track'
+    : track?.kind === 'sampler' ? 'Samples saved with the drum rack. Press Record to capture MIDI.'
+      : 'Press Record to capture MIDI. Samples apply to this session.';
   for (const pad of $('pad-grid').children) {
     const index = Number(pad.dataset.index);
     const ref = audioRefs.find(r => r.id === padRef(selectedTrackId, 36 + index));
-    const label = ref ? ref.name || ref.id : PAD_NAMES[index];
+    const label = ref ? ref.name || ref.id : track?.drum_pads?.find(p => p.note === 36 + index)?.name || PAD_NAMES[index];
     pad.disabled = !track;
     pad.lastChild.textContent = label;
     pad.title = label + ' · MIDI ' + (36 + index);
@@ -2086,7 +2132,7 @@ function hitPad(index, code = null, pressure = 0) {
   const pitch = 36 + index;
   const velocity = pressure > 0 ? Math.max(1, Math.round(127 * pressure)) : Number($('pad-velocity').value) || 104;
   engine.triggerSamplerPad(tr.id, pitch, padRef(tr.id, pitch), velocity);
-  if (tr.kind === 'midi') recordMidiHit(tr, pitch, velocity, code, true);
+  if (canRecordMidi(tr)) recordMidiHit(tr, pitch, velocity, code, true);
   selectPad(index);
   const pad = $('pad-grid').children[index];
   pad.dataset.level = velocity > 105 ? 'hard' : velocity > 64 ? 'medium' : 'soft';
@@ -2141,11 +2187,28 @@ function wirePads() {
         renderPads();
         return;
       }
-      kit.set(pitch, ref);
     } else {
       padLoads.delete(loadKey);
-      kit.delete(pitch);
     }
+    if (tracks.find(t => t.id === id)?.kind === 'sampler') {
+      await queueProjectEdits('pad', () => {
+        const track = tracks.find(t => t.id === id);
+        if (track?.kind !== 'sampler') return [];
+        const drum_pads = (track.drum_pads || []).map(p => ({ ...p }));
+        let pad = drum_pads.find(p => p.note === pitch);
+        if (!pad) {
+          pad = { note: pitch, name: PAD_NAMES[pitch - 36] };
+          drum_pads.push(pad);
+        }
+        if (ref) pad.audio_ref_id = ref;
+        else delete pad.audio_ref_id;
+        return [{ op: 'put', section: 'tracks', id, record: JSON.stringify({ ...track, drum_pads }) }];
+      });
+      if (isCurrent(pid)) renderPads();
+      return;
+    }
+    if (ref) kit.set(pitch, ref);
+    else kit.delete(pitch);
     rebuildMidiStepIndex();
     renderPads();
   });
@@ -2157,7 +2220,8 @@ function triggerLiveMidiPitch(pitch, velocity = 104, code = null) {
     : (monitorTrackIds.size > 0 ? [...monitorTrackIds][0] : selectedTrackId);
   const tr = tracks.find((t) => t.id === armedId);
   if (!tr) return;
-  engine.playNote(tr.voice || 'synth', pitch, 0.34, velocity, tr.gain ?? 0.8, tr.id);
+  if (tr.kind === 'sampler') engine.triggerSamplerPad(tr.id, pitch, padRef(tr.id, pitch), velocity);
+  else engine.playNote(tr.voice || 'synth', pitch, 0.34, velocity, tr.gain ?? 0.8, tr.id);
   if ($('lcd-sr')) $('lcd-sr').textContent = engine.getSampleRateKhz();
   if (dockOpen && dockTab === 'roll') pianoRoll.flashPitches([{ pitch }]);
   recordMidiHit(tr, pitch, velocity, code);
@@ -2317,12 +2381,10 @@ async function startTransport(startStep = null) {
   const myGen = ++transportGen;
   engine.stop();
 
-  const hasAudioClips = clips.some((c) => !c.muted && Boolean(c.audio_ref_id));
-  if (hasAudioClips) {
+  const { activeClips, priority, allNeeded } = playbackAudio();
+  if (allNeeded.size) {
     const startTick = resolvedStartStep * STEP_TICKS;
     const immediateHorizon = startTick + 20 * TICKS_PER_BAR;
-    const activeClips = clips.filter((c) => !c.muted && c.audio_ref_id);
-    const allNeeded = new Set(activeClips.map((c) => c.audio_ref_id));
     const immediateRefs = new Set(
       activeClips
         .filter((c) => {
@@ -2332,6 +2394,7 @@ async function startTransport(startStep = null) {
         })
         .map((c) => c.audio_ref_id),
     );
+    for (const id of priority) immediateRefs.add(id);
     const firstBatch = immediateRefs.size > 0 ? immediateRefs : allNeeded;
     const missingCount = audioRefs.filter((r) => firstBatch.has(r.id) && !engine.audioBuffers.has(r.id)).length;
     if (missingCount > 0) {
@@ -2641,8 +2704,9 @@ function wireEvents() {
   $('roll-grid').addEventListener('change', e => pianoRoll.setGridDivision(Number(e.target.value)));
   $('btn-quantize').addEventListener('click', () => transformClip('quantize', {
     grid_ticks: Number($('roll-grid').value) || STEP_TICKS, strength: 1,
-    swing: Math.min(100, Math.max(0, Number($('roll-swing').value) || 0)) / 100,
+    swing: Math.min(75, Math.max(0, Number($('roll-swing').value) || 0)) / 100,
   }));
+  $('btn-vel-shape').addEventListener('click', () => transformClip('velocity_curve', { curve: 0.8 }));
   $('btn-humanize').addEventListener('click', () => transformClip('humanize', { timing_ticks: 8, velocity_range: 6 }));
   $('btn-scale-snap').addEventListener('click', () => transformClip('scale_snap', {
     root: $('roll-root').value, scale: $('roll-scale').value,
@@ -3012,13 +3076,22 @@ function wireEvents() {
     $('arr-render-result').textContent = 'Cancelling render job…';
   });
 
-  const bitDepth = () => Number($('arr-render-depth').value) === 24 ? 24 : 16;
+  const bitDepth = () => {
+    const flac = $('arr-render-fmt').value === 'flac';
+    $('arr-depth-24').disabled = flac;
+    if (flac) $('arr-render-depth').value = '16';
+    return Number($('arr-render-depth').value) === 24 ? 24 : 16;
+  };
+  $('arr-render-fmt').addEventListener('change', bitDepth);
+  bitDepth();
   $('btn-export-stems').addEventListener('click', async () => {
     if (!currentProject) return;
     $('btn-export-stems').disabled = true;
     $('arr-render-result').textContent = 'Exporting stems…';
     try {
-      await trackAction('export_stems', { bit_depth: bitDepth() });
+      await trackAction('export_stems', {
+        bit_depth: bitDepth(), sample_rate: Number($('arr-render-sr')?.value) || 44100,
+      });
     } finally {
       $('btn-export-stems').disabled = false;
     }
@@ -3150,16 +3223,16 @@ function wireEvents() {
       return;
     }
     if (dockOpen && dockTab === 'pads') {
-      if (!tracks.some(t => t.id === selectedTrackId && t.kind === 'midi')) {
-        showBanner('Select a MIDI track before recording pads.', true);
+      if (!tracks.some(t => t.id === selectedTrackId && canRecordMidi(t))) {
+        showBanner('Select a MIDI or sampler track before recording pads.', true);
         return;
       }
       armedTrackIds.add(selectedTrackId);
       renderTracks();
     }
     if (armedTrackIds.size === 0) {
-      const midiTr = tracks.find((t) => t.id === selectedTrackId && t.kind === 'midi')
-        || tracks.find((t) => t.kind === 'midi');
+      const midiTr = tracks.find((t) => t.id === selectedTrackId && canRecordMidi(t))
+        || tracks.find(canRecordMidi);
       if (midiTr) {
         armedTrackIds.add(midiTr.id);
         selectedTrackId = midiTr.id;
@@ -3179,7 +3252,7 @@ function wireEvents() {
       if ($('metro-label')) $('metro-label').textContent = 'Click ON';
     }
     showBanner('Recording MIDI live — play computer keys A–K or Piano Roll keys, press Space/Stop to commit!');
-    startTransport().catch(err => {
+    return startTransport().catch(err => {
       if (!isCurrent(targetPid)) return;
       finishRecording();
       showBanner(err.message, true);

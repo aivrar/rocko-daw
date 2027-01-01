@@ -242,6 +242,13 @@ def _validate_track_record(rec):
             raise DawError("daw.bad_field", f"{key} must be a string")
     if "frozen" in rec and type(rec["frozen"]) is not bool:
         raise DawError("daw.bad_field", "frozen must be a boolean")
+    pads = rec.get("drum_pads", [])
+    if not isinstance(pads, list) or any(
+        not isinstance(p, dict) or type(p.get("note")) is not int or not 0 <= p["note"] <= 127
+        or (p.get("audio_ref_id") is not None and not isinstance(p["audio_ref_id"], str))
+        for p in pads
+    ) or len({p["note"] for p in pads}) != len(pads):
+        raise DawError("daw.bad_field", "Drum pads require unique MIDI notes and optional audio reference IDs")
     sends = rec.get("sends", [])
     if not isinstance(sends, list) or len(sends) > 8:
         raise DawError("daw.bad_field", "sends must be a list of at most eight sends")
@@ -297,6 +304,12 @@ def _validate_integrity(con: sqlite3.Connection, pid: str) -> None:
             "SELECT id FROM daw_records WHERE project_id=? AND section='audio_refs'", (pid,)
         )
     }
+    for tid, track in tracks.items():
+        refs = [track.get("frozen_audio_ref_id")]
+        refs.extend(p.get("audio_ref_id") for p in track.get("drum_pads", []))
+        for aid in refs:
+            if aid and aid not in audio_ref_ids:
+                raise DawError("daw.dangling_reference", f"Track {tid!r} references missing audio_ref {aid!r}")
     clip_ids = set()
     for cid, raw in con.execute(
         "SELECT id, record_json FROM daw_records WHERE project_id=? AND section='clips'", (pid,)
@@ -524,8 +537,17 @@ def _transform_target(con, a):
                        (pid, section, target)).fetchone():
         raise DawError("daw.not_found", f"Unknown {field}")
     notes = _target_notes(con, pid, track_id=a.get("track_id"), clip_id=a.get("clip_id"))
+    bounds = {}
+    if a.get("action") in ("quantize", "humanize"):
+        rows = con.execute("SELECT id, record_json FROM daw_records WHERE project_id=? AND section='clips'", (pid,))
+        for cid, raw in rows:
+            clip = json.loads(raw)
+            length = clip.get("length_ticks") or 0
+            offset = clip.get("offset_ticks") or 0
+            if length > 0:
+                bounds[cid] = (offset, offset + length)
     try:
-        updated = midi_tools.transform_notes(notes, a.get("action"), a)
+        updated = midi_tools.transform_notes(notes, a.get("action"), a, clip_bounds=bounds)
     except midi_tools.MidiToolsError as exc:
         raise DawError(exc.code, str(exc)) from None
     modified = 0

@@ -1136,6 +1136,10 @@ input[type="range"].hw-slider::-webkit-slider-thumb {
 }
 
 .roll-controls {
+  max-width: 100%;
+  overflow-x: auto;
+  scrollbar-width: thin;
+  white-space: nowrap;
   display: flex;
   align-items: center;
   gap: 4px;
