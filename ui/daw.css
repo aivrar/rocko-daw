@@ -15,15 +15,15 @@
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 8px;
-  padding: 5px 10px;
+  gap: 6px;
+  padding: 4px 8px;
   background:
     linear-gradient(180deg, rgba(255, 255, 255, 0.045) 0%, rgba(255, 255, 255, 0) 24%),
     linear-gradient(180deg, #171c29 0%, #10141e 100%);
   border-bottom: 1px solid var(--seam-mid);
   box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.06), 0 4px 16px rgba(0, 0, 0, 0.42);
   flex: 0 0 auto;
-  min-height: 54px;
+  min-height: 52px;
   overflow-x: auto;
   overflow-y: hidden;
   overscroll-behavior: contain;
@@ -32,7 +32,7 @@
 .pt-zone {
   display: flex;
   align-items: center;
-  gap: 7px;
+  gap: 5px;
   flex: 0 0 auto;
   min-width: 0;
 }
@@ -40,8 +40,8 @@
 .brand-plate {
   display: flex;
   align-items: center;
-  gap: 7px;
-  padding-right: 8px;
+  gap: 6px;
+  padding-right: 6px;
   border-right: 1px solid var(--seam);
   flex: 0 0 auto;
 }
@@ -134,8 +134,8 @@
   justify-content: center;
   gap: 2px;
   height: 36px;
-  min-width: 38px;
-  padding: 2px 5px;
+  min-width: 34px;
+  padding: 2px 4px;
   border-radius: 4px;
   border: 1px solid transparent;
   background: linear-gradient(180deg, #1d2435 0%, #141925 100%);
@@ -181,9 +181,9 @@
   flex-direction: column;
   justify-content: center;
   gap: 2px;
-  padding: 4px 10px;
+  padding: 4px 8px;
   border-right: 1px solid rgba(255, 255, 255, 0.07);
-  min-width: 146px;
+  min-width: 128px;
 }
 
 .pt-counter-row {
@@ -222,9 +222,9 @@
   flex-direction: column;
   justify-content: center;
   gap: 1px;
-  padding: 3px 9px;
+  padding: 3px 7px;
   border-right: 1px solid rgba(255, 255, 255, 0.07);
-  min-width: 112px;
+  min-width: 98px;
 }
 
 .pt-sel-row {
@@ -251,9 +251,9 @@
   display: grid;
   grid-template-columns: repeat(2, auto);
   grid-template-rows: repeat(2, 1fr);
-  column-gap: 10px;
+  column-gap: 7px;
   row-gap: 2px;
-  padding: 3px 9px;
+  padding: 3px 7px;
   align-items: center;
 }
 
@@ -434,15 +434,15 @@
 
 /* Compact Scope + Master Out Mini Bus */
 .pt-zone-master {
-  gap: 8px;
+  gap: 6px;
 }
 
 .scope-housing {
   position: relative;
   display: flex;
   align-items: center;
-  width: 148px;
-  height: 40px;
+  width: 108px;
+  height: 38px;
   border-radius: 6px;
   background: linear-gradient(180deg, #05070c 0%, #090e18 100%);
   border: 1px solid rgba(56, 189, 248, 0.24);
@@ -477,7 +477,7 @@
   display: flex;
   flex-direction: column;
   gap: 3px;
-  width: 142px;
+  width: 118px;
   padding: 4px 6px;
   border-radius: 6px;
   background: linear-gradient(180deg, #171e2d 0%, #101520 100%);
@@ -657,7 +657,7 @@
 
 .pt-edit-split {
   display: grid;
-  grid-template-columns: 296px 1fr;
+  grid-template-columns: 308px 1fr;
   flex: 1 1 auto;
   min-height: 0;
   overflow: hidden;
@@ -780,7 +780,7 @@
 /* Individual Pro Tools Track Header — EXACT 92px height (matches LANE_HEIGHT = 92!) */
 .pt-track-hdr {
   display: grid;
-  grid-template-columns: 4px 128px 18px 80px 1fr;
+  grid-template-columns: 4px 124px 16px 82px 1fr;
   height: 92px;
   box-sizing: border-box;
   border-bottom: 1px solid rgba(255, 255, 255, 0.08);

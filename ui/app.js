@@ -626,7 +626,13 @@ async function loadProject(pid) {
 
   if ($('bpm-input')) $('bpm-input').value = String(currentProject.bpm);
   if ($('rev-pill')) $('rev-pill').textContent = `rev ${currentProject.revision}`;
-  if ($('lcd-key')) $('lcd-key').textContent = SHOWCASE_KEY;
+  if ($('lcd-key')) {
+    const keyMatch = String(currentProject.name || '').match(/\b([A-G][#b]?)\s+(Minor|Major|Phrygian|Dorian|Mixolydian|Lydian|Min|Maj)\b/i);
+    const firstChord = markers.find((m) => m.kind === 'chord')?.name;
+    $('lcd-key').textContent = keyMatch
+      ? `${keyMatch[1].toUpperCase()} ${keyMatch[2].slice(0, 3).toUpperCase()}`
+      : (firstChord ? firstChord.slice(0, 6).toUpperCase() : SHOWCASE_KEY);
+  }
 
   if (!selectedTrackId || !tracks.some((t) => t.id === selectedTrackId)) {
     selectedTrackId = tracks[0]?.id || null;
