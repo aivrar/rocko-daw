@@ -68,6 +68,8 @@ export class ProPianoRoll {
     velocityScroll,
     statusReadoutEl,
     onToggleNote,
+    onMoveNotes,
+    onDeleteNotes,
     onResizeNote,
     onChangeVelocity,
     onAuditionPitch,
@@ -83,6 +85,10 @@ export class ProPianoRoll {
     this.statusReadoutEl = statusReadoutEl;
 
     this.onToggleNote = onToggleNote;
+    this.onMoveNotes = onMoveNotes;
+    this.onDeleteNotes = onDeleteNotes;
+    this.selectedNoteIds = new Set();
+    this.gridTicks = STEP_TICKS;
     this.onResizeNote = onResizeNote;
     this.onChangeVelocity = onChangeVelocity;
     this.onAuditionPitch = onAuditionPitch;
@@ -119,6 +125,27 @@ export class ProPianoRoll {
     return out;
   }
 
+  setGridDivision(ticks) {
+    if (![60, 80, 120, 160, 240].includes(Number(ticks))) return;
+    this.gridTicks = Number(ticks);
+    this.draw();
+  }
+
+  _gridStep(x) {
+    const cell = Math.floor(x * STEP_TICKS / (this.stepW * this.gridTicks));
+    const last = Math.ceil(this.totalSteps * STEP_TICKS / this.gridTicks) - 1;
+    return Math.max(0, Math.min(last, cell)) * this.gridTicks / STEP_TICKS;
+  }
+
+  deleteSelectedNotes() {
+    if (!this.selectedNoteIds.size) return false;
+    const ids = [...this.selectedNoteIds];
+    this.selectedNoteIds.clear();
+    this.onDeleteNotes?.(ids);
+    this.draw();
+    return true;
+  }
+
   setZoom(stepW) {
     this.stepW = Math.max(14, Math.min(44, Math.round(stepW)));
     this._syncSizes();
@@ -141,6 +168,14 @@ export class ProPianoRoll {
     const pattern = patterns.find(c => c.id === activeClipId) || patterns[0];
     this.activeClipId = pattern?.id ?? null;
     this.originTick = pattern?.start_tick || 0;
+    this._marquee = this._moving = null;
+    const previous = this.selectedNoteIds;
+    this.selectedNoteIds = new Set();
+    if (previous?.size) {
+      for (const { note } of this._partitionNotes().active) {
+        if (previous.has(note.id)) this.selectedNoteIds.add(note.id);
+      }
+    }
     this._resizing = null;
     this._velDragging = null;
     // Cap Piano Roll pattern canvas to 16 bars (256 steps) so backing width stays well under browser limits
@@ -517,8 +552,9 @@ export class ProPianoRoll {
       ctx.stroke();
     }
 
-    // 4. Vertical beat / bar / 16th grid lines
-    for (let s = 0; s <= this.totalSteps; s += 1) {
+    // Accumulate integer ticks so triplets always meet the beat.
+    for (let tick = 0; tick <= this.totalSteps * STEP_TICKS; tick += this.gridTicks) {
+      const s = tick / STEP_TICKS;
       const x = s * this.stepW + 0.5;
       const isBar = s % 16 === 0;
       const isBeat = s % 4 === 0;
@@ -562,14 +598,17 @@ export class ProPianoRoll {
         ctx.fillRect(0, row * this.rowH, w, this.rowH);
         ctx.strokeStyle = rgba(activeColor, 0.45);
         ctx.lineWidth = 1;
-        roundRectPath(ctx, this.hoverCell.step * this.stepW + 1.5, row * this.rowH + 1.5, this.stepW - 3, this.rowH - 3, 4);
+        roundRectPath(ctx, this.hoverCell.step * this.stepW + 1.5, row * this.rowH + 1.5, this.stepW * this.gridTicks / STEP_TICKS - 3, this.rowH - 3, 4);
         ctx.stroke();
       }
     }
 
     // 7. Active track's glowing rounded note capsules with inner velocity bar
     for (const item of active) {
-      const row = this.maxPitch - item.note.pitch;
+      const selected = this.selectedNoteIds.has(item.note.id);
+      const move = selected && this._moving;
+      const pitch = item.note.pitch + (move?.dp || 0);
+      const row = this.maxPitch - pitch;
       if (row < 0 || row >= pitches.length) continue;
       const lenSteps = this._resizing?.note.id === item.note.id ? this._resizing.previewSteps : item.lenSteps;
       const vel = this._velDragging?.note.id === item.note.id
@@ -577,7 +616,7 @@ export class ProPianoRoll {
         : (item.note.velocity ?? 96);
       const velNorm = Math.max(0.12, Math.min(1, vel / 127));
 
-      const x = item.step * this.stepW + 1.5;
+      const x = (item.step + (move?.dt || 0) / STEP_TICKS) * this.stepW + 1.5;
       const y = row * this.rowH + 2;
       const nw = Math.max(8, lenSteps * this.stepW - 3);
       const nh = this.rowH - 4;
@@ -598,8 +637,8 @@ export class ProPianoRoll {
 
       // Subtle glossy top highlight & crisp rim
       ctx.shadowBlur = 0;
-      ctx.strokeStyle = isHit ? '#ffffff' : rgba('#ffffff', 0.42);
-      ctx.lineWidth = 1;
+      ctx.strokeStyle = selected ? '#fef08a' : isHit ? '#ffffff' : rgba('#ffffff', 0.42);
+      ctx.lineWidth = selected ? 2 : 1;
       roundRectPath(ctx, x + 0.5, y + 0.5, nw - 1, nh - 1, 3.5);
       ctx.stroke();
 
@@ -612,7 +651,7 @@ export class ProPianoRoll {
       if (nw >= 24 && nh >= 10) {
         ctx.fillStyle = '#040b14';
         ctx.font = `700 ${nh <= 11 ? 8 : 9}px "Cascadia Mono", ui-monospace, monospace`;
-        ctx.fillText(noteLabel(item.note.pitch), x + 4, y + nh - 4);
+        ctx.fillText(noteLabel(pitch), x + 4, y + nh - 4);
       }
 
       // Subtle resize grip tick on right edge
@@ -621,6 +660,14 @@ export class ProPianoRoll {
         ctx.fillRect(x + nw - 3.5, y + 4, 1.5, nh - 8);
       }
       ctx.restore();
+    }
+
+    if (this._marquee) {
+      const { x, y, endX, endY } = this._marquee;
+      ctx.fillStyle = 'rgba(103,232,249,0.15)';
+      ctx.strokeStyle = '#67e8f9';
+      ctx.fillRect(x, y, endX - x, endY - y);
+      ctx.strokeRect(x, y, endX - x, endY - y);
     }
 
     // 8. Neon Playhead Laser Beam with Vertical Glow Trail
@@ -778,7 +825,7 @@ export class ProPianoRoll {
     this.rulerCanvas?.addEventListener('pointerdown', (e) => {
       const rect = this.rulerCanvas.getBoundingClientRect();
       const x = e.clientX - rect.left;
-      const step = Math.max(0, Math.min(this.totalSteps - 1, Math.floor(x / this.stepW)));
+      const step = this._gridStep(x);
       this.onSeekStep?.(step + (this.originTick || 0) / STEP_TICKS);
     });
 
@@ -823,22 +870,47 @@ export class ProPianoRoll {
       const x = e.clientX - rect.left;
       const y = e.clientY - rect.top;
 
+      if (this._marquee) {
+        const box = this._marquee;
+        box.endX = x;
+        box.endY = y;
+        this.selectedNoteIds = new Set(box.previous);
+        for (const item of box.items) {
+          const top = (this.maxPitch - item.note.pitch) * this.rowH;
+          if (top <= Math.max(y, box.y) && top + this.rowH >= Math.min(y, box.y)
+              && item.step * this.stepW <= Math.max(x, box.x)
+              && (item.step + item.lenSteps) * this.stepW >= Math.min(x, box.x)) {
+            this.selectedNoteIds.add(item.note.id);
+          }
+        }
+        this.draw();
+        return;
+      }
+      if (this._moving) {
+        const move = this._moving;
+        const dt = Math.round((x - move.x) * STEP_TICKS / this.stepW / this.gridTicks) * this.gridTicks;
+        move.dt = Math.max(move.minTick, Math.min(move.maxTick, dt));
+        move.dp = Math.max(move.minPitch, Math.min(move.maxPitch, Math.round((move.y - y) / this.rowH)));
+        this.draw();
+        return;
+      }
       if (this._resizing) {
-        const deltaSteps = Math.round((x - this._resizing.startX) / this.stepW);
-        this._resizing.previewSteps = Math.max(1, Math.min(32, this._resizing.origSteps + deltaSteps));
+        const unit = this.gridTicks / STEP_TICKS;
+        const deltaSteps = Math.round((x - this._resizing.startX) / this.stepW / unit) * unit;
+        this._resizing.previewSteps = Math.max(unit, Math.min(32, this._resizing.origSteps + deltaSteps));
         this.draw();
         return;
       }
 
       const pitch = this.maxPitch - Math.floor(y / this.rowH);
-      const step = Math.max(0, Math.min(this.totalSteps - 1, Math.floor(x / this.stepW)));
+      const step = this._gridStep(x);
       const hit = this._hitTestActiveNote(x, y);
-      this.gridCanvas.style.cursor = hit?.nearRightEdge ? 'ew-resize' : hit ? 'pointer' : 'crosshair';
+      this.gridCanvas.style.cursor = hit?.nearRightEdge ? 'ew-resize' : hit ? 'move' : 'crosshair';
       this.hoverCell = { pitch, step };
       if (this.statusReadoutEl && pitch >= this.minPitch && pitch <= this.maxPitch) {
         const bar = Math.floor(step / 16) + 1;
         const beat = (Math.floor(step / 4) % 4) + 1;
-        const sub = (step % 4) + 1;
+        const sub = Math.round((step % 4) * STEP_TICKS);
         const velTxt = hit ? ` · Vel ${hit.item.note.velocity ?? 96}` : '';
         this.statusReadoutEl.textContent = `${noteLabel(pitch)} · ${bar}.${beat}.${sub}${velTxt}`;
       }
@@ -846,9 +918,9 @@ export class ProPianoRoll {
     });
 
     this.gridCanvas?.addEventListener('pointerleave', () => {
-      if (this._resizing) return;
+      if (this._resizing || this._moving || this._marquee) return;
       this.hoverCell = null;
-      if (this.statusReadoutEl) this.statusReadoutEl.textContent = '16th Grid · Click to draw · Drag edge to resize';
+      if (this.statusReadoutEl) this.statusReadoutEl.textContent = 'Shift+drag to select · Drag to move · Delete to remove';
       this.draw();
     });
 
@@ -858,6 +930,19 @@ export class ProPianoRoll {
       const x = e.clientX - rect.left;
       const y = e.clientY - rect.top;
       const hit = this._hitTestActiveNote(x, y);
+      this.hoverCell = null;
+      if (e.shiftKey) {
+        const previous = new Set(this.selectedNoteIds);
+        if (hit) {
+          const id = hit.item.note.id;
+          if (previous.has(id)) this.selectedNoteIds.delete(id);
+          else this.selectedNoteIds.add(id);
+        }
+        this._marquee = { x, y, endX: x, endY: y, previous, items: this._partitionNotes().active };
+        this.gridCanvas.setPointerCapture?.(e.pointerId);
+        this.draw();
+        return;
+      }
       if (hit && hit.nearRightEdge) {
         this._resizing = {
           note: hit.item.note,
@@ -869,22 +954,62 @@ export class ProPianoRoll {
         return;
       }
       if (hit) {
-        this.onToggleNote?.(hit.item.note.pitch, hit.item.step, hit.item.note);
+        if (!this.selectedNoteIds.has(hit.item.note.id)) this.selectedNoteIds = new Set([hit.item.note.id]);
+        const items = this._partitionNotes().active.filter(i => this.selectedNoteIds.has(i.note.id));
+        const clip = this.clips.find(c => c.id === this.activeClipId);
+        const period = clip.loop_enabled && clip.loop_length_ticks;
+        const limit = Math.min(clip.length_ticks || Infinity, period || Infinity);
+        const move = { x, y, dt: 0, dp: 0, items, clip, minTick: -Infinity, maxTick: Infinity, minPitch: -127, maxPitch: 127 };
+        for (const item of items) {
+          const tick = Math.round(item.step * STEP_TICKS);
+          move.minTick = Math.max(move.minTick, -tick);
+          move.maxTick = Math.min(move.maxTick, Math.max(0, limit - tick - Math.round(item.lenSteps * STEP_TICKS)));
+          move.minPitch = Math.max(move.minPitch, this.minPitch - item.note.pitch);
+          move.maxPitch = Math.min(move.maxPitch, this.maxPitch - item.note.pitch);
+        }
+        this._moving = move;
+        this.gridCanvas.setPointerCapture?.(e.pointerId);
+        this.draw();
         return;
       }
+      this.selectedNoteIds.clear();
       const pitch = this.maxPitch - Math.floor(y / this.rowH);
-      const step = Math.max(0, Math.min(this.totalSteps - 1, Math.floor(x / this.stepW)));
+      const step = this._gridStep(x);
       if (pitch < this.minPitch || pitch > this.maxPitch) return;
       this.activePitches.set(pitch, performance.now() + 200);
       this.onToggleNote?.(pitch, step, null);
     });
 
+    this.gridCanvas?.addEventListener('pointercancel', () => {
+      if (this._marquee) this.selectedNoteIds = this._marquee.previous;
+      this._moving = this._marquee = this._resizing = null;
+      this.draw();
+    });
+
     this.gridCanvas?.addEventListener('pointerup', () => {
+      if (this._marquee) {
+        this._marquee = null;
+        this.draw();
+        return;
+      }
+      if (this._moving) {
+        const { items, clip, dt, dp } = this._moving;
+        this._moving = null;
+        if (dt || dp) {
+          const period = clip.loop_enabled && (clip.loop_length_ticks || clip.length_ticks);
+          this.onMoveNotes?.(items.map(({ note }) => {
+            const tick = (note.start_tick || 0) + dt;
+            return { id: note.id, pitch: note.pitch + dp, start_tick: period ? ((tick % period) + period) % period : tick };
+          }));
+        }
+        this.draw();
+        return;
+      }
       if (!this._resizing) return;
       const { note, origSteps, previewSteps } = this._resizing;
       this._resizing = null;
       if (previewSteps !== origSteps) {
-        this.onResizeNote?.(note, previewSteps * STEP_TICKS);
+        this.onResizeNote?.(note, Math.round(previewSteps * STEP_TICKS));
       } else {
         this.draw();
       }

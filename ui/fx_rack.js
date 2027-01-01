@@ -75,6 +75,9 @@ export function buildRack(ctx, chain, destination = ctx.destination) {
   const nodes = [];
   const oscillators = [];
   const compressors = [];
+  const eqFilters = [];
+  let eqInput = null;
+  const eqSlots = new Map();
   const keep = (node) => {
     nodes.push(node);
     return node;
@@ -82,7 +85,7 @@ export function buildRack(ctx, chain, destination = ctx.destination) {
   const input = keep(ctx.createGain());
   let output = input;
 
-  for (const item of chain || []) {
+  for (const [slot, item] of (chain || []).entries()) {
     if (!item || item.enabled === false) continue;
     const { type, params } = item;
     if (!Object.hasOwn(EFFECTS, type)) continue;
@@ -113,6 +116,9 @@ export function buildRack(ctx, chain, destination = ctx.destination) {
         high.frequency.value = Math.min(maxFreq, p.high_freq);
         high.gain.value = p.high_gain;
 
+        eqInput ??= output;
+        eqSlots.set(slot, { input: output, output: high, filters: [low, mid, high] });
+        eqFilters.push(low, mid, high);
         low.connect(mid).connect(high);
         effectIn = low;
         effectOut = high;
@@ -261,6 +267,24 @@ export function buildRack(ctx, chain, destination = ctx.destination) {
   output.connect(destination);
   return {
     input,
+    eqFilters,
+    eqSlots,
+    eqInput: eqInput || input,
+    eqOutput: eqFilters.at(-1) || output,
+    getEqFrequencyResponse(freqs, slot) {
+      const filters = eqSlots.get(slot)?.filters || eqFilters;
+      if (!filters.length || filters.some(f => typeof f.getFrequencyResponse !== 'function')) return null;
+      const product = new Float64Array(freqs.length).fill(1);
+      const magnitude = new Float32Array(freqs.length);
+      const phase = new Float32Array(freqs.length);
+      for (const filter of filters) {
+        filter.getFrequencyResponse(freqs, magnitude, phase);
+        for (let i = 0; i < product.length; i++) {
+          if (Number.isFinite(magnitude[i])) product[i] *= magnitude[i];
+        }
+      }
+      return Float32Array.from(product, mag => 20 * Math.log10(Math.max(1e-12, mag)));
+    },
     getReductionDb() {
       let minDb = 0;
       for (const c of compressors) {

@@ -190,9 +190,22 @@
         <!-- Left Locked Column: Stacked Ruler Legends + 1:1 Synchronized Pro Tools Track Headers -->
         <section class="pt-headers-col" aria-label="Track headers and inserts">
           <div class="pt-headers-topbar">
-            <span class="rack-title">TRACKS &amp; INSERTS A–F</span>
-            <div class="row">
+            <div id="track-tools">
               <button id="btn-add-track" class="mini-btn active" type="button" title="Add new track">+ Track</button>
+              <button id="btn-add-bus" class="mini-btn" type="button">+ Bus</button>
+              <button id="btn-add-aux" class="mini-btn" type="button">+ Aux</button>
+              <button id="track-freeze" class="mini-btn" type="button" disabled>Freeze</button>
+              <select id="track-actions" class="pt-view-select" aria-label="Selected track actions" disabled>
+                <option value="">Edit…</option>
+                <option value="rename">Rename</option>
+                <option value="duplicate">Dup Track</option>
+                <option value="delete">Del Track</option>
+              </select>
+            </div>
+            <div id="track-delete-pill" hidden>
+              <span id="track-delete-name"></span>
+              <button type="button" class="mini-btn" id="track-delete-cancel">Cancel</button>
+              <button type="button" class="mini-btn" id="track-delete-confirm">Delete</button>
             </div>
           </div>
 
@@ -244,7 +257,7 @@
               </select>
               <button id="btn-zoom-out" class="mini-btn" type="button" title="Zoom out">−</button>
               <button id="btn-zoom-fit" class="mini-btn" type="button" title="Fit timeline">Fit</button>
-              <button id="btn-zoom-in" class="mini-btn" type="button" title="Zoom in">+</button>
+              <button id="btn-zoom-in" class="mini-btn" type="button" title="Zoom in up to 960 px/bar">+</button>
             </div>
           </div>
 
@@ -264,6 +277,7 @@
             <button id="dock-tab-roll" class="mini-btn" type="button" role="tab" data-dock="roll">Piano Roll</button>
             <button id="dock-tab-fx" class="mini-btn" type="button" role="tab" data-dock="fx">Visual FX &amp; EQ</button>
             <button id="dock-tab-ai" class="mini-btn" type="button" role="tab" data-dock="ai">AI &amp; Special Sounds</button>
+            <button id="dock-tab-pads" class="mini-btn" type="button" role="tab" data-dock="pads" aria-controls="dock-panel-pads">Drum Pads</button>
           </div>
           <div class="row">
             <span id="dock-status-hint" class="roll-meta-readout">Click any tab or double-click a MIDI clip / Insert slot to open</span>
@@ -279,7 +293,26 @@
         <!-- Dock Panel 2: Tactile MIDI Piano Roll + Velocity Lane -->
         <div id="dock-panel-roll" class="pt-dock-panel pt-dock-roll" hidden>
           <div class="pt-roll-bar">
-            <span id="roll-status-readout" class="roll-meta-readout">16th Grid · Click to draw notes · Drag edge to resize · Press keys A–K while Record-armed</span>
+            <label>Grid
+              <select class="pt-view-select" id="roll-grid">
+                <option value="120">1/16</option><option value="80">1/16T</option>
+                <option value="240">1/8</option><option value="160">1/8T</option><option value="60">1/32</option>
+              </select>
+            </label>
+            <label>Swing % <input class="pt-view-select" id="roll-swing" type="number" min="0" max="100" value="0"></label>
+            <button class="mini-btn" id="btn-quantize" type="button" title="Quantize the active clip">Quantize</button>
+            <button class="mini-btn" id="btn-humanize" type="button" title="Humanize the active clip">Humanize</button>
+            <select class="pt-view-select" id="roll-root" aria-label="Scale root">
+              <option>C</option><option>C#</option><option>D</option><option>D#</option><option>E</option><option>F</option>
+              <option>F#</option><option>G</option><option>G#</option><option>A</option><option>A#</option><option>B</option>
+            </select>
+            <select class="pt-view-select" id="roll-scale" aria-label="Scale">
+              <option value="major">Major</option><option value="minor">Minor</option>
+            </select>
+            <button class="mini-btn" id="btn-scale-snap" type="button" title="Snap the active clip to scale">Scale Snap</button>
+            <button class="mini-btn" id="btn-oct-down" type="button" title="Transpose clip down an octave">Oct −1</button>
+            <button class="mini-btn" id="btn-oct-up" type="button" title="Transpose clip up an octave">Oct +1</button>
+            <span id="roll-status-readout" class="roll-meta-readout">Shift+drag to select · Drag to move · Delete to remove</span>
             <div class="row">
               <button id="btn-ghost-toggle" class="mini-btn active" type="button">Ghost Tracks</button>
               <button id="btn-clear-track" class="mini-btn" type="button">Clear Track Notes</button>
@@ -317,10 +350,14 @@
           <div class="pt-fx-visual-grid">
             <div class="pt-eq-card">
               <div class="engine-panel-hdr">
-                <strong>Pro-EQ 3 Frequency Curve · <span id="fx-strip-track">—</span></strong>
+                <strong>Pro-EQ 3 · <span id="fx-strip-track">—</span></strong>
+                <select id="eq-spectrum-tap" class="pt-view-select" aria-label="FFT position">
+                  <option value="post">Post EQ</option><option value="pre">Pre EQ</option>
+                </select>
                 <span id="fx-gr-readout" class="pill tabular">GR: 0.0 dB</span>
               </div>
               <canvas id="visual-eq-canvas" class="pt-eq-canvas" width="460" height="148" aria-label="3-band parametric EQ curve"></canvas>
+              <output id="eq-readout" class="roll-meta-readout">Drag a band · Scroll over M to adjust Q</output>
             </div>
             <div class="pt-fx-slots-card">
               <div class="engine-panel-hdr">
@@ -403,6 +440,19 @@
                 <button id="btn-dock-sound-drop" class="btn btn-primary" type="button">Drop on Track</button>
               </div>
               <output id="dock-sound-out" class="receipt mono" aria-live="polite"></output>
+            </div>
+          </div>
+        </div>
+
+        <div id="dock-panel-pads" class="pt-dock-panel" role="tabpanel" aria-labelledby="dock-tab-pads" hidden>
+          <div class="pad-rack">
+            <div id="pad-grid" role="group" aria-label="Drum pads"></div>
+            <div class="pad-editor">
+              <strong id="pad-track">Select a MIDI track</strong>
+              <label>Pad <select id="pad-select" class="pt-view-select"></select></label>
+              <label>Sample <select id="pad-sample" class="pt-view-select"></select></label>
+              <label>Velocity <input id="pad-velocity" class="hw-slider" type="range" min="1" max="127" value="104"></label>
+              <output id="pad-status" class="roll-meta-readout">Press Record to capture MIDI on this track.</output>
             </div>
           </div>
         </div>
@@ -510,7 +560,7 @@
         <div class="lab-fields">
           <label>Format
             <select id="arr-render-fmt" class="field">
-              <option value="wav">WAV (PCM 16-bit Stereo)</option>
+              <option value="wav">WAV (PCM Stereo)</option>
               <option value="flac">FLAC (Lossless via FFmpeg)</option>
             </select>
           </label>
@@ -520,10 +570,16 @@
               <option value="48000">48 kHz</option>
             </select>
           </label>
+          <label>Bit Depth
+            <select id="arr-render-depth" class="field">
+              <option value="16">16-bit</option><option value="24">24-bit</option>
+            </select>
+          </label>
           <label>Audition Start (s, optional) <input id="arr-render-start" class="field" type="number" min="0" step="1" placeholder="0"></label>
           <label>Audition End (s, optional) <input id="arr-render-end" class="field" type="number" min="1" step="1" placeholder="Full length"></label>
         </div>
         <div class="row row-end">
+          <button id="btn-export-stems" class="btn" type="button">Export Stems</button>
           <button id="btn-arr-render-cancel" class="btn" type="button" hidden>Cancel</button>
           <button id="btn-arr-render" class="btn btn-primary" type="submit">Stream Render Arrangement</button>
         </div>
@@ -656,6 +712,9 @@
         </div>
         <canvas id="meter-peak-bar" class="meter-bar-canvas" width="400" height="26" aria-label="Peak and RMS loudness bar"></canvas>
         <div class="meter-grid">
+          <div class="meter-cell"><span class="meter-cell-lbl">Integrated LUFS</span><span id="meter-lufs" class="meter-cell-val">—</span></div>
+          <div class="meter-cell"><span class="meter-cell-lbl">True Peak (dBTP)</span><span id="meter-true-peak" class="meter-cell-val">—</span></div>
+          <div class="meter-cell"><span class="meter-cell-lbl">Stereo Correlation</span><span id="meter-correlation" class="meter-cell-val">—</span></div>
           <div class="meter-cell"><span class="meter-cell-lbl">PEAK</span><span id="meter-peak" class="meter-cell-val">— dBFS</span></div>
           <div class="meter-cell"><span class="meter-cell-lbl">RMS</span><span id="meter-rms" class="meter-cell-val">— dBFS</span></div>
           <div class="meter-cell"><span class="meter-cell-lbl">CREST</span><span id="meter-crest" class="meter-cell-val">— dB</span></div>

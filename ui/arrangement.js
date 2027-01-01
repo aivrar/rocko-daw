@@ -226,7 +226,7 @@ export class ArrangementTimeline {
   }
 
   setZoom(pxPerBar) {
-    this.barWidth = Math.max(6, Math.min(220, Math.round(pxPerBar)));
+    this.barWidth = Math.max(6, Math.min(960, Math.round(pxPerBar)));
     this._syncSpacer();
     this.draw();
   }
@@ -421,6 +421,19 @@ export class ArrangementTimeline {
       const hit = this._hitTestClip(logicalX, logicalY);
       if (!hit) return;
       const { clip, track, laneIdx, laneTop } = hit;
+
+      if (e.altKey && !e.shiftKey) {
+        const param = this._activeLaneParam(track.id) || (this.activeTool === 'pencil' && this.activeParam);
+        const lane = this.automation.find(l => l.track_id === track.id && l.param === param && l.enabled !== false);
+        const distance = p => Math.hypot(this._tickToLogicalX(p.tick) - logicalX,
+          laneTop + 15 + (1 - valueToNorm(param, p.value)) * (this.laneHeight - 22) - logicalY);
+        const point = lane?.points?.reduce((best, p) => distance(p) < (best ? distance(best) : 8) ? p : best, null);
+        if (point) {
+          const curve = { linear: 'exp', exp: 'step', step: 'linear' }[point.curve || 'linear'];
+          this.onEditAutomation?.({ trackId: track.id, param, tick: point.tick, value: point.value, curve });
+          return;
+        }
+      }
 
       // Embedded gutter click (when embeddedGutter=true)
       if (this.gutterWidth > 0 && vx < this.gutterWidth) {
@@ -793,6 +806,7 @@ export class ArrangementTimeline {
 
     // 3. Render Audio & MIDI Regions with Waveforms, Clip Gain, Fades & Inline MIDI
     const laneIdxByTrack = new Map(this.tracks.map((t, idx) => [t.id, idx]));
+    const audioLanes = new Map();
     for (const rawClip of this.clips) {
       if (!rawClip) continue;
       // Apply active drag preview live
@@ -831,6 +845,10 @@ export class ArrangementTimeline {
       const hdrH = 15;
       const bodyY = topY + hdrH;
       const bodyH = clipH - hdrH;
+      if (clip.audio_ref_id) {
+        if (!audioLanes.has(laneIdx)) audioLanes.set(laneIdx, []);
+        audioLanes.get(laneIdx).push({ start: rx, end: this._tickToLogicalX(cs + cl) - scrollLeft, bodyY, bodyH });
+      }
       const isSelected = clip.id === this.selectedClipId;
       const isMuted = Boolean(clip.muted || tr.mute);
 
@@ -993,6 +1011,37 @@ export class ArrangementTimeline {
         }
       }
     }
+
+    // Paint after both waveforms. Preserve the true fade phase at viewport edges.
+    ctx.save();
+    ctx.lineWidth = 1.5;
+    for (const regions of audioLanes.values()) {
+      regions.sort((a, b) => a.start - b.start);
+      for (let i = 0; i < regions.length; i++) {
+        const { end, bodyY, bodyH } = regions[i];
+        for (let j = i + 1; j < regions.length && regions[j].start < end; j++) {
+          const left = regions[j].start;
+          const width = Math.min(end, regions[j].end) - left;
+          if (width <= 0) continue;
+          ctx.fillStyle = 'rgba(6,15,30,0.46)';
+          ctx.fillRect(left, bodyY, width, bodyH);
+          for (const rising of [true, false]) {
+            ctx.beginPath();
+            for (let k = 0; k <= 40; k++) {
+              const phase = k * Math.PI / 80;
+              const gain = rising ? Math.sin(phase) : Math.cos(phase);
+              const x = left + width * k / 40;
+              const y = bodyY + 2 + (1 - gain) * (bodyH - 4);
+              if (k) ctx.lineTo(x, y);
+              else ctx.moveTo(x, y);
+            }
+            ctx.strokeStyle = rising ? '#a5f3fc' : '#fde68a';
+            ctx.stroke();
+          }
+        }
+      }
+    }
+    ctx.restore();
 
     // 4. Per-Track Automation Curves Overlaid Directly on Waveforms (like Track 12 LeadVoxENG!)
     for (const lane of this.automation) {

@@ -11,6 +11,7 @@ import { FX_LABELS, defaultParamsFor } from './fx_rack.js';
 import { wireLabs } from './labs.js';
 import { ProPianoRoll, STEP_TICKS } from './piano_roll.js';
 import {
+  drawEqSpectrumOverlay,
   MasterScopeVisualizer,
   LedMeterState,
   drawStereoLedMeter,
@@ -59,11 +60,16 @@ let recordedNotesBuffer = [];
 const heldNotes = new Map();
 let recordingFlush = null;
 let dockOpen = false;
-let dockTab = 'mix'; // 'mix' | 'roll' | 'fx' | 'ai'
+let dockTab = 'mix';
+const dockTabs = ['mix', 'roll', 'fx', 'ai', 'pads'];
 let loopRegion = null; // { startTick, endTick }
 let currentSelection = null; // { startTick, endTick, trackIds }
 let undoStack = [];
 let redoStack = [];
+let eqPreview = null;
+let eqResponseCache = null;
+const eqBins = new Uint8Array(512);
+const eqFreqs = Float32Array.from({ length: 257 }, (_, i) => 20 * 1000 ** (i / 256));
 let eqDragBand = null; // 'low' | 'mid' | 'high' | null
 
 const trackMeterStates = new Map(); // trackId -> LedMeterState
@@ -405,6 +411,8 @@ function rebuildMidiStepIndex() {
     const baseEv = {
       trackId: tr.id,
       voice: tr.voice || 'synth',
+      samplerPad: n.id?.startsWith('n-pad-') || (tr.voice === 'drums' && Boolean(padRef(tr.id, n.pitch))),
+      audioRefId: padRef(tr.id, n.pitch),
       pitch: n.pitch,
       velocity: n.velocity || 90,
       gain: tr.gain ?? 0.8,
@@ -429,13 +437,20 @@ function rebuildMidiStepIndex() {
 function setDock(open, tab = null) {
   if (tab) dockTab = tab;
   dockOpen = Boolean(open);
+  if (!dockOpen || dockTab !== 'fx') engine.releaseTrackFft();
+  else if (!engine.ctx && (window.AudioContext || window.webkitAudioContext)) engine.ensureCtx();
+  if (dockOpen && dockTab === 'pads') {
+    if (!engine.ctx && (window.AudioContext || window.webkitAudioContext)) engine.ensureCtx();
+    if (engine.ctx && selectedTrackId) engine.trackOutput(engine.ctx, selectedTrackId);
+    renderPads();
+  }
   const dockEl = $('studio-dock');
   if (!dockEl) return;
   dockEl.classList.toggle('collapsed', !dockOpen);
   const toggleBtn = $('btn-dock-toggle');
   if (toggleBtn) toggleBtn.textContent = dockOpen ? 'Collapse ▾' : 'Expand ▴';
 
-  for (const t of ['mix', 'roll', 'fx', 'ai']) {
+  for (const t of dockTabs) {
     const btn = $('dock-tab-' + t);
     const panel = $('dock-panel-' + t);
     const isActive = dockOpen && dockTab === t;
@@ -563,6 +578,7 @@ async function preloadProjectAudioBuffers(
   if (!projectId || !audioRefs.length) return { ok: true, cancelled: false, failed: [] };
   const activeClips = clips.filter((c) => !c.muted && c.audio_ref_id);
   const allNeeded = new Set(activeClips.map((c) => c.audio_ref_id));
+  for (const kit of padAssignments.values()) for (const id of kit.values()) allNeeded.add(id);
   const targetSet = refIds ? new Set(refIds) : allNeeded;
   const startTick = Math.max(0, Number(startStep) || 0) * STEP_TICKS;
   const earliestDist = new Map();
@@ -686,6 +702,11 @@ async function readProjectSnapshot(pid, load) {
     armedTrackIds.clear();
     monitorTrackIds.clear();
     trackViews.clear();
+    padAssignments.clear();
+    padLoads.clear();
+    pianoRoll.selectedNoteIds?.clear();
+    pendingDelete = null;
+    eqPreview = null;
     stopTransport();
     engine.setLoopRegion(0, 0);
     engine.setTrackRacks([]);
@@ -693,6 +714,9 @@ async function readProjectSnapshot(pid, load) {
   }
 
   currentProject = { id: pid, name: metaR.name, bpm: metaR.bpm, revision: metaR.revision };
+  for (const collection of [armedTrackIds, monitorTrackIds, trackViews, trackMeterStates, padAssignments]) {
+    for (const id of collection.keys()) if (!trR.some(tr => tr.id === id)) collection.delete(id);
+  }
   tracks = trR.sort((a, b) => (a.order ?? 0) - (b.order ?? 0));
   clips = clR;
   notes = noR;
@@ -727,11 +751,7 @@ async function readProjectSnapshot(pid, load) {
   renderTracks();
   syncArrangementView();
   renderSampleBankList();
-  if (dockOpen) {
-    if (dockTab === 'mix') renderMixConsole();
-    else if (dockTab === 'roll') renderRoll();
-    else if (dockTab === 'fx') renderVisualFxDock();
-  }
+  if (dockOpen && dockTab === 'roll') renderRoll();
 
   if (switchedProject) {
     showBanner(recordedNotesBuffer.some(ev => ev.pid === pid)
@@ -861,7 +881,150 @@ function buildInsertsColumn(tr, extraClass = '') {
   return col;
 }
 
+// All studio actions share the project write queue. Resolve revisions only at dispatch.
+function studioAction(tool, action, params) {
+  return enqueueEdit(async pid => {
+    const exporting = action === 'export_stems';
+    const commit = tool === 'midi_transform' ? captureUndo() : null;
+    try {
+      const result = await api(tool, {
+        project_id: pid, expected_revision: currentProject.revision,
+        request_id: reqId(action), action, ...params,
+      }, { timeoutMs: 360000 });
+      if (!isCurrent(pid)) return;
+      if (exporting) {
+        const paths = Array.isArray(result?.stems) && result.stems.map(s => s.relative_path || s.path || s).join(' · ');
+        $('arr-render-result').textContent = paths || result?.relative_path || result?.output_dir || 'Stem export complete.';
+        return;
+      }
+      if (commit) commit();
+      else clearHistory(); // Track actions may also change routing, automation or frozen audio.
+      await reloadProject(pid);
+    } catch (err) {
+      if (!isCurrent(pid)) return;
+      showBanner(err.message, true);
+      if (exporting) $('arr-render-result').textContent = err.message;
+      if (err.code === 'daw.revision_conflict') await reloadProject(pid).catch(e => showBanner(e.message, true));
+      else if (action === 'set_routing') renderMixConsole();
+    }
+  });
+}
+
+function trackAction(action, params) {
+  return studioAction('track_action', action, params);
+}
+
+let pendingDelete = null;
+function syncTrackTools() {
+  const track = tracks.find(t => t.id === selectedTrackId);
+  if (pendingDelete !== track?.id) pendingDelete = null;
+  $('track-tools').hidden = Boolean(pendingDelete);
+  $('track-delete-pill').hidden = !pendingDelete;
+  $('track-actions').disabled = !track;
+  const frozen = track?.frozen || track?.is_frozen || track?.frozen_audio_ref_id;
+  $('track-freeze').disabled = !track;
+  $('track-freeze').value = frozen ? 'unfreeze' : 'freeze';
+  $('track-freeze').textContent = frozen ? 'Unfreeze' : 'Freeze';
+  if (pendingDelete) {
+    $('track-delete-name').textContent = 'Delete ' + track.name + '?';
+    $('track-delete-name').title = track.name;
+  }
+}
+
+function renameTrack(el, tr) {
+  if (!el || !tr) return;
+  const input = document.createElement('input');
+  input.className = 'pt-view-select track-rename';
+  input.setAttribute('aria-label', 'Rename ' + tr.name);
+  input.value = tr.name;
+  input.addEventListener('click', e => e.stopPropagation());
+  let done = false;
+  const finish = save => {
+    if (done) return;
+    done = true;
+    input.replaceWith(el);
+    const name = input.value.trim();
+    if (save && name && name !== tr.name) trackAction('rename', { track_id: tr.id, name });
+  };
+  input.addEventListener('blur', () => finish(true));
+  input.addEventListener('keydown', e => {
+    e.stopPropagation();
+    if (e.key === 'Enter' || e.key === 'Escape') {
+      e.preventDefault();
+      finish(e.key === 'Enter');
+      el.focus();
+    }
+  });
+  el.replaceWith(input);
+  input.focus();
+  input.select();
+}
+
+function wireTrackName(el, tr) {
+  el.title = tr.name + ' · Double-click or press F2 to rename';
+  el.tabIndex = 0;
+  // Keep the clicked DOM node alive through the second click.
+  el.addEventListener('click', e => {
+    e.stopPropagation();
+    if (selectedTrackId === tr.id) return;
+    selectedTrackId = tr.id;
+    selectedClipId = null;
+    for (const item of document.querySelectorAll('.pt-track-hdr, .pt-mix-strip')) {
+      item.classList.toggle('selected', item.dataset.trackId === tr.id);
+    }
+    syncTrackTools();
+    syncArrangementView();
+    updateRack();
+    if (dockOpen && dockTab === 'roll') renderRoll();
+    if (dockOpen && dockTab === 'fx') renderVisualFxDock();
+    if (dockOpen && dockTab === 'pads') renderPads();
+  });
+  el.addEventListener('dblclick', () => renameTrack(el, tr));
+  el.addEventListener('keydown', e => {
+    if (e.key === 'F2' || e.key === 'Enter') renameTrack(el, tr);
+  });
+}
+
+function wireTrackTools() {
+  for (const kind of ['bus', 'aux']) {
+    $('btn-add-' + kind).addEventListener('click', () => {
+      const number = tracks.filter(t => t.kind === kind).length + 1;
+      return trackAction('create_bus', { kind, name: (kind === 'aux' ? 'Aux ' : 'Bus ') + number });
+    });
+  }
+  $('track-freeze').addEventListener('click', () => {
+    if (selectedTrackId) return trackAction($('track-freeze').value, { track_id: selectedTrackId });
+  });
+  $('track-actions').addEventListener('change', e => {
+    const action = e.target.value;
+    e.target.value = '';
+    const tr = tracks.find(t => t.id === selectedTrackId);
+    if (!action || !tr) return;
+    if (action === 'rename') return renameTrack(document.querySelector('.pt-track-hdr.selected .track-name'), tr);
+    if (action === 'delete') {
+      pendingDelete = tr.id;
+      syncTrackTools();
+      $('track-delete-cancel').focus();
+      return;
+    }
+    return trackAction(action, { track_id: tr.id });
+  });
+  $('track-delete-cancel').addEventListener('click', () => {
+    pendingDelete = null;
+    syncTrackTools();
+    $('track-actions').focus();
+  });
+  $('track-delete-confirm').addEventListener('click', () => {
+    const id = pendingDelete;
+    pendingDelete = null;
+    syncTrackTools();
+    if (id && selectedTrackId === id) return trackAction('delete', { track_id: id });
+  });
+}
+
 function renderTracks() {
+  syncTrackTools();
+  if (dockOpen && dockTab === 'pads') renderPads();
   if (selectedClipId && !clips.some(c => c.id === selectedClipId && c.track_id === selectedTrackId)) {
     selectedClipId = null;
     updateClipInspectorBar();
@@ -876,6 +1039,7 @@ function renderTracks() {
   tracks.forEach((tr, index) => {
     const color = tr.color || TRACK_PALETTE[index % TRACK_PALETTE.length];
     const row = document.createElement('div');
+    row.dataset.trackId = tr.id;
     row.className = 'pt-track-hdr' + (tr.id === selectedTrackId ? ' selected' : '') + (tr.mute ? ' muted' : '');
     row.style.setProperty('--tr-color', color);
     row.addEventListener('click', () => {
@@ -885,10 +1049,6 @@ function renderTracks() {
       if (dockOpen && dockTab === 'roll') {
         renderRoll();
         pianoRoll.scrollToCenterNotes();
-      } else if (dockOpen && dockTab === 'fx') {
-        renderVisualFxDock();
-      } else if (dockOpen && dockTab === 'mix') {
-        renderMixConsole();
       }
     });
 
@@ -908,7 +1068,7 @@ function renderTracks() {
     const nameEl = document.createElement('span');
     nameEl.className = 'track-name';
     nameEl.textContent = tr.name;
-    nameEl.title = tr.name;
+    wireTrackName(nameEl, tr);
     titleRow.append(idxEl, nameEl);
 
     const rism = document.createElement('div');
@@ -925,7 +1085,6 @@ function renderTracks() {
       else armedTrackIds.add(tr.id);
       selectedTrackId = tr.id;
       renderTracks();
-      if (dockOpen && dockTab === 'mix') renderMixConsole();
     });
 
     const btnI = document.createElement('button');
@@ -967,6 +1126,7 @@ function renderTracks() {
     const curView = trackViews.get(tr.id) || 'waveform';
     const viewSel = document.createElement('select');
     viewSel.className = 'pt-view-select' + (curView !== 'waveform' ? ' auto-active' : '');
+    viewSel.title = 'Automation lanes · Alt-click a point to cycle linear, exponential and step';
     viewSel.setAttribute('aria-label', `${tr.name} lane display`);
     const viewOpts = [
       ['waveform', tr.kind === 'midi' ? 'clips / midi' : 'waveform'],
@@ -1008,10 +1168,10 @@ function renderTracks() {
     const ioCol = document.createElement('div');
     ioCol.className = 'pt-io-col';
 
-    if (tr.kind === 'audio') {
+    if (['audio', 'bus', 'aux'].includes(tr.kind)) {
       const ioBadge = document.createElement('div');
       ioBadge.className = 'pt-io-badge';
-      ioBadge.textContent = 'A 1-2';
+      ioBadge.textContent = tr.kind === 'audio' ? 'A 1-2' : tr.kind;
       ioCol.appendChild(ioBadge);
     } else {
       const voiceSel = document.createElement('select');
@@ -1099,14 +1259,76 @@ function renderTracks() {
 // ============================================================================
 // Dock Panel 1: Pro Tools Mix Console
 // ============================================================================
+function buildRoutingControls(tr) {
+  const box = document.createElement('div');
+  box.className = 'mix-routing';
+  box.addEventListener('click', e => e.stopPropagation());
+  const others = tracks.filter(t => t.id !== tr.id);
+  const buses = others.filter(t => ['bus', 'aux'].includes(t.kind));
+  const persist = patch => trackAction('set_routing', { track_id: tr.id, ...patch });
+  function selector(label, none, choices, value) {
+    const select = document.createElement('select');
+    select.className = 'pt-view-select';
+    select.setAttribute('aria-label', tr.name + ' ' + label);
+    select.add(new Option(none, ''));
+    for (const t of choices) select.add(new Option(t.name, t.id));
+    select.value = value || '';
+    return select;
+  }
+  for (const [label, key, none, choices] of [
+    ['Bus Output', 'output_bus_id', 'Master', buses],
+    ['Sidechain Key', 'sidechain_source_track_id', 'None', others],
+  ]) {
+    const field = document.createElement('label');
+    const select = selector(label, none, choices, tr[key]);
+    select.addEventListener('change', () => persist({ [key]: select.value || null }));
+    field.append(label, select);
+    box.append(field);
+  }
+  const sends = Array.isArray(tr.sends) ? tr.sends : [];
+  const sendRow = document.createElement('div');
+  sendRow.className = 'mix-send';
+  const target = selector('Send destination', 'Send…', buses, sends[0]?.bus_id);
+  const tap = selector('Send tap', 'Post', [{ id: 'pre', name: 'Pre' }]);
+  const amount = document.createElement('input');
+  amount.type = 'number';
+  amount.className = 'pt-view-select';
+  amount.min = 0;
+  amount.max = 100;
+  amount.title = 'Send level % · Set to 0 to remove';
+  amount.setAttribute('aria-label', tr.name + ' send level %');
+  function readSend() {
+    const send = sends.find(s => s.bus_id === target.value);
+    amount.value = Math.round((send?.level || 0) * 100);
+    tap.value = send?.pre_fader ? 'pre' : '';
+    amount.disabled = tap.disabled = !target.value;
+  }
+  function saveSend() {
+    if (!target.value || !amount.reportValidity()) return;
+    const next = sends.filter(s => s.bus_id !== target.value);
+    const level = Number(amount.value) / 100;
+    if (level > 0) next.unshift({ bus_id: target.value, level, pre_fader: tap.value === 'pre' });
+    return persist({ sends: next });
+  }
+  readSend();
+  target.addEventListener('change', readSend);
+  tap.addEventListener('change', () => { if (Number(amount.value)) saveSend(); });
+  amount.addEventListener('change', saveSend);
+  sendRow.append(target, tap, amount);
+  box.append(sendRow);
+  return box;
+}
+
 function renderMixConsole() {
   const board = $('mix-console-strips');
   if (!board) return;
+  const scrollLeft = board.scrollLeft;
   board.replaceChildren();
 
   tracks.forEach((tr, idx) => {
     const color = tr.color || TRACK_PALETTE[idx % TRACK_PALETTE.length];
     const strip = document.createElement('div');
+    strip.dataset.trackId = tr.id;
     strip.className = 'pt-mix-strip' + (tr.id === selectedTrackId ? ' selected' : '');
     strip.style.setProperty('--tr-color', color);
     strip.addEventListener('click', () => {
@@ -1119,6 +1341,7 @@ function renderMixConsole() {
     nameEl.className = 'pt-mix-name';
     nameEl.textContent = `${String(idx + 1).padStart(2, '0')} ${tr.name}`;
 
+    wireTrackName(nameEl, tr);
     const inserts = buildInsertsColumn(tr, 'pt-mix-inserts');
 
     const mid = document.createElement('div');
@@ -1187,9 +1410,10 @@ function renderMixConsole() {
 
     faderCol.append(dbBox, vol, pan, rsm);
     mid.append(mixVu, faderCol);
-    strip.append(nameEl, inserts, mid);
+    strip.append(nameEl, inserts, buildRoutingControls(tr), mid);
     board.appendChild(strip);
   });
+  board.scrollLeft = scrollLeft;
 }
 
 // ============================================================================
@@ -1242,7 +1466,8 @@ function eqYToDb(y, h) {
   return Math.round((18 - norm * 36) * 2) / 2;
 }
 
-function drawVisualEqCurve(overrideParams = null) {
+function drawVisualEqCurve() {
+  if (!dockOpen || dockTab !== 'fx') return;
   const canvas = $('visual-eq-canvas');
   if (!canvas) return;
   const dpr = Math.min(2, window.devicePixelRatio || 1);
@@ -1258,10 +1483,25 @@ function drawVisualEqCurve(overrideParams = null) {
   ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
 
   const activeTrack = tracks.find((t) => t.id === selectedTrackId);
-  const p = overrideParams || getActiveEqParams(activeTrack);
+  const slot = activeEqSlot(activeTrack);
+  const preview = eqPreview && eqPreview.trackId === selectedTrackId && eqPreview.pid === currentProject?.id ? eqPreview : null;
+  const p = preview?.params || getActiveEqParams(activeTrack);
+  const band = preview?.band || 'mid';
+  const readout = 'Freq ' + p[band + '_freq'] + ' Hz · Gain ' + p[band + '_gain'].toFixed(1) +
+    ' dB · Q ' + (band === 'mid' ? p.mid_q.toFixed(1) : '—') + (preview ? '' : ' · Scroll M for Q');
+  if ($('eq-readout').textContent !== readout) $('eq-readout').textContent = readout;
 
   ctx.fillStyle = '#060910';
   ctx.fillRect(0, 0, w, h);
+
+  if (engine.getTrackFftSpectrum(selectedTrackId, eqBins, $('eq-spectrum-tap').value, slot)) {
+    drawEqSpectrumOverlay(ctx, eqBins, engine.ctx.sampleRate, w, h, freqToEqX);
+  }
+  const key = JSON.stringify([selectedTrackId, slot, p, Boolean(preview), engine.ctx?.sampleRate]);
+  if (key !== eqResponseCache?.key) {
+    const exact = engine.getEqFrequencyResponse(selectedTrackId, eqFreqs, slot, preview?.params);
+    eqResponseCache = { key, db: exact || eqFreqs.map(f => evalEqDbAtFreq(f, p)) };
+  }
 
   // Frequency vertical gridlines
   ctx.font = '600 8.5px ui-monospace, SFMono-Regular, Menlo, monospace';
@@ -1293,11 +1533,11 @@ function drawVisualEqCurve(overrideParams = null) {
   const zeroY = dbToEqY(0, h);
   ctx.beginPath();
   ctx.moveTo(26, zeroY);
-  const steps = 120;
+  const steps = eqFreqs.length - 1;
   for (let i = 0; i <= steps; i += 1) {
-    const f = 20 * Math.pow(20000 / 20, i / steps);
+    const f = eqFreqs[i];
     const x = freqToEqX(f, w);
-    const y = dbToEqY(evalEqDbAtFreq(f, p), h);
+    const y = dbToEqY(eqResponseCache.db[i], h);
     ctx.lineTo(x, y);
   }
   ctx.lineTo(freqToEqX(20000, w), zeroY);
@@ -1307,9 +1547,9 @@ function drawVisualEqCurve(overrideParams = null) {
 
   ctx.beginPath();
   for (let i = 0; i <= steps; i += 1) {
-    const f = 20 * Math.pow(20000 / 20, i / steps);
+    const f = eqFreqs[i];
     const x = freqToEqX(f, w);
-    const y = dbToEqY(evalEqDbAtFreq(f, p), h);
+    const y = dbToEqY(eqResponseCache.db[i], h);
     if (i === 0) ctx.moveTo(x, y);
     else ctx.lineTo(x, y);
   }
@@ -1380,14 +1620,16 @@ function wireVisualEqCanvas() {
   if (!canvas) return;
   let liveParams = null;
   let dragTarget = null;
+  let wheelTimer = null;
 
   canvas.addEventListener('pointerdown', (e) => {
     const activeTrack = tracks.find((t) => t.id === selectedTrackId);
-    if (!activeTrack) return;
+    if (!activeTrack || e.button !== 0) return;
+    if (wheelTimer) finishEqDrag();
     const rect = canvas.getBoundingClientRect();
     const x = e.clientX - rect.left;
     const y = e.clientY - rect.top;
-    liveParams = getActiveEqParams(activeTrack);
+    liveParams = eqPreview?.trackId === activeTrack.id ? { ...eqPreview.params } : getActiveEqParams(activeTrack);
     const pts = [
       ['low', freqToEqX(liveParams.low_freq, rect.width), dbToEqY(liveParams.low_gain, rect.height)],
       ['mid', freqToEqX(liveParams.mid_freq, rect.width), dbToEqY(liveParams.mid_gain, rect.height)],
@@ -1406,11 +1648,12 @@ function wireVisualEqCanvas() {
     eqDragBand = best;
     dragTarget = { pid: currentProject.id, trackId: activeTrack.id, slot: activeEqSlot(activeTrack) };
     canvas.setPointerCapture?.(e.pointerId);
-    drawVisualEqCurve(liveParams);
+    eqPreview = { ...dragTarget, params: liveParams, band: best };
+    drawVisualEqCurve();
   });
 
   canvas.addEventListener('pointermove', (e) => {
-    if (!eqDragBand || !liveParams) return;
+    if (!eqDragBand || !liveParams || wheelTimer) return;
     const rect = canvas.getBoundingClientRect();
     const f = eqXToFreq(e.clientX - rect.left, rect.width);
     const g = eqYToDb(e.clientY - rect.top, rect.height);
@@ -1424,20 +1667,29 @@ function wireVisualEqCanvas() {
       liveParams.high_freq = Math.max(2000, Math.min(16000, f));
       liveParams.high_gain = g;
     }
-    drawVisualEqCurve(liveParams);
+    drawVisualEqCurve();
   });
 
   const finishEqDrag = async () => {
+    clearTimeout(wheelTimer);
+    wheelTimer = null;
     if (!eqDragBand || !liveParams || !currentProject) return;
+    const preview = eqPreview;
     const savedParams = { ...liveParams };
     eqDragBand = null;
     liveParams = null;
     const { pid, trackId, slot } = dragTarget;
     dragTarget = null;
-    if (!isCurrent(pid)) return;
+    if (!isCurrent(pid)) {
+      if (eqPreview === preview) eqPreview = null;
+      return;
+    }
     await editRack(trackId, chain => {
       if (slot < 0) {
-        chain.push({ type: 'eq3', params: savedParams, enabled: true });
+        // A wheel burst may have added the EQ while this edit waited in the queue.
+        const added = chain.find(fx => fx.type === 'eq3' && fx.enabled !== false);
+        if (added) added.params = savedParams;
+        else chain.push({ type: 'eq3', params: savedParams, enabled: true });
       } else {
         if (chain[slot]?.type !== 'eq3' || chain[slot].enabled === false) {
           throw new Error('The EQ slot changed. Retry the edit.');
@@ -1445,10 +1697,30 @@ function wireVisualEqCanvas() {
         chain[slot].params = savedParams;
       }
     });
+    if (eqPreview === preview) eqPreview = null;
   };
+  canvas.addEventListener('wheel', e => {
+    const track = tracks.find(t => t.id === selectedTrackId);
+    if (!track || (eqDragBand && !wheelTimer)) return;
+    const rect = canvas.getBoundingClientRect();
+    const params = eqPreview?.trackId === track.id ? eqPreview.params : getActiveEqParams(track);
+    const dx = e.clientX - rect.left - freqToEqX(params.mid_freq, rect.width);
+    const dy = e.clientY - rect.top - dbToEqY(params.mid_gain, rect.height);
+    if (Math.hypot(dx, dy) > 15) return;
+    e.preventDefault();
+    if (wheelTimer && dragTarget?.trackId !== track.id) finishEqDrag();
+    liveParams = { ...params, mid_q: Math.min(8, Math.max(0.3, Math.round(params.mid_q * 10 - Math.sign(e.deltaY)) / 10)) };
+    eqDragBand = 'mid';
+    dragTarget = { pid: currentProject.id, trackId: track.id, slot: activeEqSlot(track) };
+    eqPreview = { ...dragTarget, params: liveParams, band: 'mid' };
+    clearTimeout(wheelTimer);
+    wheelTimer = setTimeout(finishEqDrag, 180);
+    drawVisualEqCurve();
+  }, { passive: false });
   canvas.addEventListener('pointerup', finishEqDrag);
   canvas.addEventListener('pointercancel', () => {
-    eqDragBand = liveParams = dragTarget = null;
+    clearTimeout(wheelTimer);
+    wheelTimer = eqPreview = eqDragBand = liveParams = dragTarget = null;
     drawVisualEqCurve();
   });
 }
@@ -1769,6 +2041,116 @@ async function flushRecordedMidiNotes() {
   }
 }
 
+const PAD_KEYS = ['Digit1', 'Digit2', 'Digit3', 'Digit4', 'KeyQ', 'KeyW', 'KeyE', 'KeyR',
+  'KeyA', 'KeyS', 'KeyD', 'KeyF', 'KeyZ', 'KeyX', 'KeyC', 'KeyV'];
+const PAD_NAMES = ['Kick', 'Sub kick', 'Snare', 'Rim', 'Clap', 'Low tom', 'Closed hat', 'Mid tom',
+  'Pedal hat', 'High tom', 'Open hat', 'Stick', 'High kick', 'Crash', 'Snare 2', 'Ride'];
+const padLoads = new Map();
+const padAssignments = new Map(); // Session kit per track, keyed by MIDI pitch.
+let activePad = 0;
+
+function padRef(trackId, pitch) {
+  return padAssignments.get(trackId)?.get(pitch) || null;
+}
+
+function selectPad(index) {
+  activePad = index;
+  $('pad-select').value = String(index);
+  $('pad-sample').value = padRef(selectedTrackId, 36 + index) || '';
+  for (const pad of $('pad-grid').children) pad.setAttribute('aria-pressed', String(Number(pad.dataset.index) === index));
+}
+
+function renderPads() {
+  const track = tracks.find(t => t.id === selectedTrackId);
+  const sample = $('pad-sample');
+  sample.replaceChildren(new Option('Built-in percussion', ''));
+  for (const ref of audioRefs) sample.add(new Option(ref.name || ref.id, ref.id));
+  sample.disabled = !track;
+  $('pad-track').textContent = track?.name || 'Select a MIDI track';
+  $('pad-track').title = $('pad-track').textContent;
+  $('pad-status').textContent = recording ? 'Recording MIDI on this track' : 'Press Record to capture MIDI. Samples apply to this session.';
+  for (const pad of $('pad-grid').children) {
+    const index = Number(pad.dataset.index);
+    const ref = audioRefs.find(r => r.id === padRef(selectedTrackId, 36 + index));
+    const label = ref ? ref.name || ref.id : PAD_NAMES[index];
+    pad.disabled = !track;
+    pad.lastChild.textContent = label;
+    pad.title = label + ' · MIDI ' + (36 + index);
+  }
+  selectPad(activePad);
+}
+
+function hitPad(index, code = null, pressure = 0) {
+  const tr = tracks.find(t => t.id === selectedTrackId);
+  if (!tr) return;
+  const pitch = 36 + index;
+  const velocity = pressure > 0 ? Math.max(1, Math.round(127 * pressure)) : Number($('pad-velocity').value) || 104;
+  engine.triggerSamplerPad(tr.id, pitch, padRef(tr.id, pitch), velocity);
+  if (tr.kind === 'midi') recordMidiHit(tr, pitch, velocity, code, true);
+  selectPad(index);
+  const pad = $('pad-grid').children[index];
+  pad.dataset.level = velocity > 105 ? 'hard' : velocity > 64 ? 'medium' : 'soft';
+  pad.classList.add('hit');
+  clearTimeout(pad.flashTimer);
+  pad.flashTimer = setTimeout(() => pad.classList.remove('hit'), 130);
+  $('pad-status').textContent = pad.title + ' · Velocity ' + velocity;
+}
+
+function wirePads() {
+  // Build once so playing a pad never replaces the focused button.
+  PAD_KEYS.forEach((code, index) => {
+    const key = code.at(-1);
+    const pad = document.createElement('button');
+    pad.type = 'button';
+    pad.className = 'drum-pad';
+    pad.dataset.index = index;
+    const shortcut = document.createElement('kbd');
+    shortcut.textContent = key;
+    const name = document.createElement('span');
+    name.textContent = PAD_NAMES[index];
+    pad.append(shortcut, name);
+    pad.addEventListener('pointerdown', e => {
+      if (e.button === 0) hitPad(index, null, e.pointerType === 'pen' ? e.pressure : 0);
+    });
+    pad.addEventListener('click', e => { if (!e.detail) hitPad(index); });
+    $('pad-grid').append(pad);
+    const option = document.createElement('option');
+    option.value = index;
+    option.textContent = key + ' · ' + PAD_NAMES[index];
+    $('pad-select').append(option);
+  });
+  $('pad-select').addEventListener('change', e => selectPad(Number(e.target.value)));
+  $('pad-sample').addEventListener('change', async e => {
+    const pid = currentProject?.id;
+    const id = selectedTrackId;
+    const pitch = 36 + activePad;
+    const ref = e.target.value;
+    if (!id || !pid) return;
+    if (!padAssignments.has(id)) padAssignments.set(id, new Map());
+    const kit = padAssignments.get(id);
+    const loadKey = id + ':' + pitch;
+    const token = Symbol();
+    padLoads.set(loadKey, token);
+    if (ref) {
+      $('pad-status').textContent = 'Loading sample…';
+      const result = await preloadProjectAudioBuffers(pid, null, { refIds: [ref], silent: true });
+      if (!isCurrent(pid) || result.cancelled || kit !== padAssignments.get(id) || padLoads.get(loadKey) !== token) return;
+      padLoads.delete(loadKey);
+      if (result.failed.length || !engine.audioBuffers.has(ref)) {
+        showBanner(result.failed[0] || 'Sample unavailable. Choose another sample.', true);
+        renderPads();
+        return;
+      }
+      kit.set(pitch, ref);
+    } else {
+      padLoads.delete(loadKey);
+      kit.delete(pitch);
+    }
+    rebuildMidiStepIndex();
+    renderPads();
+  });
+}
+
 function triggerLiveMidiPitch(pitch, velocity = 104, code = null) {
   const armedId = armedTrackIds.size > 0
     ? [...armedTrackIds][0]
@@ -1778,7 +2160,11 @@ function triggerLiveMidiPitch(pitch, velocity = 104, code = null) {
   engine.playNote(tr.voice || 'synth', pitch, 0.34, velocity, tr.gain ?? 0.8, tr.id);
   if ($('lcd-sr')) $('lcd-sr').textContent = engine.getSampleRateKhz();
   if (dockOpen && dockTab === 'roll') pianoRoll.flashPitches([{ pitch }]);
-  if (recording && engine.playing && armedTrackIds.has(tr.id)) {
+  recordMidiHit(tr, pitch, velocity, code);
+}
+
+function recordMidiHit(tr, pitch, velocity, code, pad = false) {
+  if (recording && engine.playing && (pad || armedTrackIds.has(tr.id))) {
     const rawTick = Math.max(0, engine.getFractionalStep() * STEP_TICKS);
     const pid = currentProject.id;
     const tick = Math.round(rawTick);
@@ -1786,7 +2172,7 @@ function triggerLiveMidiPitch(pitch, velocity = 104, code = null) {
     const newClip = !clip && (recordedNotesBuffer.find(ev => ev.pid === pid && ev.trackId === tr.id)?.newClip
       || ensureClipForTrack(tr.id).clip);
     const ev = {
-      id: reqId('n-rec'), pid, trackId: tr.id, clipId: clip?.id || newClip.id, newClip,
+      id: reqId(pad ? 'n-pad' : 'n-rec'), pid, trackId: tr.id, clipId: clip?.id || newClip.id, newClip,
       pitch, tick, velocity, lengthTicks: arrangement.gridTicks || STEP_TICKS,
       started: engine.ctx.currentTime, ticksPerSec: engine.bpm * 8,
     };
@@ -1820,9 +2206,31 @@ const pianoRoll = new ProPianoRoll({
     }
   },
   onToggleNote: (pitch, step, existing) => toggleCell(pitch, step, existing),
+  onMoveNotes: moves => editSelectedNotes(moves),
+  onDeleteNotes: ids => editSelectedNotes(ids.map(id => ({ id })), true),
   onResizeNote: (note, newLengthTicks) => resizeNote(note, newLengthTicks),
   onChangeVelocity: (note, newVelocity) => changeNoteVelocity(note, newVelocity),
 });
+
+function editSelectedNotes(changes, remove = false) {
+  const clipId = pianoRoll.activeClipId;
+  return enqueueEdit(async pid => {
+    const latest = new Map(notes.filter(n => n.clip_id === clipId).map(n => [n.id, n]));
+    const edits = changes.filter(c => latest.has(c.id)).map(change => remove
+      ? { op: 'delete', section: 'notes', id: change.id }
+      : { op: 'put', section: 'notes', id: change.id,
+          record: JSON.stringify({ ...latest.get(change.id), ...change }) });
+    if (!edits.length) return;
+    const commit = captureUndo();
+    if (await applyBatches(remove ? 'delete-notes' : 'move-notes', edits, pid)) commit();
+  });
+}
+
+function transformClip(action, options) {
+  const clip = activePattern(selectedTrackId);
+  if (!clip) return showBanner('Select a MIDI pattern to edit.', true);
+  return studioAction('midi_transform', action, { clip_id: clip.id, ...options });
+}
 
 function renderRoll() {
   pianoRoll.setData({
@@ -1850,6 +2258,7 @@ async function toggleCell(pitch, step, existing) {
     if ($('lcd-sr')) $('lcd-sr').textContent = engine.getSampleRateKhz();
   }
   const targetClipId = activePattern(trackId)?.id;
+  const gridTicks = pianoRoll.gridTicks || STEP_TICKS;
   return queueProjectEdits('cell', () => {
     if (existing) {
       if (existing.clip_id !== targetClipId) return [];
@@ -1857,7 +2266,7 @@ async function toggleCell(pitch, step, existing) {
     }
     const { clip, extraEdit } = ensureClipForTrack(trackId, targetClipId);
     const edits = [];
-    const length = STEP_TICKS * defaultNoteLengthSteps(activeTrack?.voice);
+    const length = gridTicks === STEP_TICKS ? STEP_TICKS * defaultNoteLengthSteps(activeTrack?.voice) : gridTicks;
     const tick = Math.round(step * STEP_TICKS);
     let start = tick + (clip.offset_ticks || 0);
     if (clip.loop_enabled && clip.loop_length_ticks) start %= clip.loop_length_ticks;
@@ -2084,8 +2493,6 @@ const arrangement = new ArrangementTimeline($('arrange-canvas'), $('arrange-scro
     if (dockOpen && dockTab === 'roll') {
       renderRoll();
       pianoRoll.scrollToCenterNotes();
-    } else if (dockOpen && dockTab === 'fx') {
-      renderVisualFxDock();
     }
   },
   onSelectClip: (clip) => {
@@ -2121,7 +2528,7 @@ const arrangement = new ArrangementTimeline($('arrange-canvas'), $('arrange-scro
     if (list) list.scrollTop = top;
   },
   getPeaks: (audioRefId, bins) => engine.getWaveformPeaks(audioRefId, bins),
-  onEditAutomation: async ({ trackId, param, tick, value, remove }) => {
+  onEditAutomation: async ({ trackId, param, tick, value, remove, curve }) => {
     if (!currentProject) return;
     const targetPid = currentProject.id;
     await enqueueEdit(async () => {
@@ -2141,8 +2548,9 @@ const arrangement = new ArrangementTimeline($('arrange-canvas'), $('arrange-scro
         if (bestIdx < 0) return;
         pts.splice(bestIdx, 1);
       } else {
+        const shape = curve || pts.find(p => p.tick === tick)?.curve || 'linear';
         pts = pts.filter((p) => p.tick !== tick);
-        pts.push({ tick, value, curve: 'linear' });
+        pts.push({ tick, value, curve: shape });
         pts.sort((a, b) => a.tick - b.tick);
       }
       try {
@@ -2228,6 +2636,19 @@ async function downloadMix() {
 }
 
 function wireEvents() {
+  wireTrackTools();
+  wirePads();
+  $('roll-grid').addEventListener('change', e => pianoRoll.setGridDivision(Number(e.target.value)));
+  $('btn-quantize').addEventListener('click', () => transformClip('quantize', {
+    grid_ticks: Number($('roll-grid').value) || STEP_TICKS, strength: 1,
+    swing: Math.min(100, Math.max(0, Number($('roll-swing').value) || 0)) / 100,
+  }));
+  $('btn-humanize').addEventListener('click', () => transformClip('humanize', { timing_ticks: 8, velocity_range: 6 }));
+  $('btn-scale-snap').addEventListener('click', () => transformClip('scale_snap', {
+    root: $('roll-root').value, scale: $('roll-scale').value,
+  }));
+  $('btn-oct-down').addEventListener('click', () => transformClip('transpose', { semitones: -12 }));
+  $('btn-oct-up').addEventListener('click', () => transformClip('transpose', { semitones: 12 }));
   $('project-select').addEventListener('change', async event => {
     const targetPid = event.target.value;
     try {
@@ -2344,7 +2765,7 @@ function wireEvents() {
   });
 
   // Bottom Studio Dock Tabs & Collapse Toggle
-  for (const t of ['mix', 'roll', 'fx', 'ai']) {
+  for (const t of dockTabs) {
     $('dock-tab-' + t)?.addEventListener('click', () => {
       if (dockOpen && dockTab === t) setDock(false);
       else setDock(true, t);
@@ -2591,6 +3012,17 @@ function wireEvents() {
     $('arr-render-result').textContent = 'Cancelling render job…';
   });
 
+  const bitDepth = () => Number($('arr-render-depth').value) === 24 ? 24 : 16;
+  $('btn-export-stems').addEventListener('click', async () => {
+    if (!currentProject) return;
+    $('btn-export-stems').disabled = true;
+    $('arr-render-result').textContent = 'Exporting stems…';
+    try {
+      await trackAction('export_stems', { bit_depth: bitDepth() });
+    } finally {
+      $('btn-export-stems').disabled = false;
+    }
+  });
   $('btn-render').addEventListener('click', () => exportMix(false));
   $('btn-download-mix').addEventListener('click', downloadMix);
   $('arrangement-render-form')?.addEventListener('submit', e => {
@@ -2610,6 +3042,7 @@ function wireEvents() {
     const basePayload = {
       project_id: targetPid,
       format: $('arr-render-fmt').value,
+      bit_depth: bitDepth(),
       sample_rate: Number($('arr-render-sr').value) || 44100,
       master_gain: engine.masterVolume,
       tail_seconds: 1.5,
@@ -2716,9 +3149,17 @@ function wireEvents() {
       await flushRecordedMidiNotes();
       return;
     }
+    if (dockOpen && dockTab === 'pads') {
+      if (!tracks.some(t => t.id === selectedTrackId && t.kind === 'midi')) {
+        showBanner('Select a MIDI track before recording pads.', true);
+        return;
+      }
+      armedTrackIds.add(selectedTrackId);
+      renderTracks();
+    }
     if (armedTrackIds.size === 0) {
-      const midiTr = tracks.find((t) => t.id === selectedTrackId && t.kind !== 'audio')
-        || tracks.find((t) => t.kind !== 'audio');
+      const midiTr = tracks.find((t) => t.id === selectedTrackId && t.kind === 'midi')
+        || tracks.find((t) => t.kind === 'midi');
       if (midiTr) {
         armedTrackIds.add(midiTr.id);
         selectedTrackId = midiTr.id;
@@ -2730,6 +3171,7 @@ function wireEvents() {
     }
     const targetPid = currentProject.id;
     recording = true;
+    if (dockOpen && dockTab === 'pads') renderPads();
     $('btn-record')?.classList.add('recording');
     if (!engine.metronome) {
       engine.metronome = true;
@@ -2773,8 +3215,8 @@ function wireEvents() {
     pianoRoll.draw();
   });
 
-  $('btn-zoom-in')?.addEventListener('click', () => arrangement.setZoom(arrangement.barWidth + 10));
-  $('btn-zoom-out')?.addEventListener('click', () => arrangement.setZoom(arrangement.barWidth - 10));
+  $('btn-zoom-in')?.addEventListener('click', () => arrangement.setZoom(arrangement.barWidth + Math.max(10, arrangement.barWidth * 0.25)));
+  $('btn-zoom-out')?.addEventListener('click', () => arrangement.setZoom(arrangement.barWidth - Math.max(10, arrangement.barWidth * 0.2)));
   $('btn-zoom-fit')?.addEventListener('click', () => arrangement.fitWidth());
 
   $('btn-add-track')?.addEventListener('click', async () => {
@@ -2914,6 +3356,10 @@ function wireEvents() {
     for (const code of heldNotes.keys()) releaseKey(code);
   });
   window.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape' && pendingDelete) {
+      $('track-delete-cancel').click();
+      return;
+    }
     if (e.key === 'Escape' && markerDraft) {
       e.preventDefault();
       closeMarker();
@@ -2922,7 +3368,8 @@ function wireEvents() {
     const focused = document.activeElement;
     const tag = focused?.tagName;
     if (focused?.isContentEditable || tag === 'TEXTAREA' || tag === 'SELECT') return;
-    if (tag === 'INPUT' && !(focused.type === 'range' && e.code === 'Space')) return;
+    if (tag === 'INPUT' && !(focused.type === 'range' && (e.code === 'Space' ||
+        (focused.id === 'pad-velocity' && PAD_KEYS.includes(e.code))))) return;
     if (e.repeat) {
       if (e.code === 'Space' || ((e.ctrlKey || e.metaKey) && e.code === 'KeyD')) e.preventDefault();
       return;
@@ -2945,6 +3392,7 @@ function wireEvents() {
       return;
     }
     if (e.code === 'Space') {
+      if (focused?.classList?.contains?.('drum-pad')) return;
       e.preventDefault();
       if (engine.playing) stopTransport();
       else startTransport().catch((err) => showBanner(err.message || 'Playback failed', true));
@@ -2956,11 +3404,25 @@ function wireEvents() {
       return;
     }
     if (e.code === 'Delete' || e.code === 'Backspace') {
+      if (dockOpen && dockTab === 'roll') {
+        e.preventDefault();
+        pianoRoll.deleteSelectedNotes();
+        return;
+      }
       if (selectedClipId) {
         e.preventDefault();
         deleteSelectedClip();
       }
       return;
+    }
+
+    if (dockOpen && dockTab === 'pads' && !e.ctrlKey && !e.metaKey && !e.altKey) {
+      const pad = PAD_KEYS.indexOf(e.code);
+      if (pad >= 0) {
+        e.preventDefault();
+        hitPad(pad, e.code);
+        return;
+      }
     }
 
     // Live MIDI Keyboard play when Recording or Input Monitor active (A-K)
@@ -3004,6 +3466,7 @@ function wireEvents() {
 // 60fps Hardware Visualization, Vertical Meters, Live GR & Smooth Playhead
 // ============================================================================
 function startVisualLoop() {
+  let lastEqFrame = -Infinity;
   const frame = (nowMs) => {
     scopeViz.render(engine, nowMs);
 
@@ -3022,7 +3485,9 @@ function startVisualLoop() {
     masterMeterState.update(mSample.l, mSample.r);
     drawStereoLedMeter($('master-vu'), masterMeterState, 24);
 
-    if (dockOpen && dockTab === 'fx' && selectedTrackId && $('fx-gr-readout')) {
+    if (dockOpen && dockTab === 'fx' && selectedTrackId && nowMs - lastEqFrame >= 1000 / 60 - 0.5) {
+      lastEqFrame = nowMs;
+      drawVisualEqCurve();
       const gr = engine.getTrackReductionDb(selectedTrackId);
       $('fx-gr-readout').textContent = `GR: ${gr.toFixed(1)} dB`;
     }

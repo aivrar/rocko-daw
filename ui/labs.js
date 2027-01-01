@@ -602,6 +602,14 @@ export function wireLabs({ getProject, getTrack, api, reload, insertChordEvents,
     out.textContent = 'Analyzing PCM WAV samples…';
     try {
       const res = await api('audio_meter', { wav_path: wavPath });
+      for (const [id, value, unit, digits] of [
+        ['meter-lufs', res.integrated_lufs, ' LUFS', 1],
+        ['meter-true-peak', res.true_peak_dbtp, ' dBTP', 1],
+        ['meter-correlation', res.stereo_correlation, '', 2],
+      ]) {
+        const cell = $(id);
+        if (cell) cell.textContent = Number.isFinite(value) ? value.toFixed(digits) + unit : '—';
+      }
       const peakEl = $('meter-peak');
       const rmsEl = $('meter-rms');
       const crestEl = $('meter-crest');
