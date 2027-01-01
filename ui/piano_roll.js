@@ -15,6 +15,14 @@ const DRUM_LABELS = {
 
 export const STEP_TICKS = 120; // 16th note at 480 PPQ
 
+// Source ticks are measured from the untrimmed pattern. Display and schedule
+// the first visible occurrence relative to the clip's left edge.
+export function patternTick(clip, note) {
+  const tick = (note.start_tick || 0) - (clip.offset_ticks || 0);
+  const period = clip.loop_enabled && (clip.loop_length_ticks || clip.length_ticks);
+  return period ? ((tick % period) + period) % period : tick;
+}
+
 export function noteLabel(midi) {
   return NOTE_NAMES[midi % 12] + (Math.floor(midi / 12) - 1);
 }
@@ -124,11 +132,17 @@ export class ProPianoRoll {
     this.draw();
   }
 
-  setData({ tracks, clips, notes, selectedTrackId, totalSteps }) {
+  setData({ tracks, clips, notes, selectedTrackId, activeClipId = null, totalSteps }) {
     this.tracks = tracks;
     this.clips = clips;
     this.notes = notes;
     this.selectedTrackId = selectedTrackId;
+    const patterns = clips.filter(c => c.track_id === selectedTrackId && !c.audio_ref_id);
+    const pattern = patterns.find(c => c.id === activeClipId) || patterns[0];
+    this.activeClipId = pattern?.id ?? null;
+    this.originTick = pattern?.start_tick || 0;
+    this._resizing = null;
+    this._velDragging = null;
     // Cap Piano Roll pattern canvas to 16 bars (256 steps) so backing width stays well under browser limits
     this.totalSteps = Math.max(16, Math.min(256, Number(totalSteps) || 32));
 
@@ -156,7 +170,7 @@ export class ProPianoRoll {
   }
 
   setPlayhead(fractionalStep) {
-    this.playheadStep = fractionalStep;
+    this.playheadStep = fractionalStep < 0 ? -1 : fractionalStep - (this.originTick || 0) / STEP_TICKS;
     if (this.bodyScroll?.hidden || this.gridCanvas?.offsetParent === null) return;
     this.draw();
   }
@@ -175,10 +189,13 @@ export class ProPianoRoll {
       if (!clip) continue;
       const tr = trackMap.get(clip.track_id);
       if (!tr) continue;
-      const step = Math.round((n.start_tick || 0) / STEP_TICKS);
-      const lenSteps = Math.max(1, Math.round((n.length_ticks || STEP_TICKS) / STEP_TICKS));
+      const tick = patternTick(clip, n);
+      const end = clip.length_ticks || Infinity;
+      if (tick < 0 || tick >= end) continue;
+      const step = tick / STEP_TICKS;
+      const lenSteps = Math.min(n.length_ticks || STEP_TICKS, end - tick) / STEP_TICKS;
       const item = { note: n, track: tr, step, lenSteps };
-      if (tr.id === this.selectedTrackId) active.push(item);
+      if (clip.id === this.activeClipId) active.push(item);
       else ghost.push(item);
     }
     return { active, ghost };
@@ -518,8 +535,8 @@ export class ProPianoRoll {
 
     const { active, ghost } = this._partitionNotes();
 
-      // Ghost notes slightly stronger so multi-track harmony reads richly at a glance!
-      if (this.showGhostNotes) {
+    // Overlay the other patterns in clip-local coordinates.
+    if (this.showGhostNotes) {
       for (const item of ghost) {
         const row = this.maxPitch - item.note.pitch;
         if (row < 0 || row >= pitches.length) continue;
@@ -762,7 +779,7 @@ export class ProPianoRoll {
       const rect = this.rulerCanvas.getBoundingClientRect();
       const x = e.clientX - rect.left;
       const step = Math.max(0, Math.min(this.totalSteps - 1, Math.floor(x / this.stepW)));
-      this.onSeekStep?.(step);
+      this.onSeekStep?.(step + (this.originTick || 0) / STEP_TICKS);
     });
 
     // Tactile Piano Keyboard press / glissando audition

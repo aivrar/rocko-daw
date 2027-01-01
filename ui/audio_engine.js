@@ -70,7 +70,6 @@ export class DawAudioEngine {
     // Single AudioContext-clock transport origin (zero setTimeout drift)
     this._originAudioTime = 0;
     this._originStep = 0;
-    this._scheduledStep = 0;
     this._lastReportedStep = -1;
     this._clipCursorSec = 0;
     this._clipLoopEpoch = 0;
@@ -201,6 +200,19 @@ export class DawAudioEngine {
     }
   }
 
+  updateLiveArrangement({ tracks, clips, automation }) {
+    if (tracks) this.setTrackRacks(tracks);
+    if (automation) this.setAutomationLanes(automation);
+    if (!clips) return;
+    const timing = JSON.stringify(clips.map(c => [
+      c.id, c.track_id, c.audio_ref_id, c.start_tick, c.length_ticks, c.offset_ticks,
+      c.loop_enabled, c.loop_length_ticks, c.reverse, c.muted,
+    ]).sort(([a], [b]) => String(a).localeCompare(String(b))));
+    const changed = this._clipTiming !== undefined && timing !== this._clipTiming;
+    this._clipTiming = timing;
+    if (changed && this.playing) this.resyncPlayingClips();
+  }
+
   setTrackRacks(tracks) {
     const keepIds = new Set();
     this.chains = new Map();
@@ -218,7 +230,10 @@ export class DawAudioEngine {
       }
     }
     for (const [id, rack] of this.racks) {
-      if (this.chains.get(id)?.key === rack.key) continue;
+      if (keepIds.has(id)) {
+        this._routeRack(id, this.trackStrips.get(id));
+        continue;
+      }
       rack.dispose();
       this.racks.delete(id);
     }
@@ -321,7 +336,6 @@ export class DawAudioEngine {
       const analyser = ctx.createAnalyser();
       analyser.fftSize = 256;
 
-      input.connect(autoHp);
       autoHp.connect(autoLp);
       autoLp.connect(dryBus);
       dryBus.connect(autoGain);
@@ -381,6 +395,7 @@ export class DawAudioEngine {
         },
       };
       this.trackStrips.set(trackId, strip);
+      this._routeRack(trackId, strip);
     }
     return strip;
   }
@@ -397,6 +412,7 @@ export class DawAudioEngine {
       }
       byParam.set(lane.param, lane);
     }
+    if (this.playing) this.applyAutomationAtStep(this.getFractionalStep(), null, false, true);
   }
 
   _evalAutomation(lane, tick, fallback, logScale = false) {
@@ -425,13 +441,14 @@ export class DawAudioEngine {
     return p0.value + (p1.value - p0.value) * frac;
   }
 
-  applyAutomationAtStep(step, when = null, immediate = false) {
+  applyAutomationAtStep(step, when = null, immediate = false, refresh = false) {
     if (!this.ctx) return;
     const at = Number.isFinite(when) ? Math.max(this.ctx.currentTime, when) : this.ctx.currentTime;
     const tick = step * 120;
     const beatPhase = (step % 4) / 4;
     const maxFreq = Math.min(20000, this.ctx.sampleRate * 0.45);
     const setParam = (param, value, tau) => {
+      if (refresh) param.cancelScheduledValues?.(at);
       if (immediate) {
         param.cancelScheduledValues?.(at);
         param.setValueAtTime(value, at);
@@ -521,9 +538,9 @@ export class DawAudioEngine {
   }
 
   setLoopRegion(startStep, endStep) {
-    const s = Math.max(0, Math.floor(Number(startStep) || 0));
-    const e = Math.max(0, Math.floor(Number(endStep) || 0));
-    if (e > s + 3) {
+    const s = Math.max(0, Number(startStep) || 0);
+    const e = Math.max(0, Number(endStep) || 0);
+    if (e > s + 2) {
       this.loopStartStep = s;
       this.loopEndStep = e;
     } else {
@@ -702,8 +719,8 @@ export class DawAudioEngine {
   _scheduleAudioWindow(clips, tracks, windowStartSec, windowEndSec, timelineToAudioFn) {
     if (!this.ctx || !Array.isArray(clips) || !clips.length || windowEndSec <= windowStartSec) return;
     const ticksPerSec = (Math.max(20, this.bpm) / 60) * 480;
-    const endSongSec = (this.totalSteps * 120) / ticksPerSec;
-    const clampedEndSec = Math.min(windowEndSec, endSongSec);
+    const epochEndSec = this._effectiveLoopBounds().end * 120 / ticksPerSec;
+    const clampedEndSec = Math.min(windowEndSec, epochEndSec);
     if (clampedEndSec <= windowStartSec) return;
 
     const trackMap = new Map((tracks || []).map((t) => [t.id, t]));
@@ -713,28 +730,24 @@ export class DawAudioEngine {
       if (!clip?.audio_ref_id || clip.muted) continue;
       const tr = trackMap.get(clip.track_id);
       if (!tr) continue;
-      const buf = this._getBufferForClip(clip.audio_ref_id, Boolean(clip.reverse));
-      if (!buf || buf.duration <= 0) continue;
-
       const cStartSec = (Number(clip.start_tick) || 0) / ticksPerSec;
       const cLenSec = (Number(clip.length_ticks) || 0) / ticksPerSec;
-      const cEndSec = Math.min(endSongSec, cStartSec + cLenSec);
+      const cEndSec = Math.min(clampedEndSec, cStartSec + cLenSec);
       if (cEndSec <= windowStartSec || cStartSec >= clampedEndSec) continue;
 
+      const buf = this._getBufferForClip(clip.audio_ref_id, Boolean(clip.reverse));
+      if (!buf || buf.duration <= 0) continue;
       const loopEnabled = Boolean(clip.loop_enabled);
-      const rawLoopSec = clip.loop_length_ticks > 0 ? Number(clip.loop_length_ticks) / ticksPerSec : buf.duration;
-      const loopPeriodSec = Math.max(0.02, rawLoopSec);
+      const loopPeriodSec = clip.loop_length_ticks > 0 ? clip.loop_length_ticks / ticksPerSec : buf.duration;
       const clipOffsetSec = (Number(clip.offset_ticks) || 0) / ticksPerSec;
       const fiSec = Math.min(cLenSec * 0.5, (Number(clip.fade_in_ticks) || 0) / ticksPerSec);
       const foSec = Math.min(cLenSec * 0.5, (Number(clip.fade_out_ticks) || 0) / ticksPerSec);
       const clipLinGain = Math.pow(10, (Number(clip.gain_db) || 0) / 20);
 
       const spawnSegment = (segStartSec, segEndSec, bufOffsetSec) => {
-        if (bufOffsetSec >= buf.duration - 0.001) return;
         const maxPlayable = Math.min(segEndSec - segStartSec, buf.duration - bufOffsetSec);
-        if (maxPlayable <= 0.002) return;
         const when = timelineToAudioFn(segStartSec);
-        if (when + maxPlayable <= this.ctx.currentTime) return;
+        if (maxPlayable < 1e-9 || when + maxPlayable <= this.ctx.currentTime) return;
 
         const outNode = this.trackOutput(this.ctx, tr.id);
         const src = this.ctx.createBufferSource();
@@ -783,77 +796,72 @@ export class DawAudioEngine {
           clipGain.gain.linearRampToValueAtTime(fadeAt(relEnd), when + maxPlayable);
         }
 
+        const safeWhen = Math.max(this.ctx.currentTime, when);
+        const late = safeWhen - when;
+        if (late >= maxPlayable) {
+          for (const node of nodes) node.disconnect();
+          return;
+        }
         head.connect(clipGain).connect(outNode);
         const entry = { src, nodes };
-        this.activeSources.add(entry);
         src.onended = () => {
           this.activeSources.delete(entry);
           for (const n of nodes) {
             try { n.disconnect(); } catch { /* ignore */ }
           }
         };
-        const safeWhen = Math.max(this.ctx.currentTime, when);
-        const late = safeWhen - when;
-        if (late >= maxPlayable) return;
         src.start(safeWhen, bufOffsetSec + late, maxPlayable - late);
+        this.activeSources.add(entry);
       };
 
+      // Every window (including a wrap or seek) intersects the clip independently.
+      // Reverse uses the same phase in the already reversed PCM buffer.
+      let start = Math.max(cStartSec, windowStartSec);
+      const offset = clipOffsetSec + (start - cStartSec);
       if (!loopEnabled) {
-        // Trigger once if clip starts inside window OR was already active at seek origin
-        const ovStart = Math.max(cStartSec, windowStartSec);
-        if (ovStart === cStartSec || (windowStartSec === this._originTimelineSec() && cStartSec < windowStartSec)) {
-          const skip = Math.max(0, ovStart - cStartSec);
-          spawnSegment(ovStart, cEndSec, clipOffsetSec + skip);
-        }
-      } else {
-        // Schedule each exact loop iteration whose start falls in [windowStartSec, clampedEndSec),
-        // plus the partial active iteration if seek landed mid-iteration at transport start.
-        const spawnWrapped = (segStartSec, segEndSec, phaseSec) => {
-          const totalSeg = segEndSec - segStartSec;
-          if (totalSeg <= 0.002) return;
-          const firstSpan = Math.min(totalSeg, Math.max(0, loopPeriodSec - phaseSec));
-          if (firstSpan > 0.002 && phaseSec < buf.duration - 0.001) {
-            spawnSegment(segStartSec, segStartSec + firstSpan, phaseSec);
-          }
-          const rem = totalSeg - firstSpan;
-          if (rem > 0.002) {
-            spawnSegment(segStartSec + firstSpan, segEndSec, 0);
-          }
-        };
-
-        const firstK = Math.max(0, Math.floor((windowStartSec - cStartSec) / loopPeriodSec));
-        const lastK = Math.floor((Math.min(clampedEndSec, cEndSec) - cStartSec - 1e-6) / loopPeriodSec);
-        const atOrigin = Math.abs(windowStartSec - this._originTimelineSec()) < 1e-6;
-        for (let k = firstK; k <= lastK; k += 1) {
-          const iterStart = cStartSec + k * loopPeriodSec;
-          const iterEnd = Math.min(cEndSec, iterStart + loopPeriodSec);
-          if (iterEnd <= windowStartSec || iterStart >= clampedEndSec) continue;
-          if (iterStart < windowStartSec) {
-            if (!atOrigin) continue;
-            const skip = windowStartSec - iterStart;
-            const phase = (clipOffsetSec + skip) % loopPeriodSec;
-            spawnWrapped(windowStartSec, iterEnd, phase);
-          } else {
-            const phase = clipOffsetSec % loopPeriodSec;
-            spawnWrapped(iterStart, iterEnd, phase);
-          }
-        }
+        spawnSegment(start, cEndSec, offset);
+        continue;
+      }
+      let phase = offset % loopPeriodSec;
+      while (start < cEndSec) {
+        const end = Math.min(cEndSec, start + (loopPeriodSec - phase));
+        if (end > start) spawnSegment(start, end, phase);
+        start = end;
+        phase = 0;
       }
     }
   }
 
-  _originTimelineSec() {
-    return this._originStep * (this.getStepDurationMs() / 1000);
+  // All voices feed a permanent strip input. Crossfade only the insert path
+  // so a rack change never disconnects an already sounding source.
+  _routeRack(trackId, strip) {
+    const config = this.chains.get(trackId);
+    const previous = this.racks.get(trackId);
+    if (previous && previous.key === config?.key) return;
+    const ctx = this.ctx;
+    const fade = ctx.createGain();
+    const rack = buildRack(ctx, config?.chain || [], fade);
+    fade.gain.value = previous ? 0 : 1;
+    strip.input.connect(rack.input);
+    fade.connect(strip.autoHp);
+    this.racks.set(trackId, {
+      key: config?.key, fade, getReductionDb: rack.getReductionDb,
+      dispose() {
+        try { strip.input.disconnect(rack.input); } catch { /* strip already disposed */ }
+        rack.dispose();
+        fade.disconnect();
+      },
+    });
+    if (previous) {
+      const now = ctx.currentTime;
+      previous.fade.gain.setTargetAtTime(0, now, 0.008);
+      fade.gain.setTargetAtTime(1, now, 0.008);
+      setTimeout(() => previous.dispose(), 100);
+    }
   }
 
   trackOutput(ctx, trackId) {
-    const strip = this._ensureTrackStrip(ctx, trackId);
-    const config = this.chains.get(trackId);
-    if (!config) return strip.input;
-    if (!this.racks.has(trackId)) {
-      this.racks.set(trackId, { ...buildRack(ctx, config.chain, strip.input), key: config.key });
-    }
-    return this.racks.get(trackId).input;
+    return this._ensureTrackStrip(ctx, trackId).input;
   }
 
   _pulseMeter(trackId, velocity, gainLevel) {
@@ -874,7 +882,7 @@ export class DawAudioEngine {
     const now = Number.isFinite(when) ? Math.max(ctx.currentTime, when) : ctx.currentTime;
     const meta = this.trackMeta.get(trackId);
     const liveGain = meta ? meta.gain : gainLevel;
-    if (liveGain <= 0 || velocity <= 0) return;
+    if ((!trackId && liveGain <= 0) || velocity <= 0) return;
     const output = this.trackOutput(ctx, trackId);
     // Track gain is applied by persistent strip.mixGain when trackId is present.
     const vol = Math.max(0.02, Math.min(0.95, (velocity / 127) * (trackId ? 0.36 : liveGain * 0.36)));
@@ -886,7 +894,7 @@ export class DawAudioEngine {
     }
 
     const freq = this.midiToFreq(midi);
-    const dur = Math.max(0.07, durationSec);
+    const dur = Math.max(0.001, durationSec);
 
     if (voice === 'bass') {
       const osc1 = ctx.createOscillator();
@@ -1115,10 +1123,10 @@ export class DawAudioEngine {
 
   _effectiveLoopBounds() {
     const total = Math.max(1, this.totalSteps);
-    if (this.loop && this.loopEndStep > this.loopStartStep + 3 && this.loopStartStep < total) {
+    if (this.loop && this.loopEndStep > this.loopStartStep + 2 && this.loopStartStep < total) {
       const s = Math.max(0, this.loopStartStep);
       const e = Math.min(total, this.loopEndStep);
-      if (e > s + 3) return { start: s, end: e, len: e - s };
+      if (e > s + 2) return { start: s, end: e, len: e - s };
     }
     return { start: 0, end: total, len: total };
   }
@@ -1131,10 +1139,7 @@ export class DawAudioEngine {
     const raw = this._originStep + elapsedSteps;
     if (this.loop) {
       const { start, end, len } = this._effectiveLoopBounds();
-      if (raw >= start && this.loopEndStep > this.loopStartStep + 3) {
-        return start + (((raw - start) % len) + len) % len;
-      }
-      if (raw < end) return raw % total;
+      if (raw < end) return raw;
       return start + (((raw - start) % len) + len) % len;
     }
     return Math.min(total - 0.001, raw);
@@ -1210,10 +1215,13 @@ export class DawAudioEngine {
     const total = Math.max(1, this.totalSteps);
     const stepSec = this.getStepDurationMs() / 1000;
     // Preserve exact fractional position so live reload/BPM changes NEVER rewind or retrigger notes!
-    const clampedStep = Math.max(0, Math.min(total - 1e-4, Number(startStep) || 0));
+    let clampedStep = Math.max(0, Math.min(total - 1e-4, Number(startStep) || 0));
+    const bounds = this._effectiveLoopBounds();
+    if (this.loop && clampedStep >= bounds.end) {
+      clampedStep = bounds.start + (clampedStep - bounds.start) % bounds.len;
+    }
     this._originStep = clampedStep;
     this._originAudioTime = this.ctx.currentTime + 0.015;
-    this._scheduledStep = Math.ceil(clampedStep - 1e-9);
     this._lastReportedStep = clampedStep > Math.floor(clampedStep) + 1e-9 ? Math.floor(clampedStep) : -1;
     this._clipCursorSec = clampedStep * stepSec;
     this._clipLoopEpoch = 0;
@@ -1227,19 +1235,44 @@ export class DawAudioEngine {
     this._pumpScheduler();
   }
 
+  _scheduleMidiWindow(start, end, epochEnd, toAudio, stepSec) {
+    // Use half-open windows, including on a fractional seek or a slip-mode wrap.
+    const from = start / stepSec;
+    const until = end / stepSec;
+    const first = this._exactMidi ? Math.floor(from) : Math.ceil(from - 1e-9);
+    for (let step = first; step < until - 1e-9; step++) {
+      const at = toAudio(step * stepSec);
+      if (at + stepSec < this.ctx.currentTime - 0.12) continue;
+      if (step >= from - 1e-9) {
+        this.applyAutomationAtStep(step, at);
+        if (this.metronome && step % 4 === 0) this._click(step % 16 === 0, at);
+      }
+      for (const ev of this._getSchedule(step)) {
+        const tick = ev.startTick ?? step * 120 + (ev.offsetTicks || 0);
+        const pos = tick / 120;
+        if (pos < from - 1e-9 || pos >= epochEnd - 1e-9) continue;
+        if (this._exactMidi && pos >= until - 1e-9) continue;
+        const when = toAudio(pos * stepSec);
+        if (when < this.ctx.currentTime - 0.12) continue;
+        const ticks = Math.min(ev.lengthTicks ?? 120, epochEnd * 120 - tick);
+        this.playNote(ev.voice, ev.pitch, ticks * stepSec / 120, ev.velocity, ev.gain, ev.trackId, when);
+      }
+    }
+  }
+
   _pumpScheduler() {
     if (!this.playing || !this.ctx) return;
     const now = this.ctx.currentTime;
     const horizon = now + LOOKAHEAD_SEC;
     const stepSec = this.getStepDurationMs() / 1000;
     const total = Math.max(1, this.totalSteps);
-    const songDurSec = total * stepSec;
 
     // 1. Report current audible playhead step (derived from AudioContext clock, zero drift!)
     const curStepFloat = this.getFractionalStep();
     const curWholeStep = Math.max(0, Math.floor(curStepFloat));
     if (!this.loop && now >= this._originAudioTime + (total - this._originStep) * stepSec) {
       this.stop();
+      this.onEnded?.();
       return;
     }
     if (curWholeStep !== this._lastReportedStep) {
@@ -1249,82 +1282,37 @@ export class DawAudioEngine {
       this.onStep?.(curWholeStep, curEvs);
     }
 
-    // 2. Rolling lookahead schedule for MIDI notes, metronome & automation on exact AudioContext clock
-    const { start: mLoopS, end: mLoopE, len: mLoopLen } = this._effectiveLoopBounds();
-    let guard = 0;
-    while (guard < 64) {
-      guard += 1;
-      const deltaSteps = this._scheduledStep - this._originStep;
-      const evAudioTime = this._originAudioTime + deltaSteps * stepSec;
-      if (evAudioTime > horizon) break;
-      if (!this.loop && this._scheduledStep >= total) break;
-      const modStep = (this.loop && this.loopEndStep > this.loopStartStep + 3 && this._scheduledStep >= mLoopS)
-        ? (mLoopS + (((this._scheduledStep - mLoopS) % mLoopLen) + mLoopLen) % mLoopLen)
-        : (((this._scheduledStep % total) + total) % total);
-
-      // Skip firing stale missed steps if tab stalled > 150ms in background (keeps MIDI locked to audio!)
-      if (evAudioTime >= now - 0.12) {
-        this.applyAutomationAtStep(modStep, evAudioTime);
-        if (this.metronome && modStep % 4 === 0) {
-          this._click(modStep % 16 === 0, evAudioTime);
-        }
-        const events = this._getSchedule ? this._getSchedule(modStep) : [];
-        for (const ev of events) {
-          this.playNote(
-            ev.voice,
-            ev.pitch,
-            Math.max(stepSec, (ev.lengthTicks / 120) * stepSec),
-            ev.velocity,
-            ev.gain,
-            ev.trackId,
-            evAudioTime,
-          );
-        }
-      }
-      this._scheduledStep += 1;
+    // Audio and MIDI share one cursor and one clock mapping for each loop pass.
+    const audio = this._clipProvider?.();
+    const bounds = this._effectiveLoopBounds();
+    const loopStart = bounds.start * stepSec;
+    const loopEnd = bounds.end * stepSec;
+    const period = loopEnd - loopStart;
+    const origin = this._originStep * stepSec;
+    const target = origin + (horizon - this._originAudioTime);
+    // Skip fully missed epochs after a suspended tab resumes.
+    const audible = origin + now - this._originAudioTime;
+    if (this.loop && audible >= loopEnd + this._clipLoopEpoch * period) {
+      this._clipLoopEpoch = 1 + Math.floor((audible - loopEnd) / period);
+      this._clipCursorSec = loopStart;
     }
-
-    // 3. Rolling lookahead schedule for Audio Clips (supports custom Loop Region!)
-    if (this._clipProvider) {
-      const { clips, tracks } = this._clipProvider();
-      const { start: loopS, end: loopE } = this._effectiveLoopBounds();
-      const loopStartSec = loopS * stepSec;
-      const loopEndSec = loopE * stepSec;
-      const loopDurSec = Math.max(0.05, loopEndSec - loopStartSec);
-      const targetElapsedSec = Math.max(0, horizon - this._originAudioTime);
-      const targetTotalTimelineSec = this._originStep * stepSec + targetElapsedSec;
-      let clipGuard = 0;
-      while (clipGuard < 8) {
-        clipGuard += 1;
-        const curAbsSec = this._clipLoopEpoch === 0
-          ? this._clipCursorSec
-          : (loopEndSec + (this._clipLoopEpoch - 1) * loopDurSec + (this._clipCursorSec - loopStartSec));
-        if (curAbsSec >= targetTotalTimelineSec) break;
-        const epochEndAbsSec = this._clipLoopEpoch === 0
-          ? loopEndSec
-          : (loopEndSec + this._clipLoopEpoch * loopDurSec);
-        const sliceEndAbsSec = Math.min(targetTotalTimelineSec, epochEndAbsSec);
-        const winStart = this._clipCursorSec;
-        const winEnd = winStart + (sliceEndAbsSec - curAbsSec);
-        const absBaseOffset = curAbsSec - winStart;
-        this._scheduleAudioWindow(clips, tracks, winStart, winEnd, (tlSec) => (
-          this._originAudioTime + (absBaseOffset + tlSec - this._originStep * stepSec)
-        ));
-        if (sliceEndAbsSec >= epochEndAbsSec - 1e-9) {
-          if (!this.loop) {
-            this._clipCursorSec = loopEndSec;
-            break;
-          }
-          this._clipLoopEpoch += 1;
-          this._clipCursorSec = loopStartSec;
-        } else {
-          this._clipCursorSec = winEnd;
-        }
-      }
+    for (;;) {
+      const elapsed = this._clipLoopEpoch * period;
+      const start = this._clipCursorSec;
+      const end = Math.min(loopEnd, target - elapsed);
+      if (end <= start) break;
+      const toAudio = sec => this._originAudioTime + (elapsed + sec - origin);
+      this._scheduleMidiWindow(start, end, bounds.end, toAudio, stepSec);
+      if (audio) this._scheduleAudioWindow(audio.clips, audio.tracks, start, end, toAudio);
+      this._clipCursorSec = end;
+      if (!this.loop || end < loopEnd) break;
+      this._clipLoopEpoch++;
+      this._clipCursorSec = loopStart;
     }
   }
 
-  start(getSchedule, startStep = 0, getAudioClips = null) {
+  start(getSchedule, startStep = 0, getAudioClips = null, { exactMidi = false } = {}) {
+    this._exactMidi = exactMidi;
     this.ensureCtx();
     this.stop();
     this.playing = true;

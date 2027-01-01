@@ -192,36 +192,16 @@ export function buildCyberPulseShowcase() {
   };
 }
 
-export function buildShowcaseBatches(projectId, existingTracks = [], existingClips = [], existingNotes = []) {
+// Only seed a newly created project. Never issue deletes against a session.
+export function buildShowcaseBatches(projectId) {
   const data = buildCyberPulseShowcase();
-  const keepNoteIds = new Set(data.notes.map((n) => n.id));
-  const keepClipIds = new Set(data.clips.map((c) => c.id));
-  const keepTrackIds = new Set(data.tracks.map((t) => t.id));
-
-  // Batch 1+: delete stale records in dependency-safe order (notes -> clips -> tracks)
-  const deletes = [];
-  for (const n of existingNotes) {
-    if (!keepNoteIds.has(n.id)) deletes.push({ op: 'delete', section: 'notes', id: n.id });
-  }
-  for (const c of existingClips) {
-    if (!keepClipIds.has(c.id)) deletes.push({ op: 'delete', section: 'clips', id: c.id });
-  }
-  for (const t of existingTracks) {
-    if (!keepTrackIds.has(t.id)) deletes.push({ op: 'delete', section: 'tracks', id: t.id });
-  }
-
   const batches = [];
-  for (let i = 0; i < deletes.length; i += 200) {
-    batches.push(deletes.slice(i, i + 200));
-  }
-
-  // Final atomic batch: meta + 5 tracks + 5 clips + 170 notes = 181 edits (<= 250 schema limit)
   const puts = [
     { op: 'put', section: 'meta', id: projectId, record: JSON.stringify({ name: data.name, bpm: data.bpm }) },
     ...data.tracks.map((t) => ({ op: 'put', section: 'tracks', id: t.id, record: JSON.stringify(t) })),
     ...data.clips.map((c) => ({ op: 'put', section: 'clips', id: c.id, record: JSON.stringify(c) })),
     ...data.notes.map((n) => ({ op: 'put', section: 'notes', id: n.id, record: JSON.stringify(n) })),
   ];
-  batches.push(puts);
+  for (let i = 0; i < puts.length; i += 200) batches.push(puts.slice(i, i + 200));
   return { batches, data };
 }

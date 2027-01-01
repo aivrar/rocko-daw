@@ -161,7 +161,7 @@
         <span class="tool-sep" aria-hidden="true"></span>
         <button id="btn-import-audio" class="tool-btn studio-tools-btn" type="button" title="Import local WAV/MP3/OGG/FLAC audio onto selected track">Import Audio</button>
         <input id="audio-file-input" type="file" accept="audio/*,.wav,.flac,.mp3,.ogg" hidden>
-        <button id="btn-demo" class="tool-btn showcase-btn" type="button">Showcase</button>
+        <button id="btn-demo" class="tool-btn showcase-btn" title="Open Cyber Pulse in a new project" type="button">Showcase</button>
       </div>
       <div class="sub-toolbar-group">
         <button id="btn-arrangement" class="tool-btn studio-tools-btn" type="button" title="Sample Bank, 20 Special Sounds, Arrangement &amp; Streaming Mixdown">Loops &amp; Mix</button>
@@ -176,12 +176,13 @@
         <button id="btn-packs" class="tool-btn" type="button">Packs</button>
         <span class="tool-sep" aria-hidden="true"></span>
         <button id="btn-export" class="tool-btn" type="button">MIDI</button>
-        <button id="btn-render" class="tool-btn" type="button">Render WAV</button>
+        <button id="btn-render" class="tool-btn" type="button">Export Mix</button>
+        <button id="btn-download-mix" class="tool-btn" type="button" disabled>Download Mix</button>
         <span id="rev-pill" class="pill">rev -</span>
       </div>
     </div>
 
-    <div id="banner" class="notice" hidden></div>
+    <div id="banner" class="notice" role="status" hidden></div>
 
     <!-- Primary Pro Tools Edit Window: Locked Track Headers + Multi-Ruler Virtualized Timeline -->
     <main class="pt-workstation">
@@ -189,14 +190,14 @@
         <!-- Left Locked Column: Stacked Ruler Legends + 1:1 Synchronized Pro Tools Track Headers -->
         <section class="pt-headers-col" aria-label="Track headers and inserts">
           <div class="pt-headers-topbar">
-            <span class="rack-title">TRACKS &amp; INSERTS A–E</span>
+            <span class="rack-title">TRACKS &amp; INSERTS A–F</span>
             <div class="row">
               <button id="btn-add-track" class="mini-btn active" type="button" title="Add new track">+ Track</button>
             </div>
           </div>
 
           <!-- Exact 90px Ruler Legend Block (aligns 1:1 with canvas 5 rulers!) -->
-          <div class="pt-ruler-legends" aria-hidden="true">
+          <div class="pt-ruler-legends">
             <div class="pt-rl-row pt-rl-bars"><span>Bars|Beats</span><span class="pt-rl-hint">Shift+Drag = Loop</span></div>
             <div class="pt-rl-row pt-rl-time"><span>Min:Secs</span><span class="pt-rl-hint">Timecode</span></div>
             <div class="pt-rl-row pt-rl-tempo"><span>Tempo</span><span class="pt-rl-hint">4/4</span></div>
@@ -210,6 +211,17 @@
 
         <!-- Right Hero Column: Multi-Track Edit Timeline Canvas -->
         <section class="pt-timeline-col roll-wrap" aria-label="Edit Timeline">
+          <form id="marker-popover" aria-label="Add a timeline marker" hidden>
+            <label for="marker-kind-select">Type</label>
+            <select class="field" id="marker-kind-select">
+              <option value="section">Section</option>
+              <option value="chord">Chord</option>
+            </select>
+            <label for="marker-name-input">Name</label>
+            <input class="field" id="marker-name-input" name="marker" maxlength="64" autocomplete="off" required>
+            <button class="mini-btn active" id="marker-confirm" type="submit">Confirm</button>
+            <button class="mini-btn" id="marker-cancel" type="button">Cancel</button>
+          </form>
           <div class="roll-topbar">
             <div class="roll-track-badge">
               <span id="roll-color-swatch" class="roll-color-swatch"></span>
@@ -312,7 +324,7 @@
             </div>
             <div class="pt-fx-slots-card">
               <div class="engine-panel-hdr">
-                <strong>Active Track Inserts (A–E)</strong>
+                <strong>Active Track Inserts (A–F)</strong>
                 <button id="btn-open-fx-inline" class="mini-btn active" type="button">Edit Parameters</button>
               </div>
               <div id="fx-strip-slots" class="fx-slots-grid"></div>
@@ -403,6 +415,7 @@
         <strong id="arrangement-title">Sample Loops, Arrangement &amp; Streaming Mixdown</strong>
         <button id="close-arrangement" class="mini-btn" type="button">Close</button>
       </div>
+      <button id="btn-render-midi" class="tool-btn" type="button">Render MIDI to WAV</button>
 
       <form id="sample-prep-form" class="engine-panel">
         <div class="engine-panel-hdr">
@@ -556,7 +569,7 @@
 
     <aside id="drawer-fx" class="drawer" aria-labelledby="fx-title" hidden>
       <div class="row row-between">
-        <strong id="fx-title">Track Inserts A–E · FX Rack</strong>
+        <strong id="fx-title">Track Inserts A–F · FX Rack</strong>
         <button id="close-fx" class="mini-btn" type="button">Close</button>
       </div>
       <div id="fx-track" class="pill"></div>
