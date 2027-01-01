@@ -74,6 +74,8 @@ class BackendTests(unittest.TestCase):
         assert {t["name"] for t in m["tools"]} == TOOLS
 
         def objs(s):
+            assert "exclusiveMinimum" not in s, "exclusiveMinimum is not in Rocko host JSON schema subset"
+            assert not isinstance(s.get("type"), list), "union type arrays are not in Rocko host JSON schema subset"
             if s.get("type") == "object":
                 assert s.get("additionalProperties") is False
                 assert len(s.get("properties", {})) <= 32
@@ -83,6 +85,7 @@ class BackendTests(unittest.TestCase):
                 objs(s["items"])
         for t in m["tools"]:
             assert set(t) == {"name", "description", "handler", "input_schema", "output_schema", "permissions"}
+            assert 1 <= len(t["description"]) <= 300, f"{t['name']} description exceeds 300-char host limit"
             objs(t["input_schema"])
             objs(t["output_schema"])
 
