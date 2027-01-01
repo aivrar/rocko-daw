@@ -142,7 +142,16 @@ class Wave10DawFixesTests(unittest.TestCase):
             env4, _ = backends.runtime_tmp_env(self.app, extra_cache_dir=local_cache)
         self.assertEqual(Path(env4["HF_HOME"]), local_cache)
 
-    def test_strict_csp_meta_and_version_050(self):
+    def test_runtime_tmp_env_without_extra_cache(self):
+        keys = ("TEMP", "TMP", "TMPDIR", "HF_HOME", "HF_HUB_CACHE", "HUGGINGFACE_HUB_CACHE",
+                "HF_XET_CACHE", "TORCH_HOME", "XDG_CACHE_HOME", "PIP_CACHE_DIR")
+        with patch.dict(os.environ, dict.fromkeys((*keys, "AR_MODEL_ROOT"), r"C:\cache")):
+            env, _ = backends.runtime_tmp_env(self.app)
+        for key in keys:
+            self.assertFalse(backends.is_c_drive_path(env[key]), key)
+            self.assertTrue(Path(env[key]).is_relative_to(self.app / "data"), key)
+
+    def test_strict_csp_meta_and_version_110(self):
         html = (ROOT / "ui" / "index.html").read_text(encoding="utf-8")
         self.assertIn('http-equiv="Content-Security-Policy"', html)
         self.assertIn("default-src 'none'", html)
@@ -153,7 +162,7 @@ class Wave10DawFixesTests(unittest.TestCase):
         self.assertNotRegex(html, r"\bstyle\s*=")
         self.assertNotRegex(html, r"\bon[a-z]+\s*=")
         manifest = json.loads((ROOT / "rocko-app.json").read_text(encoding="utf-8"))
-        self.assertEqual(manifest["version"], "1.0.0")
+        self.assertEqual(manifest["version"], "1.1.0")
 
 
 if __name__ == "__main__":
