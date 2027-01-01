@@ -4,7 +4,7 @@ Mixes loop-tiled audio clips + MIDI clips (respecting clip start_tick, mute,
 and MIDI loops) + per-clip HP/LP filters & reverse + time-varying per-track
 automation (modulation-safe Cytomic TPT SVF lowpass/highpass, beat-locked
 sidechain ducking, stereo tempo-synced dub delay with full tail drain, 4-comb
-warehouse reverb with full tail drain, gain, constant-power pan) directly to
+warehouse reverb with full tail drain, gain, constant-power pan) and ordered inserts to
 disk in fixed 4-second stereo chunks.
 
 Key guarantees:
@@ -23,14 +23,17 @@ from __future__ import annotations
 
 from array import array
 import bisect
+from functools import lru_cache, partial
 import hashlib
 import json
 import math
 from pathlib import Path
+import random
 import shutil
 import stat
 import struct
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -40,6 +43,7 @@ from typing import Any
 
 import automation as auto_mod
 import backends
+import fx_dsp
 import sample_prep as sp
 
 try:
@@ -58,7 +62,8 @@ CHUNK_SECONDS = 4.0
 SUBBLOCK_FRAMES = 256  # ~5.8 ms smooth automation update interval
 PREROLL_SECONDS = 3.0  # Covers resonant SVF + dotted-eighth delay + warehouse reverb
 MAX_RIFF_WAV_BYTES = 4_000_000_000  # Stay safely under 4 GiB RIFF WAV limit
-MAX_SAMPLE_CACHE_BYTES = 256 * 1024 * 1024  # 256 MiB float32 cache cap
+MAX_SAMPLE_CACHE_BYTES = 32 * 1024 * 1024  # LRU budget across all stems and variants
+_WINDOW_FRAMES = 65536
 VALID_FORMATS = frozenset({"wav", "flac"})
 _FFMPEG_STDERR_MAX = 8192
 _DELAY_B_NP = _np.array([0.35], dtype=_np.float64) if _np is not None else None
@@ -520,7 +525,8 @@ class _WarehouseReverb:
 
 
 class _TrackDspState:
-    def __init__(self, sr: int, bpm: int) -> None:
+    def __init__(self, sr: int, bpm: int, track: dict) -> None:
+        self.inserts = fx_dsp.TrackFxChain(track.get("fx_chain"), sr)
         self.hp = _StereoTptSvf("highpass")
         self.lp = _StereoTptSvf("lowpass")
         self.delay = _StereoDubDelay(sr, bpm)
@@ -528,7 +534,8 @@ class _TrackDspState:
 
     def has_tail(self) -> bool:
         return (
-            self.delay.active
+            bool(self.inserts.slots)
+            or self.delay.active
             or self.reverb.active
             or self.hp.has_energy()
             or self.lp.has_energy()
@@ -561,6 +568,7 @@ def _write_dsp_checkpoint(
                 blobs.append(array("d", a).tobytes())
         tracks_meta.append({
             "tid": tid,
+            "inserts": st.inserts.snapshot_state(),
             "hp": st.hp.serialize(),
             "lp": st.lp.serialize(),
             "delay": [st.delay.pos_l, st.delay.pos_r, st.delay.lp_l, st.delay.lp_r, st.delay.drain_frames],
@@ -599,6 +607,10 @@ def _read_dsp_checkpoint(path: Path, states: dict[str, _TrackDspState], expected
         if st is None:
             off += total_floats * 8
             continue
+        try:
+            st.inserts.restore_state(item.get("inserts", []))
+        except (KeyError, ValueError, TypeError) as exc:
+            raise ArrangementRenderError("render.corrupt_job", "Invalid insert checkpoint, restart render") from exc
         st.hp.restore(item["hp"])
         st.lp.restore(item["lp"])
         d_m = item["delay"]
@@ -631,104 +643,117 @@ def _to_compact_f32(samples: list[float]) -> Any:
     return array("f", samples)
 
 
-def _load_sample_cache(
-    app_dir: Path,
-    audio_refs: dict[str, dict[str, Any]],
-    needed_ids: set[str],
-    target_sr: int,
-) -> tuple[dict[str, tuple[Any, Any]], int]:
-    """Load and resample only audio_refs overlapping the render window into float32 arrays."""
-    cache: dict[str, tuple[Any, Any]] = {}
-    total_bytes = 0
-    for aid in sorted(needed_ids):
-        rec = audio_refs.get(aid)
-        if not rec:
-            continue
-        rel = str(rec.get("relative_path") or "").strip()
-        if not rel:
-            continue
-        try:
-            path = sp._checked_data_file(app_dir, rel)
-            left, right, src_sr = sp.read_wav_stereo_float(path)
-        except sp.SamplePrepError as exc:
-            raise ArrangementRenderError(exc.code, str(exc)) from None
-        if src_sr != target_sr:
-            ratio = float(src_sr) / float(target_sr)
-            try:
-                left = sp._resample_linear(left, ratio, src_sr=src_sr)
-                right = sp._resample_linear(right, ratio, src_sr=src_sr)
-            except sp.SamplePrepError as exc:
-                raise ArrangementRenderError(exc.code, str(exc)) from None
-        buf_bytes = len(left) * 8  # stereo float32 = 8 bytes/frame
-        if total_bytes + buf_bytes > MAX_SAMPLE_CACHE_BYTES:
-            raise ArrangementRenderError(
-                "render.cache_limit",
-                f"Window-scoped sample cache exceeds {MAX_SAMPLE_CACHE_BYTES // (1024 * 1024)} MiB budget",
-            )
-        total_bytes += buf_bytes
-        cache[aid] = (_to_compact_f32(left), _to_compact_f32(right))
-    return cache, total_bytes
+def _source_path(app_dir: Path, relative_path: str) -> Path:
+    """Enforce the sample data boundary without sample_prep's whole-file size cap."""
+    rel = relative_path.strip().replace("\\", "/")
+    if not rel.startswith("data/") or ":" in rel or ".." in rel.split("/") or "\0" in rel:
+        raise ArrangementRenderError("sample.unsafe_path", "Audio source must stay inside app data/")
+    path = app_dir
+    for part in Path(rel).parts:
+        path /= part
+        if _is_symlink_or_junction(path):
+            raise ArrangementRenderError("sample.symlink_forbidden", "Audio source must not traverse links")
+    path = path.resolve()
+    if not path.is_relative_to((app_dir / "data").resolve()) or backends.is_c_drive_path(path):
+        raise ArrangementRenderError("sample.unsafe_path", "Audio source escapes app data/")
+    if not path.is_file():
+        raise ArrangementRenderError("sample.not_found", f"Sample file not found: {relative_path}")
+    return path
 
 
-def _get_processed_clip_buf(
-    raw_cache: dict[str, tuple[Any, Any]],
-    proc_cache: dict[tuple[Any, ...], tuple[Any, Any]],
-    cache_bytes_ref: list[int],
-    aid: str,
-    sr: int,
-    reverse: bool,
-    hp_hz: float | None,
-    lp_hz: float | None,
-) -> tuple[Any, Any] | None:
-    """Return cached float32 stereo buffer applying clip reverse + per-clip HP/LP filters."""
-    if aid not in raw_cache:
-        return None
-    hp_key = round(float(hp_hz), 1) if (hp_hz is not None and float(hp_hz) > 20.5) else None
-    lp_key = round(float(lp_hz), 1) if (lp_hz is not None and float(lp_hz) < 19950.0) else None
-    key = (aid, sr, bool(reverse), hp_key, lp_key)
-    hit = proc_cache.get(key)
-    if hit is not None:
-        return hit
-
-    base_l, base_r = raw_cache[aid]
-    if not reverse and hp_key is None and lp_key is None:
-        proc_cache[key] = (base_l, base_r)
-        return base_l, base_r
-
-    extra_bytes = len(base_l) * 8
-    if cache_bytes_ref[0] + extra_bytes > MAX_SAMPLE_CACHE_BYTES:
-        raise ArrangementRenderError(
-            "render.cache_limit",
-            f"Processed sample cache exceeds {MAX_SAMPLE_CACHE_BYTES // (1024 * 1024)} MiB budget",
-        )
-    cache_bytes_ref[0] += extra_bytes
-
-    if _np is not None:
-        work_l = _np.array(base_l, dtype=_np.float64, copy=True)
-        work_r = _np.array(base_r, dtype=_np.float64, copy=True)
-        if reverse:
-            work_l = work_l[::-1].copy()
-            work_r = work_r[::-1].copy()
+def _decode_pcm(raw: bytes, width: int, channels: int) -> tuple[Any, Any]:
+    scale = 1.0 / (1 << (8 * width - 1))
+    if _np is not None and width != 3:
+        values = _np.frombuffer(raw, dtype={1: "u1", 2: "<i2", 4: "<i4"}[width]).astype(_np.float64)
+        if width == 1:
+            values -= 128
+        values *= scale
+    elif width == 1:
+        values = [(b - 128) * scale for b in raw]
+    elif width == 3:
+        values = [int.from_bytes(raw[i:i + 3], "little", signed=True) * scale
+                  for i in range(0, len(raw), 3)]
     else:
-        work_l = list(base_l)
-        work_r = list(base_r)
-        if reverse:
-            work_l.reverse()
-            work_r.reverse()
+        ints = array("h" if width == 2 else "i", raw)
+        if sys.byteorder != "little":
+            ints.byteswap()
+        values = [sample * scale for sample in ints]
+    return (values, values) if channels == 1 else (values[::2], values[1::2])
 
-    if hp_key is not None:
-        flt_hp = _StereoTptSvf("highpass")
-        flt_hp.process_subblock(work_l, work_r, 0, len(work_l), hp_key, 0.707, sr)
-    if lp_key is not None:
-        flt_lp = _StereoTptSvf("lowpass")
-        flt_lp.process_subblock(work_l, work_r, 0, len(work_l), lp_key, 0.707, sr)
 
-    res = (
-        work_l.astype(_np.float32) if _np is not None else array("f", work_l),
-        work_r.astype(_np.float32) if _np is not None else array("f", work_r),
-    )
-    proc_cache[key] = res
-    return res
+class _WavSource:
+    """Seekable PCM source. Pages use absolute output coordinates, including in reverse."""
+
+    def __init__(self, path: Path, sr: int, reverse: bool, hp: float | None, lp: float | None):
+        self.path, self.sr, self.reverse = path, sr, reverse
+        self.hp, self.lp = hp, lp
+        try:
+            with wave.open(str(path), "rb") as wav:
+                self.rate = wav.getframerate()
+                self.channels = wav.getnchannels()
+                self.width = wav.getsampwidth()
+                self.frames = wav.getnframes()
+                if (self.channels not in (1, 2) or self.width not in (1, 2, 3, 4)
+                        or not 8000 <= self.rate <= 192000 or self.frames <= 0):
+                    raise ArrangementRenderError("sample.bad_wav", "Invalid WAV channels, width, rate or length")
+                wav.setpos(self.frames - 1)
+                if len(wav.readframes(1)) != self.channels * self.width:
+                    raise ArrangementRenderError("sample.bad_wav", "WAV PCM payload is truncated")
+        except (OSError, EOFError, wave.Error) as exc:
+            raise ArrangementRenderError("sample.bad_wav", f"Failed to open WAV: {exc}") from exc
+        self.ratio = self.rate / sr
+        self.length = max(1, round(self.frames / self.ratio))
+
+    def _convert(self, samples, raw_start, start, end):
+        if self.ratio > 1.02:
+            # Match sample_prep's fourth-order anti-alias filter, with source pre-roll.
+            for q in (0.5412, 1.3065):
+                samples = sp._apply_biquad(samples, "lowpass", 0.38 * self.sr, q, self.rate)
+        if self.ratio != 1:
+            out = []
+            for i in range(start, end):
+                pos = i * self.ratio
+                whole = int(pos)
+                j = whole - raw_start
+                frac = pos - whole
+                out.append(samples[j] * (1 - frac) + samples[min(j + 1, len(samples) - 1)] * frac)
+            samples = out
+        if self.reverse:
+            samples = samples[::-1]
+        return _to_compact_f32(samples)
+
+    def window(self, page: int) -> tuple[Any, Any]:
+        first = page * _WINDOW_FRAMES
+        end = min(self.length, first + _WINDOW_FRAMES)
+        # Warm up clip IIRs in playback order, independent of cache eviction or seek order.
+        warm = min(first, self.sr // 2) if self.hp or self.lp else 0
+        start = first - warm
+        if self.reverse:
+            start, end = self.length - end, self.length - start
+        raw_start = max(0, int(start * self.ratio) - (256 if self.ratio > 1.02 else 0))
+        raw_end = min(self.frames, int((end - 1) * self.ratio) + (1 if self.ratio == 1 else 2))
+        count = raw_end - raw_start
+        try:
+            with wave.open(str(self.path), "rb") as wav:
+                wav.setpos(raw_start)
+                raw = wav.readframes(count)
+        except (OSError, EOFError, wave.Error) as exc:
+            raise ArrangementRenderError("sample.bad_wav", f"Failed to read WAV: {exc}") from exc
+        if len(raw) != count * self.channels * self.width:
+            raise ArrangementRenderError("sample.bad_wav", "WAV PCM payload is truncated")
+        left, right = _decode_pcm(raw, self.width, self.channels)
+        left = self._convert(left, raw_start, start, end)
+        right = left if self.channels == 1 else self._convert(right, raw_start, start, end)
+        if not (self.hp or self.lp):
+            return left, right
+        if _np is None:
+            left, right = list(left), list(right)
+        else:
+            left, right = left.astype(_np.float64), right.astype(_np.float64)
+        for kind, hz in (("highpass", self.hp), ("lowpass", self.lp)):
+            if hz:
+                _StereoTptSvf(kind).process_subblock(left, right, 0, len(left), hz, 0.707, self.sr)
+        return _to_compact_f32(left[warm:]), _to_compact_f32(right[warm:])
 
 
 def _precompute_lanes(
@@ -805,7 +830,7 @@ def _mix_audio_clip_into(
     if n <= 0:
         return False
 
-    bl, br = c["buf_l"], c["buf_r"]
+    window = c["window"]
     blen = c["buf_len"]
     loop_period_f = c["loop_period_f"]
     c_start = c["start"]
@@ -838,17 +863,22 @@ def _mix_audio_clip_into(
             fo_mask = rem < c_fo
             if _np.any(fo_mask):
                 env[fo_mask] *= _np.maximum(0.0, rem[fo_mask] / float(c_fo))
-        if _np.all(valid):
-            tr_l[dst0:dst1] += bl[src_idx].astype(_np.float64) * env
-            tr_r[dst0:dst1] += br[src_idx].astype(_np.float64) * env
+        if blen <= _WINDOW_FRAMES and _np.all(valid):
+            bl, br = window(0)
+            tr_l[dst0:dst1] += bl[src_idx] * env
+            tr_r[dst0:dst1] += br[src_idx] * env
         else:
-            v_idx = src_idx[valid]
-            v_env = env[valid]
-            tr_l[dst0:dst1][valid] += bl[v_idx].astype(_np.float64) * v_env
-            tr_r[dst0:dst1][valid] += br[v_idx].astype(_np.float64) * v_env
+            pages = src_idx // _WINDOW_FRAMES
+            for page in _np.unique(pages[valid]):
+                mask = valid & (pages == page)
+                bl, br = window(int(page))
+                idx = src_idx[mask] - page * _WINDOW_FRAMES
+                tr_l[dst0:dst1][mask] += bl[idx] * env[mask]
+                tr_r[dst0:dst1][mask] += br[idx] * env[mask]
         return True
 
-    # Pure-stdlib path
+    # Resolve the LRU only when crossing a page boundary.
+    base = limit = -1
     for af in range(ov0, ov1):
         rel_f = af - c_start
         if c_loop:
@@ -863,9 +893,46 @@ def _mix_audio_clip_into(
         if c_fo > 0 and (c_len - 1 - rel_f) < c_fo:
             env *= max(0.0, (c_len - 1 - rel_f) / float(c_fo))
         li = af - abs_f0
-        tr_l[li] += bl[src_idx] * env
-        tr_r[li] += br[src_idx] * env
+        if not base <= src_idx < limit:
+            page = src_idx // _WINDOW_FRAMES
+            bl, br = window(page)
+            base = page * _WINDOW_FRAMES
+            limit = base + len(bl)
+        tr_l[li] += bl[src_idx - base] * env
+        tr_r[li] += br[src_idx - base] * env
     return True
+
+
+def _drum_sample(pitch: int, t: float, noise: float, previous: float, older: float) -> float:
+    """Integrated kick pitch sweep and short FIR-shaped noise percussion."""
+    if pitch in (35, 36):
+        phase = math.tau * ((44 if pitch == 35 else 51) * t + 3.3 * (1 - math.exp(-46 * t)))
+        return 1.5 * math.sin(phase) * math.exp(-11 * t) + 0.18 * noise * math.exp(-300 * t)
+    band = noise - older
+    if pitch in (38, 40):
+        body = math.sin(math.tau * (185 if pitch == 38 else 225) * t)
+        return 0.8 * body * math.exp(-24 * t) + 0.82 * band * math.exp(-16 * t)
+    if pitch == 39:
+        # Three closely spaced palm strikes followed by a diffuse noise tail.
+        burst = math.exp(-170 * (t % 0.011)) if t < 0.033 else 0.0
+        return band * (0.75 * burst + 0.48 * math.exp(-18 * t))
+    decay = {42: 45, 44: 60, 46: 9}.get(pitch, 28)
+    metal = math.sin(4011 * math.tau * t) * math.sin(6389 * math.tau * t)
+    return (0.38 * (noise - 2 * previous + older) + 0.23 * metal) * math.exp(-decay * t)
+
+
+def _voice_sample(voice: str, phase: float, t: float) -> float:
+    sin = math.sin
+    if voice == "bass":
+        return 0.86 * sin(phase * 0.5) + 0.32 * sin(phase) * math.exp(-10 * t)
+    if voice == "pad":
+        return 0.42 * (sin(phase) + sin(phase * 1.005)) + 0.12 * sin(phase * 1.997)
+    if voice == "arp":
+        return (0.68 * sin(phase) + 0.32 * sin(3 * phase)) * math.exp(-9 * t)
+    if voice == "piano":
+        hammer = 0.24 * sin(2.002 * phase) + 0.1 * sin(3.008 * phase)
+        return 0.7 * sin(phase) * math.exp(-1.6 * t) + hammer * math.exp(-6 * t)
+    return 0.62 * sin(phase) + 0.25 * sin(2 * phase) + 0.13 * sin(3 * phase)
 
 
 def _mix_midi_chunk(
@@ -878,94 +945,72 @@ def _mix_midi_chunk(
     sr: int,
     ticks_per_sec: float,
 ) -> bool:
-    """Mix built-in synth voices for active unmuted MIDI clips (with clip offset & loop support)."""
-    if not midi_clips:
-        return False
-    chunk_start_s = chunk_start_frame / float(sr)
-    chunk_end_s = (chunk_start_frame + chunk_frames) / float(sr)
-    chunk_start_tick = chunk_start_s * ticks_per_sec
-    chunk_end_tick = chunk_end_s * ticks_per_sec
-    voice = str(track.get("voice") or "synth")
+    """Derive oscillator age from the untrimmed note, even across job boundaries."""
+    voice = str(track.get("voice") or "synth").lower()
+    drums = voice == "drums" or track.get("channel") == 9
+    frames_per_tick = sr / ticks_per_sec
+    chunk_end = chunk_start_frame + chunk_frames
     mixed_any = False
-    is_np = _np is not None and isinstance(left, _np.ndarray)
-
     for mc in midi_clips:
-        c_start = mc["start_tick"]
-        c_end = mc["end_tick"]
-        if c_end <= chunk_start_tick - 0.1 * ticks_per_sec or c_start >= chunk_end_tick:
+        clip_start = round(mc["start_tick"] * frames_per_tick)
+        clip_end = round(mc["end_tick"] * frames_per_tick)
+        start, end = max(chunk_start_frame, clip_start), min(chunk_end, clip_end)
+        if end <= start:
             continue
-        loop_on = mc["loop_enabled"]
-        loop_ticks = mc["loop_ticks"]
-        if loop_on and loop_ticks > 0:
-            k0 = max(0, int(math.floor((chunk_start_tick - c_start) / loop_ticks)) - 1)
-            k1 = max(k0, int(math.floor((min(chunk_end_tick, c_end) - c_start) / loop_ticks)))
-        else:
-            k0, k1 = 0, 0
-
-        for k in range(k0, k1 + 1):
-            iter_origin = c_start + k * loop_ticks
-            if iter_origin >= c_end:
-                break
-            for n in mc["notes"]:
-                abs_start_tick = iter_origin + n["start_tick"]
-                if abs_start_tick >= c_end:
+        origin = mc["start_tick"] - mc["offset_ticks"]
+        loop = mc["loop_ticks"] if mc["loop_enabled"] else 0
+        for note in mc["notes"]:
+            first_tick = origin + note["start_tick"]
+            length = note["length_ticks"]
+            first = last = 0
+            if loop:
+                # Include previous iterations whose gates or releases overlap this block.
+                span = (0 if drums else length) + 0.5 * ticks_per_sec
+                first = max(0, math.floor((start / frames_per_tick - span - first_tick) / loop))
+                last = math.floor((end / frames_per_tick - first_tick) / loop)
+            for repeat in range(first, last + 1):
+                tick = first_tick + repeat * loop
+                onset = round(tick * frames_per_tick)
+                off = round((tick + length) * frames_per_tick)
+                if onset >= end or (not drums and off <= clip_start):
                     continue
-                avail_ticks = min(n["length_ticks"], max(1, c_end - abs_start_tick)) if mc["has_len"] else n["length_ticks"]
-                t0 = abs_start_tick / ticks_per_sec
-                dur = max(0.05, avail_ticks / ticks_per_sec)
-                t1 = t0 + dur + 0.08
-                if t1 <= chunk_start_s or t0 >= chunk_end_s:
+                pitch = note["pitch"]
+                if drums:
+                    if pitch >= 48:  # Rocko piano roll octave
+                        pitch = 36 + pitch % 12
+                    duration = 0.48 if pitch in (35, 36, 46) else 0.3
+                    stop = min(clip_end, onset + round(duration * sr))
+                    release = round(0.008 * sr)
+                else:
+                    stop = min(clip_end, off + round(0.08 * sr))
+                    # Fit a short fade inside a gate cut off at the clip boundary.
+                    release = max(round(0.008 * sr), stop - off)
+                lo, hi = max(start, onset), min(end, stop)
+                if lo >= hi:
                     continue
                 mixed_any = True
-                midi = n["pitch"]
-                vel = n["vel_amp"]
-                freq = n["freq"]
-                i0 = max(0, int(round((t0 - chunk_start_s) * sr)))
-                i1 = min(chunk_frames, int(round((t1 - chunk_start_s) * sr)))
-                if i1 <= i0:
-                    continue
-                if is_np:
-                    lt = (chunk_start_frame + _np.arange(i0, i1, dtype=_np.float64)) / float(sr) - t0
-                    valid = lt >= 0.0
-                    lt = _np.maximum(0.0, lt)
-                    env = _np.minimum(1.0, lt / 0.005) * _np.exp(-lt / max(0.06, dur * 0.7))
-                    if voice == "drums":
-                        mod = midi % 12
-                        if mod in (0, 1):
-                            f = 44.0 + 115.0 * _np.exp(-lt * 36.0)
-                            sig = _np.sin(2.0 * math.pi * f * lt) * _np.exp(-lt * 9.0) * vel * 1.4
-                        else:
-                            sig = _np.sin(2.0 * math.pi * (4200.0 + mod * 210.0) * lt) * _np.exp(-lt * 35.0) * vel * 0.6
-                    elif voice == "bass":
-                        ph = _np.mod(freq * 0.5 * lt, 1.0)
-                        sig = (0.65 * _np.sin(2.0 * math.pi * ph) + 0.35 * (2.0 * ph - 1.0)) * env * vel
+                if drums:
+                    rng = random.Random(pitch * 65537 + note["start_tick"])
+                    previous = older = 0.0
+                    for _ in range(lo - onset):
+                        older, previous = previous, rng.random() * 2 - 1
+                attack = min(0.13, max(0.005, length / ticks_per_sec * 0.35)) if voice == "pad" else 0.005
+                for frame in range(lo, hi):
+                    t = (frame - onset) / sr
+                    if drums:
+                        noise = rng.random() * 2 - 1
+                        sample = _drum_sample(pitch, t, noise, previous, older)
+                        older, previous = previous, noise
                     else:
-                        ph = _np.mod(freq * lt, 1.0)
-                        sig = (0.6 * _np.sin(2.0 * math.pi * ph) + 0.4 * (2.0 * ph - 1.0)) * env * vel
-                    sig = _np.where(valid, sig, 0.0)
-                    left[i0:i1] += sig
-                    right[i0:i1] += sig
-                else:
-                    for i in range(i0, i1):
-                        local_t = (chunk_start_frame + i) / float(sr) - t0
-                        if local_t < 0.0:
-                            continue
-                        env = min(1.0, local_t / 0.005) * math.exp(-max(0.0, local_t) / max(0.06, dur * 0.7))
-                        if voice == "drums":
-                            mod = midi % 12
-                            if mod in (0, 1):
-                                f = 44.0 + 115.0 * math.exp(-local_t * 36.0)
-                                sig = math.sin(2.0 * math.pi * f * local_t) * math.exp(-local_t * 9.0) * vel * 1.4
-                            else:
-                                sig = math.sin(2.0 * math.pi * (4200.0 + mod * 210.0) * local_t) * math.exp(-local_t * 35.0) * vel * 0.6
-                        elif voice == "bass":
-                            ph = (freq * 0.5 * local_t) % 1.0
-                            sig = (0.65 * math.sin(2.0 * math.pi * ph) + 0.35 * (2.0 * ph - 1.0)) * env * vel
-                        else:
-                            ph = (freq * local_t) % 1.0
-                            sig = (0.6 * math.sin(2.0 * math.pi * ph) + 0.4 * (2.0 * ph - 1.0)) * env * vel
-                        left[i] += sig
-                        right[i] += sig
+                        sample = _voice_sample(voice, math.tau * note["freq"] * t, t)
+                        sample *= min(1.0, t / attack)
+                    if frame >= stop - release:
+                        u = (stop - 1 - frame) / release
+                        sample *= u * u * (3 - 2 * u)
+                    i = frame - chunk_start_frame
+                    sample *= note["vel_amp"]
+                    left[i] += sample
+                    right[i] += sample
     return mixed_any
 
 
@@ -1030,13 +1075,14 @@ def _write_wav_header(fh: Any, data_bytes: int, sr: int) -> None:
     )
 
 
-def _encode_pcm_file_to_flac(ffmpeg_bin: str, pcm_path: Path, out_tmp: Path, sr: int) -> None:
+def _encode_pcm_file_to_flac(app_dir: Path, ffmpeg_bin: str, pcm_path: Path, out_tmp: Path, sr: int) -> None:
     proc = subprocess.Popen(
         [
             ffmpeg_bin, "-y", "-hide_banner", "-loglevel", "error",
             "-f", "s16le", "-ar", str(sr), "-ac", "2", "-i", str(pcm_path),
             "-c:a", "flac", "-compression_level", "5", "-f", "flac", str(out_tmp),
         ],
+        env=backends.runtime_tmp_env(app_dir)[0],
         stdin=subprocess.DEVNULL,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.PIPE,
@@ -1069,6 +1115,25 @@ def _validate_job_id(raw: Any) -> str:
     if not jid or len(jid) > 64 or not all(ch.isalnum() or ch in "_-" for ch in jid):
         raise ArrangementRenderError("render.bad_field", "Invalid job_id")
     return jid
+
+
+def _bounded_arg(args: dict, key: str, default: float, maximum: float) -> float:
+    value = args.get(key, default)
+    if type(value) not in (int, float) or not math.isfinite(value):
+        raise ArrangementRenderError("render.bad_field", f"{key} must be a finite number")
+    return max(0.0, min(maximum, float(value)))
+
+
+_MASTER_KNEE = 10 ** (-1.5 / 20)
+_MASTER_WIDTH = 10 ** (-0.3 / 20) - _MASTER_KNEE
+
+
+def _master_limit(x: float) -> float:
+    # Unity slope at the knee, asymptotic to the ceiling.
+    excess = abs(x) - _MASTER_KNEE
+    if excess <= 0:
+        return x
+    return math.copysign(_MASTER_KNEE + excess / math.sqrt(1 + (excess / _MASTER_WIDTH) ** 2), x)
 
 
 def render_arrangement(
@@ -1136,10 +1201,7 @@ def render_arrangement(
         if isinstance(sr_raw, bool) or not isinstance(sr_raw, int) or sr_raw not in (44100, 48000):
             raise ArrangementRenderError("render.bad_field", "sample_rate must be 44100 or 48000")
         sr = sr_raw
-        master_gain_raw = args.get("master_gain", 0.92)
-        if isinstance(master_gain_raw, bool) or not isinstance(master_gain_raw, (int, float)) or not (0.05 <= float(master_gain_raw) <= 2.0):
-            raise ArrangementRenderError("render.bad_field", "master_gain must be between 0.05 and 2.0")
-        master_gain_f = float(master_gain_raw)
+        master_gain_f = _bounded_arg(args, "master_gain", 0.92, 1.5)
         start_sec = 0.0
         end_sec = 0.0
         target_name = ""
@@ -1157,7 +1219,7 @@ def render_arrangement(
     any_solo = any(bool(t.get("solo")) for t in tracks)
     active_tracks = [
         t for t in tracks
-        if not t.get("mute") and (not any_solo or t.get("solo"))
+        if not t.get("mute") and not t.get("muted") and (not any_solo or t.get("solo"))
     ]
     active_track_ids = {str(t["id"]) for t in active_tracks}
     ticks_per_sec = (bpm / 60.0) * PPQ
@@ -1211,8 +1273,8 @@ def render_arrangement(
         c_start = max(0, int(clip.get("start_tick") or 0))
         c_len = int(clip.get("length_ticks") or 0)
         max_note_end = max((n["start_tick"] + n["length_ticks"] for n in c_notes), default=0)
-        has_len = c_len > 0
-        c_end = (c_start + c_len) if has_len else (c_start + max_note_end)
+        offset = max(0, int(clip.get("offset_ticks") or 0))
+        c_end = c_start + (c_len if c_len > 0 else max(0, max_note_end - offset))
         if c_end > max_tick:
             max_tick = c_end
         loop_on = bool(clip.get("loop_enabled", False))
@@ -1224,7 +1286,7 @@ def render_arrangement(
         midi_clips_by_track.setdefault(tid, []).append({
             "start_tick": c_start,
             "end_tick": c_end,
-            "has_len": has_len,
+            "offset_ticks": offset,
             "loop_enabled": loop_on,
             "loop_ticks": loop_ticks,
             "notes": c_notes,
@@ -1236,7 +1298,8 @@ def render_arrangement(
     project_duration_s = max_tick / ticks_per_sec
     if job_meta is None:
         start_s = args.get("start_seconds", 0.0)
-        end_s = args.get("end_seconds", project_duration_s)
+        tail = _bounded_arg(args, "tail_seconds", 0.0, 12.0)
+        end_s = args.get("end_seconds", project_duration_s + tail)
         if isinstance(start_s, bool) or not isinstance(start_s, (int, float)) or float(start_s) < 0.0:
             raise ArrangementRenderError("render.bad_field", "start_seconds must be >= 0")
         if isinstance(end_s, bool) or not isinstance(end_s, (int, float)) or float(end_s) <= 0.0:
@@ -1290,19 +1353,10 @@ def render_arrangement(
     else:
         preroll_start_abs = 0
 
-    # Determine ONLY audio_refs overlapping [preroll_start_abs, end_frame_abs)
-    needed_arefs: set[str] = set()
-    for t_clips in audio_clips_by_track.values():
-        for c in t_clips:
-            c_start_f = int(round((int(c.get("start_tick") or 0) / ticks_per_sec) * sr))
-            c_len_f = max(1, int(round((int(c.get("length_ticks") or 0) / ticks_per_sec) * sr)))
-            if c_start_f + c_len_f <= preroll_start_abs or c_start_f >= end_frame_abs:
-                continue
-            needed_arefs.add(str(c["audio_ref_id"]))
-
-    sample_cache, raw_cache_bytes = _load_sample_cache(app_dir, audio_refs, needed_arefs, sr)
-    cache_bytes_ref = [raw_cache_bytes]
-    proc_cache: dict[tuple[Any, ...], tuple[Any, Any]] = {}
+    # One shared LRU for all decoded variants. Compiled clips retain no PCM.
+    sources: dict[tuple, _WavSource] = {}
+    pages = max(1, MAX_SAMPLE_CACHE_BYTES // (8 * _WINDOW_FRAMES))
+    read_window = lru_cache(maxsize=pages)(_WavSource.window)
     lanes_by_track = _precompute_lanes(automation_records)
 
     # Compile overlapping audio clips with per-clip reverse + HP/LP filters + rational loop period
@@ -1315,22 +1369,19 @@ def render_arrangement(
             if c_start_f + c_len_f <= preroll_start_abs or c_start_f >= end_frame_abs:
                 continue
             aid = str(c["audio_ref_id"])
-            buf_pair = _get_processed_clip_buf(
-                sample_cache,
-                proc_cache,
-                cache_bytes_ref,
-                aid,
-                sr,
-                bool(c.get("reverse", False)),
-                c.get("hp_hz"),
-                c.get("lp_hz"),
-            )
-            if buf_pair is None:
+            rel = str(audio_refs[aid].get("relative_path") or "").strip()
+            if not rel:
                 continue
-            buf_l, buf_r = buf_pair
-            buf_len = len(buf_l)
-            if buf_len == 0:
-                continue
+            reverse = bool(c.get("reverse"))
+            hp = float(c.get("hp_hz") or 0)
+            lp = float(c["lp_hz"]) if c.get("lp_hz") is not None else 20000.0
+            hp = round(hp, 1) if hp > 20.5 else None
+            lp = round(lp, 1) if lp < 19950.0 else None
+            key = (rel, reverse, hp, lp)
+            if key not in sources:
+                sources[key] = _WavSource(_source_path(app_dir, rel), sr, reverse, hp, lp)
+            source = sources[key]
+            buf_len = source.length
             loop_enabled = bool(c.get("loop_enabled", False))
             raw_loop_ticks = c.get("loop_length_ticks")
             if raw_loop_ticks and int(raw_loop_ticks) > 0:
@@ -1351,8 +1402,7 @@ def render_arrangement(
                 "fade_in": fade_in_f,
                 "fade_out": fade_out_f,
                 "gain": gain_lin,
-                "buf_l": buf_l,
-                "buf_r": buf_r,
+                "window": partial(read_window, source),
                 "buf_len": buf_len,
             })
         compiled_clips[tid] = cc_list
@@ -1364,21 +1414,12 @@ def render_arrangement(
     for t in active_tracks:
         tid = str(t["id"])
         ordered_tids.append(tid)
-        static_lp = 20000.0
-        static_q = 0.707
-        for fx_item in (t.get("fx_chain") or []):
-            if isinstance(fx_item, dict) and fx_item.get("type") == "lowpass":
-                p = fx_item.get("params") or {}
-                static_lp = float(p.get("frequency", 20000.0))
-                static_q = float(p.get("q", 0.707))
         track_meta[tid] = {
             "track": t,
             "base_gain": float(t.get("gain", 0.8)),
             "base_pan": max(-1.0, min(1.0, float(t.get("pan", 0.0)))),
-            "static_lp": static_lp,
-            "static_q": static_q,
         }
-        dsp_states[tid] = _TrackDspState(sr, bpm)
+        dsp_states[tid] = _TrackDspState(sr, bpm, t)
 
     chunk_frames_cap = max(SUBBLOCK_FRAMES, int(round(CHUNK_SECONDS * sr)) // SUBBLOCK_FRAMES * SUBBLOCK_FRAMES)
     beat_frames = (60.0 / float(bpm)) * sr
@@ -1419,6 +1460,8 @@ def render_arrangement(
             if not has_signal and not state.has_tail():
                 continue
 
+            # Feed silent chunks too, preserving echoes, release and LFO phase.
+            state.inserts.process_block(tr_l, tr_r)
             # Timeline-aligned subblocks (coalesced up to 1536 frames when all track params are steady!)
             sb0 = 0
             while sb0 < cf:
@@ -1428,8 +1471,8 @@ def render_arrangement(
                 mid_tick = ((abs_f0 + (sb0 + sb1) * 0.5) / float(sr)) * ticks_per_sec
 
                 hp_hz = _eval_track_param(t_lanes, "highpass_hz", mid_tick, 20.0)
-                lp_hz = _eval_track_param(t_lanes, "lowpass_hz", mid_tick, meta["static_lp"])
-                lp_q = _eval_track_param(t_lanes, "lowpass_q", mid_tick, meta["static_q"])
+                lp_hz = _eval_track_param(t_lanes, "lowpass_hz", mid_tick, 20000.0)
+                lp_q = _eval_track_param(t_lanes, "lowpass_q", mid_tick, 0.707)
                 gain_db = _eval_track_param(t_lanes, "gain_db", mid_tick, 0.0)
                 pan = _eval_track_param(t_lanes, "pan", mid_tick, meta["base_pan"])
                 sc_depth = _eval_track_param(t_lanes, "sidechain_depth", mid_tick, 0.0)
@@ -1458,8 +1501,8 @@ def render_arrangement(
                                 end_tick = ((abs_f0 + cand_end - SUBBLOCK_FRAMES * 0.5) / float(sr)) * ticks_per_sec
                                 if (
                                     abs(_eval_track_param(t_lanes, "highpass_hz", end_tick, 20.0) - hp_hz) <= 0.5
-                                    and abs(_eval_track_param(t_lanes, "lowpass_hz", end_tick, meta["static_lp"]) - lp_hz) <= max(1.0, lp_hz * 0.005)
-                                    and abs(_eval_track_param(t_lanes, "lowpass_q", end_tick, meta["static_q"]) - lp_q) <= 0.02
+                                    and abs(_eval_track_param(t_lanes, "lowpass_hz", end_tick, 20000.0) - lp_hz) <= max(1.0, lp_hz * 0.005)
+                                    and abs(_eval_track_param(t_lanes, "lowpass_q", end_tick, 0.707) - lp_q) <= 0.02
                                     and abs(_eval_track_param(t_lanes, "gain_db", end_tick, 0.0) - gain_db) <= 0.02
                                     and abs(_eval_track_param(t_lanes, "pan", end_tick, meta["base_pan"]) - pan) <= 0.005
                                     and abs(_eval_track_param(t_lanes, "sidechain_depth", end_tick, 0.0) - sc_depth) <= 0.005
@@ -1513,7 +1556,12 @@ def render_arrangement(
             raw[:, 0] = mix_l[slice_start:slice_end] * master_gain_f
             raw[:, 1] = mix_r[slice_start:slice_end] * master_gain_f
             pre_over = int(_np.sum(_np.abs(raw) > 1.0))
-            limited = _np.tanh(raw * 1.04) * 0.966
+            limited = raw
+            hot = _np.abs(raw) > _MASTER_KNEE
+            excess = _np.abs(raw[hot]) - _MASTER_KNEE
+            limited[hot] = _np.copysign(
+                _MASTER_KNEE + excess / _np.sqrt(1 + (excess / _MASTER_WIDTH) ** 2), raw[hot]
+            )
             c_peak = float(_np.max(_np.abs(limited))) if n > 0 else 0.0
             c_sq = float(_np.sum(limited * limited))
             pcm_i16 = _np.rint(limited * 32767.0).astype("<i2")
@@ -1531,8 +1579,8 @@ def render_arrangement(
                 pre_over += 1
             if abs(rr) > 1.0:
                 pre_over += 1
-            sl = math.tanh(rl * 1.04) * 0.966
-            sr_v = math.tanh(rr * 1.04) * 0.966
+            sl = _master_limit(rl)
+            sr_v = _master_limit(rr)
             al, ar = abs(sl), abs(sr_v)
             if al > c_peak:
                 c_peak = al
@@ -1682,7 +1730,7 @@ def render_arrangement(
                 assert ffmpeg_bin is not None
                 with tempfile.NamedTemporaryFile(dir=renders_dir, suffix=".flac.tmp", delete=False) as tf:
                     tmp_final = Path(tf.name)
-                _encode_pcm_file_to_flac(ffmpeg_bin, part_path, tmp_final, sr)
+                _encode_pcm_file_to_flac(app_dir, ffmpeg_bin, part_path, tmp_final, sr)
                 sha256_hex, total_bytes = _sha256_file_streaming(tmp_final)
                 tmp_final.replace(target_path)
                 tmp_final = None
@@ -1751,6 +1799,7 @@ def render_arrangement(
                     "-f", "s16le", "-ar", str(sr), "-ac", "2", "-i", "pipe:0",
                     "-c:a", "flac", "-compression_level", "5", "-f", "flac", str(tmp_path),
                 ],
+                env=backends.runtime_tmp_env(app_dir)[0],
                 stdin=subprocess.PIPE,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.PIPE,

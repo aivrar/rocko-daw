@@ -13,6 +13,9 @@ import subprocess
 import uuid
 import wave
 
+import backends
+import midi_io
+
 SAMPLE_RATE = 44100
 PPQ = 480
 MAX_BUILTIN_SECONDS = 180.0
@@ -276,6 +279,17 @@ def _add_melodic_note(
         right[idx] += g * sr * pan_r
 
 
+def _audible_midi_tracks(project: dict) -> list[dict]:
+    tracks = [t for t in project.get("tracks", []) if isinstance(t, dict)]
+    any_solo = any(t.get("solo") for t in tracks)
+    return [
+        t for t in tracks
+        if t.get("id") and t.get("kind", "midi") == "midi"
+        and not (t.get("mute") or t.get("muted"))
+        and (not any_solo or t.get("solo"))
+    ]
+
+
 def render_builtin(app_dir: Path, project: dict) -> dict:
     """Zero-dependency pure-Python polyphonic stereo 44.1 kHz WAV renderer."""
     pid = str(project["id"])
@@ -283,11 +297,7 @@ def render_builtin(app_dir: Path, project: dict) -> dict:
     bpm = max(20, min(320, int(project.get("bpm") or 120)))
     sec_per_tick = 60.0 / (bpm * PPQ)
 
-    tracks = {
-        t["id"]: t
-        for t in project.get("tracks", [])
-        if isinstance(t, dict) and t.get("id") and t.get("kind", "midi") == "midi"
-    }
+    tracks = {t["id"]: t for t in _audible_midi_tracks(project)}
     clips = {
         c["id"]: c
         for c in project.get("clips", [])
@@ -306,7 +316,6 @@ def render_builtin(app_dir: Path, project: dict) -> dict:
 
     events: list[tuple[int, int, int, float, str, float, float]] = []
     max_end_sec = 1.0
-    any_solo = any(bool(t.get("solo")) for t in tracks.values())
     notes_by_clip: dict[str, list[dict]] = {}
     for note in project.get("notes", []):
         cid = note.get("clip_id")
@@ -319,9 +328,7 @@ def render_builtin(app_dir: Path, project: dict) -> dict:
         clip = clips[cid]
         tid = clip.get("track_id")
         tr = tracks.get(tid)
-        if not tr or tr.get("mute") or tr.get("muted"):
-            continue
-        if any_solo and not tr.get("solo"):
+        if not tr:
             continue
         c_start = max(0, int(clip.get("start_tick", 0)))
         c_len = int(clip.get("length_ticks") or 0)
@@ -480,9 +487,14 @@ def render(
     tmp_mid = renders_dir / f".{project_id}-r{revision}.{token}.mid"
     tmp_wav = renders_dir / f".{project_id}-r{revision}.{token}.wav"
     try:
+        if project is not None and any(
+            t.get("mute") or t.get("muted") or t.get("solo") for t in project.get("tracks", [])
+        ):
+            midi_bytes = midi_io.build({**project, "tracks": _audible_midi_tracks(project)})
         tmp_mid.write_bytes(midi_bytes)
         proc = subprocess.run(
             [fs, "-ni", "-F", str(tmp_wav), "-r", "44100", str(sf), str(tmp_mid)],
+            env=backends.runtime_tmp_env(app_dir)[0],
             capture_output=True,
             text=True,
             timeout=120,
