@@ -42,11 +42,19 @@ CREATE TABLE IF NOT EXISTS daw_midi_uploads (
 """
 
 
-def connect(db_path: str, read_only: bool = False) -> sqlite3.Connection:
+def connect(db_path: str, read_only: bool = False, *, no_sidecars: bool = False) -> sqlite3.Connection:
     path = Path(db_path).resolve()
     target = str(path)
     if read_only:
         target = path.as_uri() + "?mode=ro" if path.exists() else ":memory:"
+        if no_sidecars and target != ":memory:":
+            # A normal read-only open can create -wal and -shm on an idle WAL database.
+            # Keep SQLite's live WAL view when a writer has uncheckpointed commits.
+            wal = Path(f"{path}-wal")
+            if not wal.exists():
+                target += "&immutable=1"
+            elif not Path(f"{path}-shm").exists():
+                raise sqlite3.OperationalError("WAL index unavailable for read-only audio lookup")
     con = sqlite3.connect(target, uri=read_only, timeout=5.0, isolation_level=None)
     try:
         con.row_factory = sqlite3.Row
@@ -71,6 +79,8 @@ def connect(db_path: str, read_only: bool = False) -> sqlite3.Connection:
                             con.execute(f"ALTER TABLE daw_requests ADD COLUMN {column} TEXT")
                     for (pid,) in con.execute("SELECT DISTINCT project_id FROM daw_requests").fetchall():
                         prune_requests(con, pid)
+                if con.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='daw_audio_uploads'").fetchone():
+                    con.execute("DELETE FROM daw_audio_uploads")
                 _expire_uploads(path.parent)
     except BaseException:
         con.close()

@@ -1657,6 +1657,7 @@ def split_audio_to_stems(
                 "SELECT COUNT(*) FROM daw_records WHERE project_id=? AND section='tracks'", (pid,)
             ).fetchone()[0]
 
+            placement = {}
             if mute_id is not None:
                 source = con.execute(
                     "SELECT record_json FROM daw_records WHERE project_id=? AND section='clips' AND id=?",
@@ -1665,6 +1666,12 @@ def split_audio_to_stems(
                 if source is None:
                     raise SamplePrepError("sample.not_found", "Source clip not found")
                 clip = json.loads(source[0])
+                if "start_tick" not in args:
+                    start_tick = clip.get("start_tick", 0)
+                placement = {key: clip[key] for key in (
+                    "length_ticks", "offset_ticks", "loop_enabled", "loop_length_ticks",
+                    "reverse", "gain_db", "fade_in_ticks", "fade_out_ticks",
+                ) if key in clip}
                 clip["muted"] = True
                 con.execute(
                     "UPDATE daw_records SET record_json=? WHERE project_id=? AND section='clips' AND id=?",
@@ -1717,6 +1724,7 @@ def split_audio_to_stems(
                         "gain_db": 0.0,
                         "fade_in_ticks": 0,
                         "fade_out_ticks": 0,
+                        **placement,
                     }
                     con.execute(
                         "INSERT INTO daw_records (project_id, section, id, record_json) VALUES (?,?,?,?)",
@@ -1731,6 +1739,7 @@ def split_audio_to_stems(
                     "stem": slug_k,
                     "audio_ref_id": aref_rec["id"],
                     "relative_path": aref_rec["relative_path"],
+                    "sha256": aref_rec["sha256"],
                     "duration_s": aref_rec["duration_s"],
                     "bars": aref_rec["bars"],
                     **({"track_id": track_id, "clip_id": clip_id} if place_on_tracks else {}),

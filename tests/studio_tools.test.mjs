@@ -258,6 +258,20 @@ test('MIDI preserves triplets, clip offset, fractional seek and clipped duration
   } finally { engine.stop(); }
 });
 
+test('MIDI scheduler clips sustained notes at both trims including later loop cycles', () => {
+  const { run } = appHarness();
+  const events = run(`
+    transportTotalSteps = 24;
+    clips = [{ id: 'c', track_id: 't', start_tick: 120, offset_ticks: 900, length_ticks: 1080,
+      loop_enabled: true, loop_length_ticks: 720 }];
+    notes = [0, 360].map(start_tick => ({ clip_id: 'c', pitch: 60, start_tick, length_ticks: 240 }));
+    rebuildMidiStepIndex();
+    Array.from(midiStepBuckets.values()).flat().map(e => [e.startTick, e.lengthTicks]);
+  `);
+  assert.deepEqual(JSON.parse(JSON.stringify(events)).sort((a, b) => a[0] - b[0]),
+    [[120, 60], [300, 240], [660, 240], [1020, 180]]);
+});
+
 test('a fractional loop boundary never duplicates MIDI or lets a source cross the brace', () => {
   const { engine, starts, tracks, clips } = audioHarness();
   const played = [];
@@ -341,6 +355,67 @@ test('recording keeps a failed batch recoverable with stable IDs and actual key 
   assert.equal(run('recordedNotesBuffer.length'), 0);
   assert.equal(batches[0][1].id, batches[2][1].id);
   assert.ok(batches.every(batch => batch.length <= 200));
+});
+
+test('external commits clear both histories and reject stale pending snapshots', async () => {
+  const { run, get } = appHarness((tool, args) => args.fail
+    ? { ok: false, error: { message: 'failed' } }
+    : { result: { ok: true, done: args.done } });
+  for (const [tool, args] of [
+    ['audio_import_chunk', { done: true }], ['stem_split', {}], ['ace_flash_render', {}],
+    ['overtone_enhance', {}], ['arrangement_apply', {}], ['sample_prep', { place_on_track_id: 't' }],
+    ['fx_chain_set', {}],
+  ]) {
+    run('pushUndoSnapshot(cloneSnapshot()); redoStack.push(cloneSnapshot()); syncUndoButtons()');
+    assert.equal(get('btn-undo').disabled, false);
+    assert.equal(get('btn-redo').disabled, false);
+    await run(`(async () => {
+      const pending = captureUndo();
+      await api('${tool}', { project_id: 'p', ...${JSON.stringify(args)} });
+      pending();
+    })()`);
+    assert.equal(run('undoStack.length + redoStack.length'), 0, tool);
+    assert.equal(get('btn-undo').disabled, true, tool);
+    assert.equal(get('btn-redo').disabled, true, tool);
+  }
+  run('pushUndoSnapshot(cloneSnapshot()); redoStack.push(cloneSnapshot())');
+  await run("api('audio_import_chunk', { project_id: 'p', done: false })");
+  await run("api('sample_prep', { project_id: 'p' })");
+  await run("api('stem_split', { project_id: 'other' })");
+  await assert.rejects(run("api('stem_split', { project_id: 'p', fail: true })"));
+  assert.equal(run('undoStack.length + redoStack.length'), 2);
+  await run("editRack('t', chain => chain.push({ type: 'eq3' }))");
+  assert.equal(run('undoStack.length'), 2);
+  assert.equal(run('redoStack.length'), 0);
+});
+
+test('reverse overflow uses one slot keyed by reference and hash across scheduler ticks', () => {
+  const engine = new DawAudioEngine();
+  let allocations = 0;
+  const buffer = () => {
+    const data = Float32Array.of(1, 2, 3);
+    return { numberOfChannels: 1, length: data.length, sampleRate: 48000, getChannelData: () => data };
+  };
+  engine.ctx = { createBuffer() { allocations++; return buffer(); } };
+  const cap = 384 * 1024 * 1024;
+  for (const id of ['a', 'b']) {
+    engine.audioBuffers.set(id, { buffer: buffer(), sha256: 'first', bytes: cap / 2, lastUsed: 0 });
+    engine._protectedAudioIds.add(id);
+  }
+  engine._audioCacheBytes = cap;
+  const first = engine._getBufferForClip('a', true);
+  assert.deepEqual([...first.getChannelData(0)], [3, 2, 1]);
+  for (let i = 0; i < 20; i++) assert.equal(engine._getBufferForClip('a', true), first);
+  assert.equal(allocations, 1);
+  engine.audioBuffers.get('a').sha256 = 'second';
+  assert.notEqual(engine._getBufferForClip('a', true), first);
+  engine._getBufferForClip('b', true);
+  engine._getBufferForClip('a', true);
+  assert.equal(allocations, 4);
+  assert.equal(engine._audioCacheBytes, cap);
+  assert.equal(engine.audioBuffers.size, 2);
+  engine.clearAudioBuffers();
+  assert.equal(engine._transientRev, null);
 });
 
 test('failed undo leaves history intact and undoing the first FX sends an empty rack', async () => {

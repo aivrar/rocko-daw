@@ -58,6 +58,40 @@ def _make_track(events: list[tuple[int, bytes]]) -> bytes:
     return b"MTrk" + struct.pack(">I", len(out)) + bytes(out)
 
 
+def clip_note_events(clip: dict, notes: list[dict], *, end_tick: int | None = None):
+    """Yield (note, timeline start, duration) for gates intersecting the clip window."""
+    start = max(0, int(clip.get("start_tick") or 0))
+    offset = max(0, int(clip.get("offset_ticks") or 0))
+    length = int(clip.get("length_ticks") or 0)
+    if length > 0:
+        end_tick = start + length if end_tick is None else min(end_tick, start + length)
+    if end_tick is not None and end_tick <= start:
+        return
+    period = 0
+    if clip.get("loop_enabled") and length > 0:
+        period = int(clip.get("loop_length_ticks") or 0)
+        if period <= 0:
+            bar = PPQ * 4
+            last = max((int(n.get("start_tick", 0)) + max(1, int(n.get("length_ticks", 480)))
+                        for n in notes), default=bar)
+            period = max(bar, ((last + bar - 1) // bar) * bar)
+    for note in notes:
+        onset = start - offset + max(0, int(note.get("start_tick", 0)))
+        duration = max(1, int(note.get("length_ticks", 480)))
+        if period:
+            # Skip inaudible repeats in O(1), retaining gates crossing the left trim.
+            onset += max(0, (start - onset - duration) // period + 1) * period
+        while end_tick is None or onset < end_tick:
+            lo, hi = max(start, onset), onset + duration
+            if end_tick is not None:
+                hi = min(hi, end_tick)
+            if hi > lo:
+                yield note, lo, hi - lo
+            if not period:
+                break
+            onset += period
+
+
 def build(project: dict[str, Any]) -> bytes:
     """Serialize a rocko-daw project dict into Standard MIDI File bytes."""
     bpm = max(20, min(320, int(project.get("bpm") or 120)))
@@ -108,41 +142,14 @@ def build(project: dict[str, Any]) -> bytes:
         max_export_notes = 20_000
         emitted_notes = 0
         for cid, c_notes in notes_by_clip.items():
-            clip = clip_objs[cid]
-            c_start = max(0, int(clip.get("start_tick", 0)))
-            c_len = int(clip.get("length_ticks") or 0)
-            c_end = (c_start + c_len) if c_len > 0 else None
-            loop_on = bool(clip.get("loop_enabled", False)) and c_len > 0
-            if loop_on:
-                raw_lt = clip.get("loop_length_ticks")
-                if raw_lt and int(raw_lt) > 0:
-                    loop_ticks = int(raw_lt)
-                else:
-                    max_n_end = max((int(x.get("start_tick", 0)) + max(1, int(x.get("length_ticks", 480))) for x in c_notes), default=PPQ * 4)
-                    loop_ticks = max(PPQ * 4, ((max_n_end + PPQ * 4 - 1) // (PPQ * 4)) * (PPQ * 4))
-                num_iters = max(1, (c_len + loop_ticks - 1) // loop_ticks)
-            else:
-                loop_ticks = 0
-                num_iters = 1
-            # Guard memory BEFORE expanding extreme tiny-period loops (e.g., 1-tick loop over 48M ticks)!
-            if num_iters * len(c_notes) + emitted_notes > max_export_notes:
-                raise ValueError(f"MIDI loop expansion exceeds {max_export_notes} note export limit")
-            for k in range(num_iters):
-                origin = c_start + k * loop_ticks
-                if c_end is not None and origin >= c_end:
-                    break
-                for n in c_notes:
-                    start = origin + max(0, int(n.get("start_tick", 0)))
-                    if c_end is not None and start >= c_end:
-                        continue
-                    length = max(1, int(n.get("length_ticks", 480)))
-                    if c_end is not None:
-                        length = max(1, min(length, c_end - start))
-                    pitch = max(0, min(127, int(n.get("pitch", 60))))
-                    vel = max(1, min(127, int(n.get("velocity", 90))))
-                    evs.append((start, bytes([0x90 | chan, pitch, vel])))
-                    evs.append((start + length, bytes([0x80 | chan, pitch, 0])))
-                    emitted_notes += 1
+            for n, start, length in clip_note_events(clip_objs[cid], c_notes):
+                if emitted_notes >= max_export_notes:
+                    raise ValueError(f"MIDI loop expansion exceeds {max_export_notes} note export limit")
+                pitch = max(0, min(127, int(n.get("pitch", 60))))
+                vel = max(1, min(127, int(n.get("velocity", 90))))
+                evs.append((start, bytes([0x90 | chan, pitch, vel])))
+                evs.append((start + length, bytes([0x80 | chan, pitch, 0])))
+                emitted_notes += 1
         smf_tracks.append(_make_track(evs))
 
     header = b"MThd" + struct.pack(">IHHH", 6, 1, len(smf_tracks), PPQ)

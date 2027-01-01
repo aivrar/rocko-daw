@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import base64
+from collections import OrderedDict
 from functools import lru_cache
 import hashlib
 import json
@@ -9,8 +10,9 @@ from pathlib import Path
 import re
 import shutil
 import sqlite3
-import subprocess
+from subprocess import DEVNULL, run as _run_preview
 import sys
+from threading import Lock
 import time
 import uuid
 
@@ -342,6 +344,10 @@ def project_edit(con: sqlite3.Connection, a: dict) -> dict:
                     raise DawError("daw.bad_field", "record must be JSON object")
                 rec["id"] = rid
                 if sec == "tracks":
+                    for key, low, high in (("gain", 0, 4), ("pan", -1, 1)):
+                        value = rec.get(key, 0)
+                        if type(value) not in (int, float) or not low <= value <= high:
+                            raise DawError("daw.bad_field", f"Track {key} must be a finite number in {low}..{high}")
                     if "fx_chain" in rec:
                         rec["fx_chain"] = _fx_chain(rec["fx_chain"])
                     else:
@@ -512,7 +518,7 @@ def clip_action(con: sqlite3.Connection, a: dict) -> dict:
             length = clip.get("length_ticks") or 1920
             new_id = "clip-" + uuid.uuid4().hex
             right = {**clip, "id": new_id, "start_tick": start + length}
-            cut = None
+            note_cut = None
             if action == "split":
                 tick = a.get("split_tick")
                 if type(tick) is not int or not start < tick < start + length:
@@ -520,14 +526,24 @@ def clip_action(con: sqlite3.Connection, a: dict) -> dict:
                 cut = tick - start
                 right.update(start_tick=tick, length_ticks=length - cut)
                 clip["length_ticks"] = cut
+                offset = clip.get("offset_ticks") or 0
+                src_cut = offset + cut
                 if clip.get("kind") == "audio" or clip.get("audio_ref_id") or clip.get("relative_path"):
-                    offset = (clip.get("offset_ticks") or 0) + cut
                     if clip.get("loop_enabled") and clip.get("loop_length_ticks"):
-                        offset %= clip["loop_length_ticks"]
-                    right.update(offset_ticks=offset, fade_in_ticks=0)
+                        src_cut %= clip["loop_length_ticks"]
+                    right.update(offset_ticks=src_cut, fade_in_ticks=0)
                     clip["fade_out_ticks"] = 0
-            affected = _copy_or_split_notes(con, pid, clip, right, cut)
-            if cut is not None:
+                    note_cut = cut
+                elif offset and clip.get("loop_enabled") and src_cut <= auto_mod.MAX_TIMELINE_TICK:
+                    # Keep the source pattern intact across repeated sustains. Rotating it
+                    # at a trim would retrigger a crossing gate on every subsequent loop.
+                    right["offset_ticks"] = src_cut
+                else:
+                    # Left notes retain source coordinates. Rebase right notes exactly once.
+                    note_cut = src_cut
+                    right["offset_ticks"] = 0
+            affected = _copy_or_split_notes(con, pid, clip, right, note_cut)
+            if action == "split":
                 _put_record(con, pid, "clips", clip)
             try:
                 _put_record(con, pid, "clips", auto_mod.validate_clip_record(right))
@@ -775,7 +791,9 @@ def overtone_enhance(con: sqlite3.Connection, a: dict, folder: Path) -> dict:
     row, rev = _proj(con, pid)
     proj = {"id": row["id"], "name": row["name"], "bpm": int(row["bpm"]), "revision": rev}
     try:
-        return backends.overtone_enhance(con, proj, a, folder)
+        result = backends.overtone_enhance(con, proj, a, folder)
+        _warm_preview_cache(folder, folder / result["relative_path"], result["sha256"])
+        return result
     except backends.BackendError as exc:
         raise DawError(exc.code, str(exc), **exc.extra) from None
 
@@ -785,7 +803,9 @@ def ace_flash_render(con: sqlite3.Connection, a: dict, folder: Path) -> dict:
     row, rev = _proj(con, pid)
     proj = {"id": row["id"], "name": row["name"], "bpm": int(row["bpm"]), "revision": rev}
     try:
-        return backends.ace_flash_render(con, proj, a, folder)
+        result = backends.ace_flash_render(con, proj, a, folder)
+        _warm_preview_cache(folder, folder / result["relative_path"], result["sha256"])
+        return result
     except backends.BackendError as exc:
         raise DawError(exc.code, str(exc), **exc.extra) from None
 
@@ -805,7 +825,9 @@ def sample_prep(con: sqlite3.Connection, a: dict, folder: Path) -> dict:
     row, rev = _proj(con, pid)
     proj = {"id": row["id"], "name": row["name"], "bpm": int(row["bpm"]), "revision": rev}
     try:
-        return sp.prepare_sample(con, proj, a, folder)
+        result = sp.prepare_sample(con, proj, a, folder)
+        _warm_preview_cache(folder, folder / result["relative_path"], result["sha256"])
+        return result
     except sp.SamplePrepError as exc:
         raise DawError(exc.code, str(exc)) from None
 
@@ -1067,7 +1089,10 @@ def stem_split(con: sqlite3.Connection, a: dict, folder: Path) -> dict:
     row, rev = _proj(con, pid)
     proj = {"id": row["id"], "name": row["name"], "bpm": int(row["bpm"]), "revision": rev}
     try:
-        return sp.split_audio_to_stems(con, proj, a, folder)
+        result = sp.split_audio_to_stems(con, proj, a, folder)
+        for stem in result["stems"]:
+            _warm_preview_cache(folder, folder / stem["relative_path"], stem.pop("sha256"))
+        return result
     except sp.SamplePrepError as exc:
         raise DawError(exc.code, str(exc)) from None
 
@@ -1217,6 +1242,7 @@ def audio_import_chunk(con: sqlite3.Connection, a: dict, folder: Path) -> dict:
         completed.unlink(missing_ok=True)
     except OSError:
         pass  # The upload sweeper retries locked files.
+    _warm_preview_cache(folder, final_p, wav_info["sha256"])
     return res
 
 
@@ -1235,17 +1261,17 @@ def _encode_preview_ogg_opus(path: Path, folder: Path) -> bytes | None:
     if not ffmpeg_bin:
         return None
     try:
-        proc = subprocess.run(
+        proc = _run_preview(
             [
                 ffmpeg_bin, "-hide_banner", "-loglevel", "error",
                 "-i", str(path), "-vn",
                 "-c:a", "libopus", "-b:a", "48k",
                 "-f", "ogg", "-bitexact", "pipe:1",
             ],
-            stdin=subprocess.DEVNULL,
+            stdin=DEVNULL,
             capture_output=True,
             timeout=60,
-            env=backends.runtime_tmp_env(folder)[0],
+            env=backends.runtime_tmp_env(folder, create_dirs=False)[0],
         )
         if proc.returncode == 0 and proc.stdout and len(proc.stdout) < path.stat().st_size:
             return proc.stdout
@@ -1261,32 +1287,57 @@ def _media_digest(path: Path, inode: int, size: int, mtime_ns: int) -> str:
         return hashlib.file_digest(fh, "sha256").hexdigest()
 
 
-def _cached_preview(path: Path, folder: Path) -> Path | None:
+def _warm_preview_cache(folder: Path, wav_path: Path, sha256: str) -> None:
+    """Best-effort atomic publication after a successful audio write."""
+    cache = folder / "data" / "cache" / "previews"
+    target = cache / f"{sha256}.ogg"
+    try:
+        backends._assert_no_symlinks(folder / "data", target, "preview cache")
+        if target.is_file() and target.stat().st_size:
+            return
+        encoded = _encode_preview_ogg_opus(wav_path, folder)
+        if not encoded:
+            return
+        cache.mkdir(parents=True, exist_ok=True)
+        tmp = cache / f".{uuid.uuid4().hex}.tmp"
+        try:
+            tmp.write_bytes(encoded)
+            tmp.replace(target)
+        finally:
+            tmp.unlink(missing_ok=True)
+    except (OSError, backends.BackendError):
+        pass  # The committed WAV remains usable without a disk preview.
+
+
+_PREVIEW_RAM_LIMIT = 16 * 1024 * 1024
+_PREVIEW_RAM_CACHE: OrderedDict[tuple[str, int, int], bytes] = OrderedDict()
+_PREVIEW_RAM_LOCK = Lock()
+
+
+def _cached_preview(path: Path, folder: Path) -> Path | bytes | None:
     stat = path.stat()
     digest = _media_digest(path, stat.st_ino, stat.st_size, stat.st_mtime_ns)
-    cache = folder / "data" / "cache" / "previews"
-    target = cache / f"{digest}.ogg"
+    target = folder / "data" / "cache" / "previews" / f"{digest}.ogg"
     try:
         backends._assert_no_symlinks(folder / "data", target, "preview cache")
         if target.is_file() and target.stat().st_size:
             return target
-        # The host may dispatch overlapping reads in separate Python processes.
-        with backends._backend_lock(folder, f"preview-{digest}"):
-            if target.is_file() and target.stat().st_size:
-                return target
-            encoded = _encode_preview_ogg_opus(path, folder)
-            if not encoded:
-                return None
-            cache.mkdir(parents=True, exist_ok=True)
-            tmp = cache / f".{uuid.uuid4().hex}.tmp"
-            try:
-                tmp.write_bytes(encoded)
-                tmp.replace(target)
-            finally:
-                tmp.unlink(missing_ok=True)
-            return target
     except (OSError, backends.BackendError):
-        return None  # Keep raw reads available on read-only storage.
+        pass
+
+    key = (str(path), stat.st_mtime_ns, stat.st_size)
+    with _PREVIEW_RAM_LOCK:
+        if key in _PREVIEW_RAM_CACHE:
+            _PREVIEW_RAM_CACHE.move_to_end(key)
+            return _PREVIEW_RAM_CACHE[key] or None
+        encoded = _encode_preview_ogg_opus(path, folder) or b""
+        # Keep raw pagination stable for failed or oversized transcodes.
+        if len(encoded) > _PREVIEW_RAM_LIMIT:
+            encoded = b""
+        _PREVIEW_RAM_CACHE[key] = encoded
+        while len(_PREVIEW_RAM_CACHE) > 128 or sum(map(len, _PREVIEW_RAM_CACHE.values())) > _PREVIEW_RAM_LIMIT:
+            _PREVIEW_RAM_CACHE.popitem(last=False)
+        return encoded or None
 
 
 def audio_read(con: sqlite3.Connection, a: dict, folder: Path) -> dict:
@@ -1320,12 +1371,15 @@ def audio_read(con: sqlite3.Connection, a: dict, folder: Path) -> dict:
     cached = _cached_preview(path, folder) if preview else None
     media = cached or path
     encoding = "ogg-opus" if cached else "raw"
-    total = media.stat().st_size
+    total = len(media) if isinstance(media, bytes) else media.stat().st_size
     if off > total:
         raise DawError("daw.bad_offset", f"offset {off} exceeds file size {total}")
-    with media.open("rb") as fh:
-        fh.seek(off)
-        chunk = fh.read(lim)
+    if isinstance(media, bytes):
+        chunk = media[off:off + lim]
+    else:
+        with media.open("rb") as fh:
+            fh.seek(off)
+            chunk = fh.read(lim)
     end = off + len(chunk)
     return {
         "project_id": pid,
@@ -1396,7 +1450,7 @@ def invoke(tool: str, arguments: dict, context: dict) -> dict:
         if tool in WRITES and backends.is_c_drive_path(db_path):
             raise DawError("daw.output_failed", "Writes require an app workspace off the system drive")
         folder = db_path.parent.parent
-        con = db.connect(context["db_path"], tool not in WRITES)
+        con = db.connect(context["db_path"], tool not in WRITES, no_sidecars=tool == "audio_read")
         try:
             if tool in ("pack_list", "pack_set", "pack_update_plan"):
                 res = _packs(tool, a, context, con)

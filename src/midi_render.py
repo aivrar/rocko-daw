@@ -330,61 +330,33 @@ def render_builtin(app_dir: Path, project: dict) -> dict:
         tr = tracks.get(tid)
         if not tr:
             continue
-        c_start = max(0, int(clip.get("start_tick", 0)))
-        c_len = int(clip.get("length_ticks") or 0)
-        c_end = (c_start + c_len) if c_len > 0 else None
-        loop_on = bool(clip.get("loop_enabled", False)) and c_len > 0
-        if loop_on:
-            raw_lt = clip.get("loop_length_ticks")
-            if raw_lt and int(raw_lt) > 0:
-                loop_ticks = int(raw_lt)
-            else:
-                max_ne = max((int(n.get("start_tick", 0)) + max(1, int(n.get("length_ticks", 480))) for n in c_notes), default=1920)
-                loop_ticks = max(1920, ((max_ne + 1919) // 1920) * 1920)
-        else:
-            loop_ticks = 0
         raw_vol = tr.get("gain")
         if raw_vol is None:
             raw_vol = tr.get("volume", 0.85)
         vol = float(raw_vol)
         pan_l, pan_r = pan_map.get(tid, (0.707, 0.707))
         max_builtin_ticks = int(MAX_BUILTIN_SECONDS / max(1e-9, sec_per_tick))
-        eff_end = min(c_end, max_builtin_ticks) if c_end is not None else max_builtin_ticks
-        if loop_on and loop_ticks > 0:
-            max_iters = max(1, min(4096, (max(0, eff_end - c_start) + loop_ticks - 1) // loop_ticks))
-        else:
-            max_iters = 1
-        for k in range(max_iters):
-            origin = c_start + k * loop_ticks
-            if c_end is not None and origin >= c_end:
+        for note, start_tick, len_ticks in midi_io.clip_note_events(clip, c_notes, end_tick=max_builtin_ticks):
+            if len(events) >= 20_000:
                 break
-            if origin * sec_per_tick >= MAX_BUILTIN_SECONDS or len(events) >= 20_000:
-                break
-            for note in c_notes:
-                start_tick = origin + max(0, int(note.get("start_tick", 0)))
-                if c_end is not None and start_tick >= c_end:
-                    continue
-                len_ticks = max(1, int(note.get("length_ticks", 480)))
-                if c_end is not None:
-                    len_ticks = max(1, min(len_ticks, c_end - start_tick))
-                start_s = start_tick * sec_per_tick
-                dur_s = len_ticks * sec_per_tick
-                if start_s >= MAX_BUILTIN_SECONDS:
-                    continue
-                end_s = min(MAX_BUILTIN_SECONDS, start_s + dur_s)
-                max_end_sec = max(max_end_sec, end_s + 0.6)
-                pitch = max(0, min(127, int(note.get("pitch", 60))))
-                vel = max(1, min(127, int(note.get("velocity", 90))))
-                amp = (vel / 127.0) * max(0.0, min(1.5, vol))
-                events.append((
-                    int(start_s * SAMPLE_RATE),
-                    max(1, int(dur_s * SAMPLE_RATE)),
-                    pitch,
-                    amp,
-                    _track_role(tr),
-                    pan_l,
-                    pan_r,
-                ))
+            start_s = start_tick * sec_per_tick
+            dur_s = len_ticks * sec_per_tick
+            if start_s >= MAX_BUILTIN_SECONDS:
+                continue
+            end_s = min(MAX_BUILTIN_SECONDS, start_s + dur_s)
+            max_end_sec = max(max_end_sec, end_s + 0.6)
+            pitch = max(0, min(127, int(note.get("pitch", 60))))
+            vel = max(1, min(127, int(note.get("velocity", 90))))
+            amp = (vel / 127.0) * max(0.0, min(1.5, vol))
+            events.append((
+                int(start_s * SAMPLE_RATE),
+                max(1, int(dur_s * SAMPLE_RATE)),
+                pitch,
+                amp,
+                _track_role(tr),
+                pan_l,
+                pan_r,
+            ))
 
     duration_s = min(MAX_BUILTIN_SECONDS, max(1.0, max_end_sec))
     total_samples = int(duration_s * SAMPLE_RATE)

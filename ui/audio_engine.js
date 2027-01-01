@@ -91,6 +91,7 @@ export class DawAudioEngine {
     this.trackMeta = new Map();
     this.audioBuffers = new Map(); // audio_ref_id -> { sha256, buffer, revBuffer, bytes, lastUsed }
     this._audioCacheBytes = 0;
+    this._transientRev = null;
     this._cacheGen = 0;
     this._protectedAudioIds = new Set();
     this._inFlightLoads = new Map(); // `${gen}:${id}:${sha256}` -> Promise<AudioBuffer>
@@ -495,6 +496,7 @@ export class DawAudioEngine {
   clearAudioBuffers() {
     this._cacheGen += 1;
     this.audioBuffers.clear();
+    this._transientRev = null;
     this._peakCache.clear();
     this._audioCacheBytes = 0;
     this._protectedAudioIds.clear();
@@ -660,14 +662,22 @@ export class DawAudioEngine {
     entry.lastUsed = performance.now();
     if (!reverse) return entry.buffer;
     if (!entry.revBuffer && this.ctx) {
+      const transient = this._transientRev;
+      if (transient?.audioRefId === audioRefId && transient.sha256 === entry.sha256) {
+        return transient.buffer;
+      }
+      const extra = bufferByteSize(entry.buffer);
+      const protectedIds = new Set(this._protectedAudioIds);
+      protectedIds.add(audioRefId);
+      const fits = this._evictAudioCacheIfNeeded(extra, protectedIds);
       const rev = createReversedBuffer(this.ctx, entry.buffer);
-      const extra = bufferByteSize(rev);
-      // Never evict active project samples to cache a reversed variant; return uncached if tight!
-      if (this._evictAudioCacheIfNeeded(extra, this._protectedAudioIds)) {
+      if (fits) {
         entry.revBuffer = rev;
         entry.bytes += extra;
         this._audioCacheBytes += extra;
       } else {
+        // Keep just one overflow variant across scheduler ticks.
+        this._transientRev = { audioRefId, sha256: entry.sha256, buffer: rev };
         return rev;
       }
     }

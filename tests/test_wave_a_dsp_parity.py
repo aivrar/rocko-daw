@@ -105,6 +105,41 @@ class OfflineDSPTests(unittest.TestCase):
         for channel in (0, 1):
             self.assertEqual(actual[channel], expected[channel][3701:])
 
+    def test_filter_q_floor_does_not_change_peaking_eq(self):
+        for kind in ("highpass", "lowpass"):
+            self.assertEqual(fx_dsp._biquad(kind, SR, 1000, 0.1), fx_dsp._biquad(kind, SR, 1000, 0.5))
+            self.assertNotEqual(fx_dsp._biquad(kind, SR, 1000, 1), fx_dsp._biquad(kind, SR, 1000, 0.5))
+        self.assertNotEqual(fx_dsp._biquad("peaking", SR, 1000, 0.3, 5),
+                            fx_dsp._biquad("peaking", SR, 1000, 0.5, 5))
+
+    def test_job_lock_ownership_and_release(self):
+        with patch.object(ar, "CHUNK_SECONDS", 0.05), patch.object(ar, "time") as clock:
+            clock.monotonic.side_effect = count()
+            job = ar.render_arrangement(self.app, self.project, {"max_wall_seconds": 0.2})
+        jid = job["job_id"]
+        jobs = self.app / "data" / "renders" / ".jobs"
+        lock = jobs / f"{jid}.lock"
+        self.assertFalse(lock.exists())
+        artifacts = {p: p.read_bytes() for p in jobs.iterdir()}
+        for cancel in (False, True):
+            options = {"job_id": jid, "cancel": cancel}
+            with self.assertRaises(ar.ArrangementRenderError) as error:
+                ar.render_arrangement(self.app, {**self.project, "id": "other"}, options)
+            self.assertEqual(error.exception.code, "render.job_not_found")
+            with ar._job_lock(jobs, jid):
+                with self.assertRaises(ar.ArrangementRenderError) as error:
+                    ar.render_arrangement(self.app, self.project, options)
+                self.assertEqual(error.exception.code, "render.job_busy")
+                self.assertTrue(lock.exists())
+            self.assertEqual(artifacts, {p: p.read_bytes() for p in jobs.iterdir()})
+        with self.assertRaises(ar.ArrangementRenderError) as error:
+            ar.render_arrangement(self.app, {**self.project, "revision": 2}, {"job_id": jid})
+        self.assertEqual(error.exception.code, "render.revision_changed")
+        self.assertFalse(lock.exists())
+        result = ar.render_arrangement(self.app, self.project, {"job_id": jid, "cancel": True})
+        self.assertTrue(result["cancelled"])
+        self.assertFalse(list(jobs.iterdir()))
+
     def test_job_checkpoint_sha_and_stdlib_parity(self):
         self.project["tracks"][0]["fx_chain"] = rack("eq3", "compressor", "delay", "reverb")
         opts = {"sample_rate": SR, "master_gain": 0.75, "tail_seconds": 0.17}
@@ -121,7 +156,31 @@ class OfflineDSPTests(unittest.TestCase):
                     break
         self.assertTrue(result["done"])
         self.assertGreater(result["chunks_streamed"], 2)
+        self.assertFalse(list((self.app / "data" / "renders" / ".jobs").iterdir()))
         self.assertEqual(result["sha256"], expected["sha256"])
+
+    def test_legacy_levels_and_nonfinite_pcm(self):
+        for raw, expected in (
+            ((math.nan, math.inf, -math.inf), (0.8, 0, 0)),
+            ((20, -10, 50000), (4, -1, 24)),
+            ((1, 12, -50000), (1, 1, -60)),
+            ((-1, 0, 0), (0, 0, 0)),
+        ):
+            hashes = []
+            for gain, pan, db in (raw, expected):
+                self.project["tracks"][0].update(gain=gain, pan=pan)
+                self.project["clips"][0]["gain_db"] = db
+                hashes.append(self.render()[0]["sha256"])
+            self.assertEqual(*hashes)
+        for value in (math.inf, -math.inf, math.nan):
+            self.assertEqual(ar._master_limit(value), 0)
+        self.project["tracks"][0]["gain"] = 1
+        for numpy in (ar._np, None):
+            with patch.object(ar, "_np", numpy), patch.object(ar, "_eval_track_param",
+                    side_effect=lambda lanes, key, tick, default: math.nan if key == "gain_db" else default):
+                result, samples = self.render()
+                self.assertFalse(any(samples))
+                self.assertTrue(math.isfinite(result["peak_dbfs"]) and math.isfinite(result["rms_dbfs"]))
 
     def test_master_gain_knee_and_overload(self):
         for gain in (0, -1):
@@ -211,6 +270,32 @@ class OfflineDSPTests(unittest.TestCase):
               patch.object(ar, "_np", None)):
             actual, _ = self.render(sample_rate=44100)
         self.assertEqual(expected["sha256"], actual["sha256"])
+
+    def test_midi_export_and_builtin_trim_both_edges_and_repeat(self):
+        def to_frames(ticks):
+            return int(ticks * (60 / (120 * 480)) * midi_render.SAMPLE_RATE)
+
+        project = midi_project("synth", 60)
+        clip = project["clips"][0]
+        clip.update(start_tick=120, length_ticks=360, offset_ticks=180)
+        project["notes"] += [
+            {"clip_id": "c", "pitch": 62, "start_tick": 0, "length_ticks": 180},
+            {"clip_id": "c", "pitch": 64, "start_tick": 360, "length_ticks": 240},
+            {"clip_id": "c", "pitch": 65, "start_tick": 540, "length_ticks": 60},
+        ]
+        expected = [(120, 60, 60), (300, 180, 64)]
+        for loop in (False, True):
+            if loop:
+                clip.update(loop_enabled=True, loop_length_ticks=720, offset_ticks=900, length_ticks=1080)
+                expected = [(120, 60, 60), (300, 240, 64), (480, 60, 65), (660, 240, 60),
+                            (660, 180, 62), (1020, 180, 64)]
+            parsed = midi_io.parse(midi_io.build(project))
+            self.assertEqual([(n["start_tick"], n["length_ticks"], n["pitch"]) for n in parsed], expected)
+            with patch.object(midi_render, "_add_melodic_note") as add:
+                midi_render.render_builtin(self.app, project)
+
+            self.assertEqual(sorted(c.args[2:5] for c in add.call_args_list),
+                             sorted((to_frames(t), to_frames(d), p) for t, d, p in expected))
 
     def test_midi_engines_filter_tracks_and_scrub_temp(self):
         project = midi_project("synth", 64)

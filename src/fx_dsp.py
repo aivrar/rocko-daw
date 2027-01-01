@@ -12,7 +12,8 @@ def _biquad(kind, sr, hz, q=math.sqrt(0.5), gain=0.0):
     """Audio EQ Cookbook, normalized to a0=1. Shelves use slope S=1."""
     w = math.tau * min(hz, 0.45 * sr) / sr
     c, s = math.cos(w), math.sin(w)
-    alpha = s / (2 * max(0.01, q))
+    q_floor = 0.5 if kind in ("lowpass", "highpass") else 0.01
+    alpha = s / (2 * max(q_floor, q))
     a = 10 ** (gain / 40)
     if kind in ("lowpass", "highpass"):
         sign = 1 if kind == "lowpass" else -1

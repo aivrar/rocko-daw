@@ -23,6 +23,7 @@ from __future__ import annotations
 
 from array import array
 import bisect
+from contextlib import contextmanager, nullcontext
 from functools import lru_cache, partial
 import hashlib
 import json
@@ -1128,12 +1129,35 @@ _MASTER_KNEE = 10 ** (-1.5 / 20)
 _MASTER_WIDTH = 10 ** (-0.3 / 20) - _MASTER_KNEE
 
 
+def _safe_level(value: Any, low: float, high: float, default: float) -> float:
+    if type(value) not in (int, float) or (isinstance(value, float) and not math.isfinite(value)):
+        return default
+    return float(max(low, min(high, value)))
+
+
 def _master_limit(x: float) -> float:
+    if not math.isfinite(x):
+        return 0.0
     # Unity slope at the knee, asymptotic to the ceiling.
     excess = abs(x) - _MASTER_KNEE
     if excess <= 0:
         return x
     return math.copysign(_MASTER_KNEE + excess / math.sqrt(1 + (excess / _MASTER_WIDTH) ** 2), x)
+
+
+@contextmanager
+def _job_lock(jobs_dir: Path, jid: str):
+    lock = jobs_dir / f"{jid}.lock"
+    try:
+        # Exclusive creation is atomic across host processes, including on Windows.
+        handle = lock.open("xb")
+    except FileExistsError:
+        raise ArrangementRenderError("render.job_busy", "Render job is already in use") from None
+    try:
+        with handle:
+            yield
+    finally:
+        lock.unlink(missing_ok=True)
 
 
 def render_arrangement(
@@ -1146,39 +1170,41 @@ def render_arrangement(
     Supports both single-shot rendering (default) and bounded-time resumable multi-step
     jobs (`max_wall_seconds` + `job_id` + `cancel`) with exact DSP state checkpoints.
     """
+    renders_dir = _prepare_renders_dir(app_dir)
+    jobs_dir = _prepare_jobs_dir(renders_dir)
+    resume = bool(args.get("cancel") or str(args.get("job_id") or "").strip())
+    jid = None
+    if resume:
+        jid = _validate_job_id(args.get("job_id"))
+    elif args.get("max_wall_seconds") is not None:
+        jid = "rjob-" + uuid.uuid4().hex[:12]
+
+    with _job_lock(jobs_dir, jid) if jid else nullcontext():
+        job_meta = None
+        if resume:
+            meta_path = jobs_dir / f"{jid}.meta.json"
+            if meta_path.is_file() and not _is_symlink_or_junction(meta_path):
+                job_meta = json.loads(meta_path.read_text(encoding="utf-8"))
+            pid = str(project["id"])
+            rev = int(project["revision"])
+            if not isinstance(job_meta, dict) or job_meta.get("project_id") != pid:
+                raise ArrangementRenderError("render.job_not_found", f"Render job {jid!r} not found")
+            if args.get("cancel"):
+                _cleanup_job_files(jobs_dir, jid)
+                return {"project_id": pid, "revision": rev, "job_id": jid, "done": False, "cancelled": True}
+            if int(job_meta.get("revision", -1)) != rev:
+                raise ArrangementRenderError(
+                    "render.revision_changed", "Project changed since render job started; restart render",
+                )
+        return _render(app_dir, project, args, jobs_dir, jid, job_meta)
+
+
+def _render(app_dir: Path, project: dict, args: dict, jobs_dir: Path, jid: str | None, job_meta: dict | None) -> dict:
     t_wall_start = time.monotonic()
     pid = str(project["id"])
     rev = int(project["revision"])
     bpm = int(project["bpm"])
-    renders_dir = _prepare_renders_dir(app_dir)
-    jobs_dir = _prepare_jobs_dir(renders_dir)
-
-    # Handle explicit job cancellation
-    if args.get("cancel"):
-        jid = _validate_job_id(args.get("job_id"))
-        _cleanup_job_files(jobs_dir, jid)
-        return {
-            "project_id": pid,
-            "revision": rev,
-            "job_id": jid,
-            "done": False,
-            "cancelled": True,
-        }
-
-    resume_job_id = str(args.get("job_id") or "").strip() or None
-    job_meta: dict[str, Any] | None = None
-    if resume_job_id is not None:
-        resume_job_id = _validate_job_id(resume_job_id)
-        meta_path = jobs_dir / f"{resume_job_id}.meta.json"
-        if not meta_path.is_file():
-            raise ArrangementRenderError("render.job_not_found", f"Render job {resume_job_id!r} not found")
-        job_meta = json.loads(meta_path.read_text(encoding="utf-8"))
-        if job_meta.get("project_id") != pid or int(job_meta.get("revision", -1)) != rev:
-            raise ArrangementRenderError(
-                "render.revision_changed",
-                "Project changed since render job started; restart render",
-            )
-
+    renders_dir = jobs_dir.parent
     max_wall_raw = args.get("max_wall_seconds")
     max_wall_s: float | None = None
     if max_wall_raw is not None:
@@ -1391,7 +1417,7 @@ def render_arrangement(
             offset_f = (int(c.get("offset_ticks") or 0) / ticks_per_sec) * sr
             fade_in_f = int(round((int(c.get("fade_in_ticks") or 0) / ticks_per_sec) * sr))
             fade_out_f = int(round((int(c.get("fade_out_ticks") or 0) / ticks_per_sec) * sr))
-            gain_lin = 10.0 ** (float(c.get("gain_db") or 0.0) / 20.0)
+            gain_lin = 10.0 ** (_safe_level(c.get("gain_db"), -60, 24, 0.0) / 20.0)
             cc_list.append({
                 "start": c_start_f,
                 "end": c_start_f + c_len_f,
@@ -1416,8 +1442,8 @@ def render_arrangement(
         ordered_tids.append(tid)
         track_meta[tid] = {
             "track": t,
-            "base_gain": float(t.get("gain", 0.8)),
-            "base_pan": max(-1.0, min(1.0, float(t.get("pan", 0.0)))),
+            "base_gain": _safe_level(t.get("gain"), 0, 4, 0.8),
+            "base_pan": _safe_level(t.get("pan"), -1, 1, 0.0),
         }
         dsp_states[tid] = _TrackDspState(sr, bpm, t)
 
@@ -1555,6 +1581,7 @@ def render_arrangement(
             raw = _np.empty((n, 2), dtype=_np.float64)
             raw[:, 0] = mix_l[slice_start:slice_end] * master_gain_f
             raw[:, 1] = mix_r[slice_start:slice_end] * master_gain_f
+            raw[~_np.isfinite(raw)] = 0.0
             pre_over = int(_np.sum(_np.abs(raw) > 1.0))
             limited = raw
             hot = _np.abs(raw) > _MASTER_KNEE
@@ -1598,9 +1625,7 @@ def render_arrangement(
         return pcm_arr.tobytes(), c_peak, c_sq, clipped, pre_over
 
     # --- Resumable multi-step job mode vs single-shot streaming mode ---
-    is_job_mode = (max_wall_s is not None) or (job_meta is not None)
-    if is_job_mode:
-        jid = resume_job_id or ("rjob-" + uuid.uuid4().hex[:12])
+    if jid is not None:
         meta_path = jobs_dir / f"{jid}.meta.json"
         part_path = jobs_dir / (f"{jid}.wav.part" if fmt == "wav" else f"{jid}.pcm.part")
         prev_state_name: str | None = None

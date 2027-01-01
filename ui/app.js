@@ -9,7 +9,7 @@ import {
 } from './arrangement.js';
 import { FX_LABELS, defaultParamsFor } from './fx_rack.js';
 import { wireLabs } from './labs.js';
-import { ProPianoRoll, patternTick, STEP_TICKS } from './piano_roll.js';
+import { ProPianoRoll, STEP_TICKS } from './piano_roll.js';
 import {
   MasterScopeVisualizer,
   LedMeterState,
@@ -111,11 +111,18 @@ function cloneSnapshot() {
   };
 }
 
+function clearHistory() {
+  undoStack = [];
+  redoStack = [];
+  syncUndoButtons();
+}
+
 function captureUndo() {
   const pid = currentProject.id;
+  const history = undoStack;
   const snapshot = cloneSnapshot();
   return () => {
-    if (isCurrent(pid)) pushUndoSnapshot(snapshot);
+    if (isCurrent(pid) && history === undoStack) pushUndoSnapshot(snapshot);
   };
 }
 
@@ -159,9 +166,11 @@ function buildDiffEdits(curSnap, targetSnap) {
 }
 
 async function applyBatches(label, edits, pid) {
+  const history = undoStack;
   for (let i = 0; i < edits.length; i += 200) {
     const batch = edits.slice(i, i + 200);
-    if (!await applyProjectEdits(label, () => batch, pid)) return false;
+    if (!await applyProjectEdits(label, () => history === undoStack ? batch : null, pid)) return false;
+    if (history !== undoStack) return false;
   }
   return isCurrent(pid);
 }
@@ -269,6 +278,17 @@ function updateSelectionOled(sel) {
 }
 
 async function api(tool, args = {}, options = {}) {
+  const res = await invokeTool(tool, args, options);
+  // These commits bypass the snapshot queue, including drawer saves and AI tools.
+  if (currentProject?.id === args.project_id && (
+    (tool === 'audio_import_chunk' && args.done) ||
+    (tool === 'sample_prep' && (res?.clip_id || args.place_on_track_id)) ||
+    ['stem_split', 'ace_flash_render', 'overtone_enhance', 'arrangement_apply', 'fx_chain_set'].includes(tool)
+  )) clearHistory();
+  return res;
+}
+
+async function invokeTool(tool, args, options = {}) {
   const raw = await host.invoke(tool, args, options);
   const res =
     raw && typeof raw === 'object' && raw.result && typeof raw.result === 'object' && !Array.isArray(raw.result)
@@ -355,6 +375,14 @@ function rebuildMidiStepIndex() {
   const trackMap = new Map(tracks.map((t) => [t.id, t]));
   const clipMap = new Map(clips.map((c) => [c.id, c]));
   const maxStep = Math.max(1, transportTotalSteps);
+  const implicitPeriods = new Map();
+  for (const n of notes) {
+    const clip = clipMap.get(n.clip_id);
+    if (!clip?.loop_enabled || clip.loop_length_ticks) continue;
+    const end = (Number(n.start_tick) || 0) + (Number(n.length_ticks) || STEP_TICKS);
+    const bars = Math.max(1, Math.ceil(end / TICKS_PER_BAR));
+    implicitPeriods.set(clip.id, Math.max(implicitPeriods.get(clip.id) || 0, bars * TICKS_PER_BAR));
+  }
   const pushStep = (step, ev) => {
     if (step < 0 || step >= maxStep) return;
     let list = midiStepBuckets.get(step);
@@ -372,7 +400,7 @@ function rebuildMidiStepIndex() {
     const cStart = Number(clip.start_tick) || 0;
     const cLen = Number(clip.length_ticks) || 0;
     const cEnd = cLen > 0 ? cStart + cLen : Infinity;
-    const first = patternTick(clip, n);
+    let first = cStart + (Number(n.start_tick) || 0) - (clip.offset_ticks || 0);
     const nLen = Math.max(1, Number(n.length_ticks) || STEP_TICKS);
     const baseEv = {
       trackId: tr.id,
@@ -381,13 +409,15 @@ function rebuildMidiStepIndex() {
       velocity: n.velocity || 90,
       gain: tr.gain ?? 0.8,
     };
-    const period = clip.loop_enabled && cLen > 0 ? clip.loop_length_ticks || cLen : 0;
-    if (first < 0) continue;
-    // Buckets index the callback only. Keep each event's exact timestamp.
-    for (let tick = cStart + first; tick < cEnd && tick < maxStep * STEP_TICKS; tick += period) {
-      pushStep(Math.floor(tick / STEP_TICKS), {
-        ...baseEv, startTick: tick, lengthTicks: Math.min(nLen, cEnd - tick),
-      });
+    const period = clip.loop_enabled && cLen > 0 ? Number(clip.loop_length_ticks) || implicitPeriods.get(clip.id) : 0;
+    // Skip whole repeats before the trim, keeping any sustain that crosses it.
+    if (period) first += Math.max(0, Math.floor((cStart - first - nLen) / period) + 1) * period;
+    for (let tick = first; tick < cEnd && tick < maxStep * STEP_TICKS; tick += period) {
+      const startTick = Math.max(cStart, tick);
+      const lengthTicks = Math.min(cEnd, tick + nLen) - startTick;
+      if (lengthTicks > 0) {
+        pushStep(Math.floor(startTick / STEP_TICKS), { ...baseEv, startTick, lengthTicks });
+      }
       if (!period) break;
     }
   }
@@ -652,8 +682,7 @@ async function readProjectSnapshot(pid, load) {
     selectedClipId = null;
     loopRegion = null;
     currentSelection = null;
-    undoStack = [];
-    redoStack = [];
+    clearHistory();
     armedTrackIds.clear();
     monitorTrackIds.clear();
     trackViews.clear();
@@ -661,7 +690,6 @@ async function readProjectSnapshot(pid, load) {
     engine.setLoopRegion(0, 0);
     engine.setTrackRacks([]);
     engine.clearAudioBuffers();
-    syncUndoButtons();
   }
 
   currentProject = { id: pid, name: metaR.name, bpm: metaR.bpm, revision: metaR.revision };
@@ -778,7 +806,7 @@ function editRack(trackId, edit) {
       if (edit(chain) === false) return;
       if (chain.length > 6) throw new Error('Track already has six inserts.');
       const commit = captureUndo();
-      await api('fx_chain_set', {
+      await invokeTool('fx_chain_set', {
         project_id: pid, track_id: trackId, expected_revision: currentProject.revision, chain,
       });
       if (!isCurrent(pid)) return;
@@ -3084,7 +3112,6 @@ const labs = wireLabs({
   api,
   reload: reloadProject,
   getCursorTick: () => arrangement.cursorTick,
-  captureUndo,
   insertChordEvents: insertChordEventsIntoActiveTrack,
   auditionNotes: (midiNotes) => {
     const activeTrack = tracks.find((t) => t.id === selectedTrackId);

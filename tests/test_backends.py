@@ -265,7 +265,8 @@ class BackendsV04Tests(unittest.TestCase):
         self.assertEqual(enh["source"], "core_pack")
         out_file = self.app / enh["relative_path"]
         self.assertTrue(out_file.is_file())
-        self.assertEqual(out_file.name, "cyber_master_48k.wav")
+        self.assertTrue(out_file.name.startswith("cyber_master_48k-") and out_file.name.endswith(".wav"), out_file.name)
+        self.assertIn(enh["sha256"][:12], out_file.name)
         refs = records(self.ctx, self.pid, "audio_refs")
         self.assertTrue(any(r["id"] == enh["audio_ref_id"] and r["sample_rate"] == 48000 for r in refs))
 

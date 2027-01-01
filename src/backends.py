@@ -327,7 +327,9 @@ def _resolve_shared_hf_home() -> tuple[Path | None, Path | None]:
     return None, None
 
 
-def runtime_tmp_env(app_dir: Path, *, extra_cache_dir: Path | None = None) -> tuple[dict[str, str], Path]:
+def runtime_tmp_env(
+    app_dir: Path, *, extra_cache_dir: Path | None = None, create_dirs: bool = True,
+) -> tuple[dict[str, str], Path]:
     """Return a clean subprocess env with TMP/TEMP/TMPDIR/PIP_CACHE_DIR strictly inside data/runtime/.tmp."""
     rt = _runtime_dir(app_dir)
     tmp_dir = rt / ".tmp"
@@ -336,9 +338,10 @@ def runtime_tmp_env(app_dir: Path, *, extra_cache_dir: Path | None = None) -> tu
     for path in (pip_cache, cache):
         _assert_no_symlinks(app_dir.resolve(), path, "runtime cache")
         _assert_no_symlinks(rt, path, "runtime cache")
-        path.mkdir(parents=True, exist_ok=True)
+        if create_dirs:
+            path.mkdir(parents=True, exist_ok=True)
 
-    shared_hf, shared_torch = _resolve_shared_hf_home()
+    shared_hf, shared_torch = _resolve_shared_hf_home() if create_dirs else (None, None)
 
     def shared_or_local(shared: Path | None, fallback: Path) -> Path:
         if shared is not None:
@@ -359,6 +362,10 @@ def runtime_tmp_env(app_dir: Path, *, extra_cache_dir: Path | None = None) -> tu
         "HF_XET_CACHE": hf_home / "xet",
     }
     env = dict(os.environ)
+    for key in ("PIP_TARGET", "PIP_PREFIX", "PIP_USER", "PIP_ROOT", "PYTHONUSERBASE", "CONDA_PREFIX", "FFREPORT"):
+        env.pop(key, None)
+    # Disable user and machine pip config files as well as any inherited override.
+    env["PIP_CONFIG_FILE"] = os.devnull
     for key, path in paths.items():
         assert_off_c_drive(path, key)
         env[key] = str(path)

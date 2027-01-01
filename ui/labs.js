@@ -21,7 +21,7 @@ function badgeInfo(b) {
   return { cls: 'absent', text: 'NOT INSTALLED' };
 }
 
-export function wireLabs({ getProject, getTrack, api, reload, insertChordEvents, auditionNotes, getCursorTick, captureUndo }) {
+export function wireLabs({ getProject, getTrack, api, reload, insertChordEvents, auditionNotes, getCursorTick }) {
   const $ = (id) => document.getElementById(id);
   let target;
   let chain = [];
@@ -194,7 +194,6 @@ export function wireLabs({ getProject, getTrack, api, reload, insertChordEvents,
       for (let attempt = 0; attempt < 2; attempt++) {
         const project = getProject();
         if (project?.id !== submitted.project_id || target !== submitted) return;
-        const commitUndo = captureUndo?.();
         let result;
         try {
           result = await api('fx_chain_set', {
@@ -207,7 +206,6 @@ export function wireLabs({ getProject, getTrack, api, reload, insertChordEvents,
           continue;
         }
         if (getProject()?.id !== submitted.project_id) return;
-        commitUndo?.();
         await reload(submitted.project_id);
         if (getProject()?.id !== submitted.project_id || target !== submitted) return;
         updateRack(true);
