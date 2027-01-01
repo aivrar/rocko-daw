@@ -4,7 +4,7 @@ import { fileURLToPath } from 'node:url';
 import { spawnSync } from 'node:child_process';
 import { DawAudioEngine } from '../ui/audio_engine.js';
 import { ProPianoRoll, patternTick, STEP_TICKS } from '../ui/piano_roll.js';
-import { ArrangementTimeline } from '../ui/arrangement.js';
+import { ArrangementTimeline, formatRulerTime, formatTimecode, formatDurationCompact } from '../ui/arrangement.js';
 import { MasterScopeVisualizer, drawEqSpectrumOverlay } from '../ui/scope.js';
 import { buildRack, defaultParamsFor } from '../ui/fx_rack.js';
 import * as showcase from '../ui/showcase.js';
@@ -123,7 +123,7 @@ function appHarness(invoke) {
   const stub = class {};
   const app = source('app.js');
   const context = {
-    ...showcase, DawAudioEngine, defaultParamsFor, drawEqSpectrumOverlay,
+    ...showcase, DawAudioEngine, defaultParamsFor, drawEqSpectrumOverlay, formatRulerTime, formatTimecode, formatDurationCompact,
     Option: class { constructor(text, value) { this.text = text; this.value = value; } },
     patternTick, STEP_TICKS, TICKS_PER_BAR: 1920,
     document, window, requestAnimationFrame() {}, connect: () => ({ invoke }),
@@ -1519,4 +1519,50 @@ test('live scheduler plays whole clips and native loops without 40ms slicing or 
   } finally {
     engine.stop();
   }
+});
+
+test('v1.4.0 unambiguous time formatting, 3-hour overview zoom, and drag playhead scrubbing', () => {
+  assert.equal(formatRulerTime(0), '0m 00s');
+  assert.equal(formatRulerTime(600), '10m 00s');
+  assert.equal(formatRulerTime(660), '11m 00s');
+  assert.equal(formatRulerTime(3600), '1h 00m');
+  assert.equal(formatRulerTime(5415), '1h 30m 15s');
+  assert.equal(formatRulerTime(10800), '3h 00m');
+  assert.equal(formatTimecode(600, true), '00:10:00.000');
+
+  const events = {};
+  const canvas = {
+    style: {},
+    getBoundingClientRect: () => ({ left: 0, top: 0, width: 1000, height: 400 }),
+    addEventListener(k, fn) { events[k] = fn; },
+    setPointerCapture() {},
+  };
+  const scrollEl = {
+    clientWidth: 1000, clientHeight: 400, scrollLeft: 0, scrollTop: 0, scrollWidth: 1000,
+    addEventListener() {}, querySelector: () => null,
+  };
+  const scrubbed = [];
+  const sought = [];
+  const tl = new ArrangementTimeline(canvas, scrollEl, {
+    onScrubTick: t => scrubbed.push(t),
+    onSeekTick: t => sought.push(t),
+  });
+  tl.draw = () => {};
+  tl.bpm = 128;
+  tl.totalBars = 5760; // Full 3-hour timeline
+  tl.fitWidth();
+  assert.ok(tl.barWidth < 0.25, `Expected full 3h overview barWidth < 0.25, got ${tl.barWidth}`);
+  assert.ok(tl.getVisibleDurationSec() >= 10000);
+  tl.zoomToSpanSeconds(1800, 0); // 30-minute Act view
+  assert.ok(tl.barWidth > 0.8 && tl.barWidth < 1.3);
+
+  // Drag-scrub playhead across ruler
+  tl.setZoom(10);
+  events.pointerdown({ button: 0, clientX: 100, clientY: 12, shiftKey: false, altKey: false, pointerId: 1 });
+  events.pointermove({ clientX: 350, clientY: 12, altKey: false });
+  events.pointerup({ clientX: 350, clientY: 12 });
+  assert.ok(scrubbed.length >= 2);
+  assert.ok(scrubbed.at(-1) > scrubbed[0]);
+  assert.equal(sought.length, 1);
+  assert.equal(sought[0], scrubbed.at(-1));
 });

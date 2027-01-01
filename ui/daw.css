@@ -657,7 +657,7 @@
 
 .pt-edit-split {
   display: grid;
-  grid-template-columns: 308px 1fr;
+  grid-template-columns: 348px 1fr;
   flex: 1 1 auto;
   min-height: 0;
   overflow: hidden;
@@ -681,12 +681,95 @@
   display: flex;
   align-items: center;
   justify-content: space-between;
+  gap: 4px;
+  height: 34px;
+  flex: 0 0 34px;
+  padding: 0 6px;
+  background: linear-gradient(180deg, #161c2a 0%, #111622 100%);
+  border-bottom: 1px solid var(--seam-mid);
+}
+
+#track-tools {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  width: 100%;
+  min-width: 0;
+}
+
+#track-tools .mini-btn {
+  padding: 0 6px;
+  flex: 0 0 auto;
+}
+
+#track-tools #track-actions {
+  flex: 1 1 64px;
+  min-width: 58px;
+  height: 22px;
+}
+
+/* 34px Quick Section Jump + View Span bar (matches 34px Song Overview Minimap height 1:1!) */
+.pt-nav-strip {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  height: 34px;
+  flex: 0 0 34px;
+  padding: 0 6px;
+  background: #0d121d;
+  border-bottom: 1px solid var(--seam-mid);
+  box-sizing: border-box;
+}
+
+.pt-jump-select {
+  flex: 1 1 auto;
+  min-width: 0;
+  height: 22px;
+  font-size: 9.5px;
+  color: #e2e8f0;
+}
+
+.pt-zoom-readout {
+  flex: 0 0 auto;
+  font: 700 9px/1 var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  color: #67e8f9;
+  padding: 3px 5px;
+  border-radius: 3px;
+  background: #070b13;
+  border: 1px solid rgba(56, 189, 248, 0.28);
+  white-space: nowrap;
+}
+
+/* 34px Song Overview Minimap Bar on Right Timeline Column */
+.pt-minimap-bar {
+  display: flex;
+  align-items: center;
   gap: 6px;
   height: 34px;
   flex: 0 0 34px;
-  padding: 0 8px;
-  background: linear-gradient(180deg, #161c2a 0%, #111622 100%);
+  padding: 2px 8px;
+  background: #0a0e17;
   border-bottom: 1px solid var(--seam-mid);
+  box-sizing: border-box;
+}
+
+.pt-minimap-lbl {
+  font: 700 8.5px/1 var(--font-mono);
+  letter-spacing: 0.08em;
+  color: #64748b;
+  flex: 0 0 auto;
+  user-select: none;
+}
+
+.pt-minimap-canvas {
+  flex: 1 1 auto;
+  width: 100%;
+  height: 28px;
+  display: block;
+  border-radius: 3px;
+  border: 1px solid rgba(56, 189, 248, 0.22);
+  cursor: pointer;
 }
 
 .rack-title {
@@ -780,7 +863,7 @@
 /* Individual Pro Tools Track Header — EXACT 92px height (matches LANE_HEIGHT = 92!) */
 .pt-track-hdr {
   display: grid;
-  grid-template-columns: 4px 124px 16px 82px 1fr;
+  grid-template-columns: 4px 146px 16px 96px 1fr;
   height: 92px;
   box-sizing: border-box;
   border-bottom: 1px solid rgba(255, 255, 255, 0.08);
@@ -1272,8 +1355,8 @@ input[type="range"].hw-slider::-webkit-slider-thumb {
   display: flex;
   flex-direction: column;
   justify-content: space-between;
-  width: 172px;
-  flex: 0 0 172px;
+  width: 196px;
+  flex: 0 0 196px;
   padding: 6px;
   border-radius: 6px;
   border: 1px solid var(--seam-mid);
@@ -1297,7 +1380,7 @@ input[type="range"].hw-slider::-webkit-slider-thumb {
 
 .pt-mix-inserts {
   display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
+  grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 2px;
 }
 

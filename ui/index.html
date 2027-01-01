@@ -65,8 +65,8 @@
               <span id="lcd-pos" class="pt-oled-big">01| 1| 000</span>
             </div>
             <div class="pt-counter-row">
-              <span class="oled-lbl">SUB</span>
-              <span id="lcd-sub" class="pt-oled-sub">00:00.000</span>
+              <span class="oled-lbl">H:M:S</span>
+              <span id="lcd-sub" class="pt-oled-sub">00:00:00.000</span>
             </div>
           </div>
           <div class="pt-counter-sel">
@@ -209,10 +209,18 @@
             </div>
           </div>
 
+          <!-- 34px Quick Navigation Strip (aligns 1:1 with right Song Overview Minimap!) -->
+          <div class="pt-nav-strip">
+            <select id="marker-jump-select" class="pt-view-select pt-jump-select" aria-label="Jump to Act or Section">
+              <option value="">Jump to Act / Section…</option>
+            </select>
+            <span id="zoom-span-readout" class="pt-zoom-readout" title="Currently visible timeline span">View: —</span>
+          </div>
+
           <!-- Exact 90px Ruler Legend Block (aligns 1:1 with canvas 5 rulers!) -->
           <div class="pt-ruler-legends">
-            <div class="pt-rl-row pt-rl-bars"><span>Bars|Beats</span><span class="pt-rl-hint">Shift+Drag = Loop</span></div>
-            <div class="pt-rl-row pt-rl-time"><span>Min:Secs</span><span class="pt-rl-hint">Timecode</span></div>
+            <div class="pt-rl-row pt-rl-bars"><span>Bars|Beats</span><span class="pt-rl-hint">Drag = Scrub · Shift = Loop</span></div>
+            <div class="pt-rl-row pt-rl-time"><span>Time (h·m·s)</span><span class="pt-rl-hint">10m = 10 min</span></div>
             <div class="pt-rl-row pt-rl-tempo"><span>Tempo</span><span class="pt-rl-hint">4/4</span></div>
             <div class="pt-rl-row pt-rl-chords"><span>Chords</span><button id="btn-add-chord-flag" class="pt-rl-btn" type="button" title="Add chord flag at playhead">+ Chord</button></div>
             <div class="pt-rl-row pt-rl-markers"><span>Markers</span><button id="btn-add-marker-flag" class="pt-rl-btn" type="button" title="Add section marker at playhead">+ Mark</button></div>
@@ -259,10 +267,18 @@
                 <option value="delay_wet">Auto: Dub Delay</option>
                 <option value="reverb_wet">Auto: Reverb Wet</option>
               </select>
-              <button id="btn-zoom-out" class="mini-btn" type="button" title="Zoom out">−</button>
-              <button id="btn-zoom-fit" class="mini-btn" type="button" title="Fit timeline">Fit</button>
-              <button id="btn-zoom-in" class="mini-btn" type="button" title="Zoom in up to 960 px/bar">+</button>
+              <button id="btn-zoom-fit" class="mini-btn" type="button" title="Fit entire song overview into view">All</button>
+              <button id="btn-zoom-30m" class="mini-btn" type="button" title="Zoom to 30-minute Act view">30m</button>
+              <button id="btn-zoom-5m" class="mini-btn" type="button" title="Zoom to 5-minute movement view">5m</button>
+              <button id="btn-zoom-1m" class="mini-btn" type="button" title="Zoom to 1-minute phrase view">1m</button>
+              <button id="btn-zoom-out" class="mini-btn" type="button" title="Zoom out (Ctrl+Wheel)">−</button>
+              <button id="btn-zoom-in" class="mini-btn" type="button" title="Zoom in up to 960 px/bar (Ctrl+Wheel)">+</button>
             </div>
+          </div>
+
+          <div class="pt-minimap-bar" title="Full Song Overview · Click to jump · Drag cyan box to pan">
+            <span class="pt-minimap-lbl">OVERVIEW</span>
+            <canvas id="arrange-minimap" class="pt-minimap-canvas" aria-label="Full song overview navigator"></canvas>
           </div>
 
           <div id="arrange-scroll" class="arrange-scroll">

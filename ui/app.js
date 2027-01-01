@@ -6,6 +6,8 @@ import {
   AUTOMATION_META,
   formatBarBeatTick,
   formatTimecode,
+  formatRulerTime,
+  formatDurationCompact,
 } from './arrangement.js';
 import { FX_LABELS, defaultParamsFor } from './fx_rack.js';
 import { wireLabs } from './labs.js';
@@ -540,6 +542,36 @@ function updateClipInspectorBar() {
   }
 }
 
+function syncZoomReadout() {
+  const el = $('zoom-span-readout');
+  if (!el || typeof arrangement?.getVisibleDurationSec !== 'function') return;
+  const visSec = arrangement.getVisibleDurationSec();
+  const totalSec = Math.max(4, Math.ceil(transportTotalSteps / 16)) * ((4 * 60) / Math.max(20, currentProject?.bpm || 128));
+  const shown = Math.min(totalSec, visSec);
+  const fmt = typeof formatDurationCompact === 'function' ? formatDurationCompact : (s) => `${Math.round(s)}s`;
+  el.textContent = shown >= totalSec * 0.96 ? `View: All (${fmt(totalSec)})` : `View: ${fmt(shown)}`;
+}
+
+function syncMarkerJumpSelect() {
+  const sel = $('marker-jump-select');
+  if (!sel) return;
+  const secMarkers = (markers || []).filter((m) => m && m.kind !== 'chord').sort((a, b) => a.tick - b.tick);
+  const prev = sel.value;
+  sel.replaceChildren();
+  const head = document.createElement('option');
+  head.value = '';
+  head.textContent = secMarkers.length ? `Jump to Section (${secMarkers.length})…` : 'Jump to Section…';
+  sel.appendChild(head);
+  const fmt = typeof formatRulerTime === 'function' ? formatRulerTime : (s) => `${Math.round(s)}s`;
+  for (const m of secMarkers) {
+    const opt = document.createElement('option');
+    opt.value = String(m.tick);
+    opt.textContent = `${fmt(ticksToSeconds(m.tick))} · ${m.name}`;
+    sel.appendChild(opt);
+  }
+  if (prev && secMarkers.some((m) => String(m.tick) === prev)) sel.value = prev;
+}
+
 function syncArrangementView() {
   arrangement.setState({
     tracks,
@@ -556,6 +588,8 @@ function syncArrangementView() {
     loopRegion,
   });
   updateClipInspectorBar();
+  syncMarkerJumpSelect();
+  syncZoomReadout();
 }
 
 function renderSampleBankList() {
@@ -806,7 +840,13 @@ async function readProjectSnapshot(pid, load) {
     updateOledCounter(0);
     updateSelectionOled(null);
     requestAnimationFrame(() => {
-      arrangement.fitWidth();
+      const bars = Math.max(4, Math.ceil(transportTotalSteps / 16));
+      if (bars > 256 && typeof arrangement.zoomToSpanSeconds === 'function') {
+        arrangement.zoomToSpanSeconds(300, 0);
+      } else {
+        arrangement.fitWidth();
+      }
+      syncZoomReadout();
     });
   }
 
@@ -1130,7 +1170,9 @@ function renderTracks() {
     idxEl.textContent = String(index + 1).padStart(2, '0');
     const nameEl = document.createElement('span');
     nameEl.className = 'track-name';
-    nameEl.textContent = tr.name;
+    const displayName = String(tr.name || '').replace(/^\d{2}\s*[·:-]\s*/, '');
+    nameEl.textContent = displayName || tr.name;
+    nameEl.title = `${tr.name} · Double-click to rename`;
     wireTrackName(nameEl, tr);
     titleRow.append(idxEl, nameEl);
 
@@ -1402,7 +1444,9 @@ function renderMixConsole() {
 
     const nameEl = document.createElement('div');
     nameEl.className = 'pt-mix-name';
-    nameEl.textContent = `${String(idx + 1).padStart(2, '0')} ${tr.name}`;
+    const cleanMixName = String(tr.name || '').replace(/^\d{2}\s*[·:-]\s*/, '');
+    nameEl.textContent = `${String(idx + 1).padStart(2, '0')} · ${cleanMixName || tr.name}`;
+    nameEl.title = `${tr.name} · Double-click to rename`;
 
     wireTrackName(nameEl, tr);
     const inserts = buildInsertsColumn(tr, 'pt-mix-inserts');
@@ -2567,6 +2611,9 @@ async function openPacksDrawer() {
 // Pro Tools Arrangement Timeline Instance
 // ============================================================================
 const arrangement = new ArrangementTimeline($('arrange-canvas'), $('arrange-scroll'), {
+  minimapCanvas: $('arrange-minimap'),
+  onScrubTick: (tick) => updateOledCounter(tick),
+  onViewChange: () => syncZoomReadout(),
   onSeekTick: (tick) => {
     updateOledCounter(tick);
     if (engine.playing) {
@@ -3601,9 +3648,24 @@ function wireEvents() {
     pianoRoll.draw();
   });
 
-  $('btn-zoom-in')?.addEventListener('click', () => arrangement.setZoom(arrangement.barWidth + Math.max(10, arrangement.barWidth * 0.25)));
-  $('btn-zoom-out')?.addEventListener('click', () => arrangement.setZoom(arrangement.barWidth - Math.max(10, arrangement.barWidth * 0.2)));
+  $('btn-zoom-in')?.addEventListener('click', () => arrangement.setZoom(arrangement.barWidth * 1.45));
+  $('btn-zoom-out')?.addEventListener('click', () => arrangement.setZoom(arrangement.barWidth / 1.45));
   $('btn-zoom-fit')?.addEventListener('click', () => arrangement.fitWidth());
+  $('btn-zoom-30m')?.addEventListener('click', () => arrangement.zoomToSpanSeconds(1800));
+  $('btn-zoom-5m')?.addEventListener('click', () => arrangement.zoomToSpanSeconds(300));
+  $('btn-zoom-1m')?.addEventListener('click', () => arrangement.zoomToSpanSeconds(60));
+  $('marker-jump-select')?.addEventListener('change', (e) => {
+    const raw = e.target.value;
+    if (raw === '') return;
+    const tick = Number(raw);
+    if (!Number.isFinite(tick) || tick < 0) return;
+    arrangement.cursorTick = tick;
+    arrangement.scrollToTick(tick, 0.15);
+    updateOledCounter(tick);
+    if (engine.playing) {
+      startTransport(tick / STEP_TICKS).catch((err) => showBanner(err.message, true));
+    }
+  });
 
   $('btn-add-track')?.addEventListener('click', async () => {
     const targetPid = currentProject?.id;

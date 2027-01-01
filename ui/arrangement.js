@@ -50,10 +50,31 @@ export function formatTimecode(seconds, withMs = false) {
   const m = Math.floor((total % 3600) / 60);
   const s = total % 60;
   const ms = Math.floor((safe - total) * 1000);
-  const base = h > 0
-    ? `${h}:${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`
-    : `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
-  return withMs ? `${base}.${String(ms).padStart(3, '0')}` : base;
+  if (withMs) {
+    return `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}.${String(ms).padStart(3, '0')}`;
+  }
+  return formatRulerTime(safe);
+}
+
+export function formatRulerTime(seconds) {
+  const safe = Math.max(0, Math.round(Number(seconds) || 0));
+  const h = Math.floor(safe / 3600);
+  const m = Math.floor((safe % 3600) / 60);
+  const s = safe % 60;
+  if (h > 0) {
+    return s > 0 ? `${h}h ${String(m).padStart(2, '0')}m ${String(s).padStart(2, '0')}s` : `${h}h ${String(m).padStart(2, '0')}m`;
+  }
+  return `${m}m ${String(s).padStart(2, '0')}s`;
+}
+
+export function formatDurationCompact(seconds) {
+  const safe = Math.max(0, Math.round(Number(seconds) || 0));
+  const h = Math.floor(safe / 3600);
+  const m = Math.floor((safe % 3600) / 60);
+  const s = safe % 60;
+  if (h > 0) return m > 0 ? `${h}h ${String(m).padStart(2, '0')}m` : `${h}h 00m`;
+  if (m > 0) return s > 0 ? `${m}m ${String(s).padStart(2, '0')}s` : `${m}m`;
+  return `${s}s`;
 }
 
 export function formatBarBeatTick(tick) {
@@ -96,9 +117,12 @@ export class ArrangementTimeline {
     this.canvas = canvas;
     this.scrollEl = scrollEl;
     this.spacerEl = scrollEl?.querySelector?.('.arrange-spacer') || null;
+    this.minimapCanvas = callbacks.minimapCanvas || null;
 
     this.onSeekBar = callbacks.onSeekBar || null;
     this.onSeekTick = callbacks.onSeekTick || null;
+    this.onScrubTick = callbacks.onScrubTick || null;
+    this.onViewChange = callbacks.onViewChange || null;
     this.onSelectTrack = callbacks.onSelectTrack || null;
     this.onSelectClip = callbacks.onSelectClip || null;
     this.onOpenMidiClip = callbacks.onOpenMidiClip || null;
@@ -141,16 +165,30 @@ export class ArrangementTimeline {
 
     this._hoverX = -1;
     this._hoverY = -1;
+    this._hoverPlayhead = false;
     this._drag = null;
+    this._minimapDrag = null;
     this._lastClick = { time: 0, clipId: null };
 
     this._bindInput();
+    this._bindMinimap();
+  }
+
+  minBarWidth() {
+    const avail = Math.max(320, (this.scrollEl?.clientWidth || 720) - this.gutterWidth - 16);
+    return Math.max(0.04, Math.min(4, avail / Math.max(4, this.totalBars)));
+  }
+
+  getVisibleDurationSec() {
+    const avail = Math.max(320, (this.scrollEl?.clientWidth || 720) - this.gutterWidth);
+    const visBars = avail / Math.max(0.04, this.barWidth);
+    return visBars * ((4 * 60) / Math.max(20, this.bpm));
   }
 
   _logicalWidth() {
     return Math.max(
       this.scrollEl?.clientWidth || 640,
-      this.gutterWidth + this.totalBars * this.barWidth + 80,
+      Math.ceil(this.gutterWidth + this.totalBars * this.barWidth + 48),
     );
   }
 
@@ -225,19 +263,72 @@ export class ArrangementTimeline {
     }
   }
 
-  setZoom(pxPerBar) {
-    this.barWidth = Math.max(6, Math.min(960, Math.round(pxPerBar)));
+  setZoom(pxPerBar, anchorViewX = null) {
+    const prevBw = this.barWidth;
+    const minBw = this.minBarWidth();
+    const nextBw = Math.max(minBw, Math.min(960, Number(pxPerBar) || minBw));
+    const scrollEl = this.scrollEl;
+    const viewW = scrollEl?.clientWidth || 720;
+    const activeTick = this.playheadStep >= 0 ? this.playheadStep * 120 : this.cursorTick;
+    let anchorX = anchorViewX;
+    let anchorTick = activeTick;
+    if (scrollEl) {
+      if (anchorX === null || !Number.isFinite(anchorX)) {
+        const phViewX = this.gutterWidth + (activeTick / TICKS_PER_BAR) * prevBw - scrollEl.scrollLeft;
+        if (phViewX >= this.gutterWidth && phViewX <= viewW) {
+          anchorX = phViewX;
+          anchorTick = activeTick;
+        } else {
+          anchorX = this.gutterWidth + (viewW - this.gutterWidth) * 0.5;
+          anchorTick = this._logicalXToTick(scrollEl.scrollLeft + anchorX);
+        }
+      } else {
+        anchorTick = this._logicalXToTick(scrollEl.scrollLeft + anchorX);
+      }
+    }
+    this.barWidth = nextBw;
     this._syncSpacer();
+    if (scrollEl && Number.isFinite(anchorX)) {
+      const targetScroll = Math.max(0, this.gutterWidth + (anchorTick / TICKS_PER_BAR) * nextBw - anchorX);
+      scrollEl.scrollLeft = Math.min(Math.max(0, scrollEl.scrollWidth - viewW), targetScroll);
+    }
     this.draw();
+    this.onViewChange?.();
   }
 
   fitWidth() {
-    const avail = Math.max(320, (this.scrollEl?.clientWidth || 720) - this.gutterWidth - 24);
-    const ideal = Math.floor(avail / Math.max(4, this.totalBars));
-    // Clamp so 3-hour sets stay navigable at crisp bar resolution instead of 1px blur
-    this.barWidth = Math.max(10, Math.min(96, ideal));
+    const avail = Math.max(320, (this.scrollEl?.clientWidth || 720) - this.gutterWidth - 16);
+    const ideal = avail / Math.max(4, this.totalBars);
+    this.barWidth = Math.max(0.04, Math.min(96, ideal));
     this._syncSpacer();
+    if (this.scrollEl) this.scrollEl.scrollLeft = 0;
     this.draw();
+    this.onViewChange?.();
+  }
+
+  zoomToSpanSeconds(spanSec, centerTick = null) {
+    const avail = Math.max(320, (this.scrollEl?.clientWidth || 720) - this.gutterWidth - 16);
+    const barSec = (4 * 60) / Math.max(20, this.bpm);
+    const targetBars = Math.max(1, Number(spanSec) / barSec);
+    const bw = Math.max(this.minBarWidth(), Math.min(960, avail / targetBars));
+    const focusTick = centerTick !== null
+      ? centerTick
+      : (this.playheadStep >= 0 ? this.playheadStep * 120 : this.cursorTick);
+    this.barWidth = bw;
+    this._syncSpacer();
+    this.scrollToTick(focusTick, 0.22);
+    this.draw();
+    this.onViewChange?.();
+  }
+
+  scrollToTick(tick, alignFraction = 0.22) {
+    if (!this.scrollEl) return;
+    const viewW = this.scrollEl.clientWidth || 720;
+    const logicalX = this._tickToLogicalX(Math.max(0, tick));
+    const target = Math.max(0, logicalX - this.gutterWidth - (viewW - this.gutterWidth) * alignFraction);
+    this.scrollEl.scrollLeft = Math.min(Math.max(0, this.scrollEl.scrollWidth - viewW), target);
+    this.draw();
+    this.onViewChange?.();
   }
 
   setPlayhead(step) {
@@ -336,18 +427,34 @@ export class ArrangementTimeline {
       return { vx, vy, logicalX: vx + scrollLeft, logicalY: vy + scrollTop };
     };
 
+    this.canvas.addEventListener('wheel', (e) => {
+      if (!e.ctrlKey && !e.altKey) return;
+      e.preventDefault();
+      const rect = this.canvas.getBoundingClientRect();
+      const vx = e.clientX - rect.left;
+      const factor = e.deltaY < 0 ? 1.32 : (1 / 1.32);
+      this.setZoom(this.barWidth * factor, vx);
+    }, { passive: false });
+
     this.canvas.addEventListener('pointermove', (e) => {
       const { vx, vy, logicalX, logicalY } = getCoords(e);
       this._hoverX = vx;
       this._hoverY = vy;
       if (this._drag) {
-        this._handleDragMove(logicalX, logicalY, e);
+        this._handleDragMove(logicalX, logicalY, e, vx);
         this.draw();
         return;
       }
+      const activeTick = this.playheadStep >= 0 ? this.playheadStep * 120 : this.cursorTick;
+      const phX = this.gutterWidth + (activeTick / TICKS_PER_BAR) * this.barWidth - (this.scrollEl?.scrollLeft || 0);
+      const nearPh = vy < 54 && Math.abs(vx - phX) <= 18;
+      if (nearPh !== this._hoverPlayhead) {
+        this._hoverPlayhead = nearPh;
+        this.draw();
+      }
       // Update cursor affordance cleanly
       if (vy < this.rulerHeight) {
-        this.canvas.style.cursor = vy >= 54 ? 'pointer' : 'ew-resize';
+        this.canvas.style.cursor = nearPh ? 'grab' : (vy >= 54 ? 'pointer' : 'ew-resize');
       } else {
         const hit = this._hitTestClip(logicalX, logicalY);
         const tool = this.activeTool === 'smart' ? this._resolveSmartSubtool(hit) : this.activeTool;
@@ -371,6 +478,10 @@ export class ArrangementTimeline {
     this.canvas.addEventListener('pointerleave', () => {
       this._hoverX = -1;
       this._hoverY = -1;
+      if (this._hoverPlayhead) {
+        this._hoverPlayhead = false;
+        this.draw();
+      }
       if (this.activeTool === 'split') this.draw();
     });
 
@@ -381,9 +492,15 @@ export class ArrangementTimeline {
       // 1. Stacked Rulers interaction
       if (vy < this.rulerHeight && vx >= this.gutterWidth) {
         const rawTick = this._logicalXToTick(logicalX);
-        const snapped = this._snapTick(rawTick, e.shiftKey ? false : true);
+        const maxTick = this.totalBars * TICKS_PER_BAR;
+        const clampedRaw = Math.max(0, Math.min(maxTick, rawTick));
+        const snapped = Math.min(maxTick, this._snapTick(clampedRaw, e.shiftKey ? false : true));
+        const activeTick = this.playheadStep >= 0 ? this.playheadStep * 120 : this.cursorTick;
+        const phX = this.gutterWidth + (activeTick / TICKS_PER_BAR) * this.barWidth - (this.scrollEl?.scrollLeft || 0);
+        const grabbedPlayhead = vy < 54 && Math.abs(vx - phX) <= 18;
+
         // Chords lane (54..72) or Markers lane (72..90)
-        if (vy >= 54) {
+        if (vy >= 54 && !grabbedPlayhead) {
           const isChordLane = vy < 72;
           // Check click on existing marker first
           const hitM = this.markers.find((m) => {
@@ -404,15 +521,19 @@ export class ArrangementTimeline {
             return;
           }
         }
-        // Bars|Beats or Min:Secs ruler: Shift+drag sets Loop Brace, click seeks playhead!
-        if (e.shiftKey) {
+        // Shift+drag sets Loop Brace
+        if (e.shiftKey && !grabbedPlayhead) {
           this._drag = { kind: 'loop', anchorTick: snapped, curTick: snapped };
           this.canvas.setPointerCapture?.(e.pointerId);
           return;
         }
-        this.cursorTick = snapped;
-        if (this.onSeekTick) this.onSeekTick(snapped);
-        else this.onSeekBar?.(Math.floor(snapped / TICKS_PER_BAR));
+        // Direct click or drag anywhere in Bars|Beats / Time ruler scrubs the playhead smoothly!
+        const scrubTick = e.altKey ? Math.round(clampedRaw) : (this.barWidth < 4 ? Math.round(clampedRaw / TICKS_PER_BAR) * TICKS_PER_BAR : snapped);
+        this.cursorTick = Math.max(0, Math.min(maxTick, scrubTick));
+        this._drag = { kind: 'scrub', startTick: this.cursorTick, moved: false };
+        this.canvas.style.cursor = 'grabbing';
+        this.canvas.setPointerCapture?.(e.pointerId);
+        this.onScrubTick?.(this.cursorTick);
         this.draw();
         return;
       }
@@ -575,7 +696,11 @@ export class ArrangementTimeline {
       if (!this._drag) return;
       const d = this._drag;
       this._drag = null;
-      if (d.kind === 'loop') {
+      this.canvas.style.cursor = 'default';
+      if (d.kind === 'scrub') {
+        if (this.onSeekTick) this.onSeekTick(this.cursorTick);
+        else this.onSeekBar?.(Math.floor(this.cursorTick / TICKS_PER_BAR));
+      } else if (d.kind === 'loop') {
         const s = Math.min(d.anchorTick, d.curTick);
         const e = Math.max(d.anchorTick, d.curTick);
         this.loopRegion = e > s + 240 ? { startTick: s, endTick: e } : null;
@@ -613,9 +738,88 @@ export class ArrangementTimeline {
     this.canvas.addEventListener('pointercancel', finishDrag);
   }
 
-  _handleDragMove(logicalX, logicalY) {
+  _bindMinimap() {
+    const mm = this.minimapCanvas;
+    if (!mm) return;
+    const seekFromClientX = (clientX, mode = 'jump') => {
+      const rect = mm.getBoundingClientRect();
+      const w = Math.max(1, rect.width);
+      const frac = Math.max(0, Math.min(1, (clientX - rect.left) / w));
+      const totalTicks = this.totalBars * TICKS_PER_BAR;
+      if (mode === 'pan' && this._minimapDrag && this.scrollEl) {
+        const viewW = this.scrollEl.clientWidth || 720;
+        const maxScroll = Math.max(0, this.scrollEl.scrollWidth - viewW);
+        const targetStartFrac = Math.max(0, Math.min(1, frac - this._minimapDrag.offsetFrac));
+        this.scrollEl.scrollLeft = Math.min(maxScroll, targetStartFrac * this.scrollEl.scrollWidth);
+        this.draw();
+        return;
+      }
+      const tick = Math.round((frac * totalTicks) / TICKS_PER_BAR) * TICKS_PER_BAR;
+      this.cursorTick = Math.max(0, Math.min(totalTicks, tick));
+      this.scrollToTick(this.cursorTick, 0.25);
+      this.onScrubTick?.(this.cursorTick);
+    };
+
+    mm.addEventListener('pointerdown', (e) => {
+      if (e.button !== 0) return;
+      const rect = mm.getBoundingClientRect();
+      const w = Math.max(1, rect.width);
+      const frac = Math.max(0, Math.min(1, (e.clientX - rect.left) / w));
+      const scrollEl = this.scrollEl;
+      const totalW = Math.max(1, scrollEl?.scrollWidth || 1);
+      const viewW = scrollEl?.clientWidth || 720;
+      const v0 = (scrollEl?.scrollLeft || 0) / totalW;
+      const v1 = Math.min(1, v0 + viewW / totalW);
+      if (frac >= v0 && frac <= v1 && (v1 - v0) < 0.96) {
+        this._minimapDrag = { mode: 'pan', offsetFrac: frac - v0 };
+      } else {
+        this._minimapDrag = { mode: 'jump', offsetFrac: 0 };
+        seekFromClientX(e.clientX, 'jump');
+      }
+      mm.setPointerCapture?.(e.pointerId);
+    });
+    mm.addEventListener('pointermove', (e) => {
+      if (!this._minimapDrag) return;
+      seekFromClientX(e.clientX, this._minimapDrag.mode);
+    });
+    const endMm = () => {
+      if (!this._minimapDrag) return;
+      const mode = this._minimapDrag.mode;
+      this._minimapDrag = null;
+      if (mode === 'jump') {
+        if (this.onSeekTick) this.onSeekTick(this.cursorTick);
+        else this.onSeekBar?.(Math.floor(this.cursorTick / TICKS_PER_BAR));
+      }
+    };
+    mm.addEventListener('pointerup', endMm);
+    mm.addEventListener('pointercancel', endMm);
+  }
+
+  _handleDragMove(logicalX, logicalY, e = null, vx = null) {
     const d = this._drag;
     if (!d) return;
+    if (d.kind === 'scrub') {
+      if (this.scrollEl && Number.isFinite(vx)) {
+        const vw = this.scrollEl.clientWidth || 720;
+        const maxScroll = Math.max(0, this.scrollEl.scrollWidth - vw);
+        if (vx < this.gutterWidth + 32 && this.scrollEl.scrollLeft > 0) {
+          this.scrollEl.scrollLeft = Math.max(0, this.scrollEl.scrollLeft - 24);
+          logicalX = vx + this.scrollEl.scrollLeft;
+        } else if (vx > vw - 32 && this.scrollEl.scrollLeft < maxScroll) {
+          this.scrollEl.scrollLeft = Math.min(maxScroll, this.scrollEl.scrollLeft + 24);
+          logicalX = vx + this.scrollEl.scrollLeft;
+        }
+      }
+      const maxTick = this.totalBars * TICKS_PER_BAR;
+      const raw = Math.max(0, Math.min(maxTick, this._logicalXToTick(logicalX)));
+      const nextTick = e?.altKey
+        ? Math.round(raw)
+        : (this.barWidth < 4 ? Math.round(raw / TICKS_PER_BAR) * TICKS_PER_BAR : this._snapTick(raw, false));
+      this.cursorTick = Math.max(0, Math.min(maxTick, nextTick));
+      d.moved = true;
+      this.onScrubTick?.(this.cursorTick);
+      return;
+    }
     const rawTick = this._logicalXToTick(logicalX);
     if (d.kind === 'loop') {
       d.curTick = this._snapTick(rawTick, true);
@@ -766,13 +970,14 @@ export class ArrangementTimeline {
       ctx.fillRect(gx, vy + this.laneHeight - 1, cssW - gx, 1);
     }
 
-    // Vertical bar & beat gridlines
-    const barStep = this.barWidth < 14 ? 8 : (this.barWidth < 26 ? 4 : 1);
+    // Adaptive vertical bar & beat gridlines (works cleanly from 3h overview to 960 px/bar!)
+    const BAR_STEPS = [1, 2, 4, 8, 16, 32, 64, 128, 240, 480, 960];
+    const barStep = BAR_STEPS.find((s) => s * this.barWidth >= 68) || 960;
     const drawBeats = this.barWidth >= 48;
     for (let b = Math.floor(firstVisBar / barStep) * barStep; b <= lastVisBar; b += barStep) {
       const vx = Math.round(gx + b * this.barWidth - scrollLeft) + 0.5;
       if (vx < gx - 2 || vx > cssW + 2) continue;
-      const isPhrase = b % 8 === 0;
+      const isPhrase = b % Math.max(8, barStep * 2) === 0;
       ctx.strokeStyle = isPhrase ? 'rgba(255,255,255,0.11)' : 'rgba(255,255,255,0.045)';
       ctx.lineWidth = 1;
       ctx.beginPath();
@@ -834,7 +1039,7 @@ export class ArrangementTimeline {
       const color = tr.color || '#38bdf8';
       const vy = this.rulerHeight + laneIdx * this.laneHeight - scrollTop;
       const rx = gx + (cs / TICKS_PER_BAR) * this.barWidth - scrollLeft;
-      const rw = Math.max(6, (cl / TICKS_PER_BAR) * this.barWidth);
+      const rw = Math.max(this.barWidth < 4 ? 2 : 6, (cl / TICKS_PER_BAR) * this.barWidth);
       const cx0 = Math.max(gx, rx);
       const cx1 = Math.min(cssW, rx + rw);
       const cwVis = cx1 - cx0;
@@ -842,7 +1047,7 @@ export class ArrangementTimeline {
 
       const topY = vy + 3;
       const clipH = this.laneHeight - 6;
-      const hdrH = 15;
+      const hdrH = cwVis < 10 ? 4 : 15;
       const bodyY = topY + hdrH;
       const bodyH = clipH - hdrH;
       if (clip.audio_ref_id) {
@@ -852,18 +1057,21 @@ export class ArrangementTimeline {
       const isSelected = clip.id === this.selectedClipId;
       const isMuted = Boolean(clip.muted || tr.mute);
 
-      // Region body fill (Pro Tools light-tinted region card on dark studio lane!)
-      ctx.fillStyle = isMuted ? 'rgba(100,116,139,0.14)' : hexToRgba(color, isSelected ? 0.28 : 0.19);
+      // Region body fill (richer saturation in overview zoom so staggered blocks read clearly!)
+      const overviewMode = this.barWidth < 3;
+      ctx.fillStyle = isMuted ? 'rgba(100,116,139,0.14)' : hexToRgba(color, isSelected ? 0.36 : (overviewMode ? 0.34 : 0.20));
       ctx.fillRect(cx0, topY, cwVis, clipH);
 
       // Region title bar
-      ctx.fillStyle = isMuted ? 'rgba(100,116,139,0.34)' : hexToRgba(color, isSelected ? 0.85 : 0.62);
+      ctx.fillStyle = isMuted ? 'rgba(100,116,139,0.34)' : hexToRgba(color, isSelected ? 0.90 : 0.68);
       ctx.fillRect(cx0, topY, cwVis, hdrH);
 
-      // Crisp border
-      ctx.strokeStyle = isSelected ? '#f8fafc' : hexToRgba(color, 0.72);
-      ctx.lineWidth = isSelected ? 1.5 : 1;
-      ctx.strokeRect(cx0 + 0.5, topY + 0.5, cwVis - 1, clipH - 1);
+      // Crisp border (skip when ultra-narrow overview sliver to prevent visual mush)
+      if (cwVis >= 6 || isSelected) {
+        ctx.strokeStyle = isSelected ? '#f8fafc' : hexToRgba(color, 0.72);
+        ctx.lineWidth = isSelected ? 1.5 : 1;
+        ctx.strokeRect(cx0 + 0.5, topY + 0.5, cwVis - 1, clipH - 1);
+      }
 
       // Region title text
       if (cwVis > 28) {
@@ -1171,47 +1379,74 @@ export class ArrangementTimeline {
       }
     }
 
-    // Bars|Beats & Min:Secs labels
-    const labelStep = this.barWidth < 14 ? 8 : (this.barWidth < 28 ? 4 : (this.barWidth < 46 ? 2 : 1));
+    const textW = (txt) => (typeof ctx.measureText === 'function' ? ctx.measureText(txt).width : String(txt).length * 6.2);
+    // Adaptive Bars|Beats & unambiguous Time (h·m·s) labels with zero overlap at ANY zoom!
+    const LABEL_STEPS = [1, 2, 4, 8, 16, 32, 64, 128, 240, 480, 960, 1920];
+    const labelStep = LABEL_STEPS.find((s) => s * this.barWidth >= 82) || 1920;
     ctx.font = '600 10px ui-monospace, SFMono-Regular, Menlo, monospace';
+    let lastLabelRight = gx - 4;
     for (let b = Math.floor(firstVisBar / labelStep) * labelStep; b <= lastVisBar; b += labelStep) {
       const vx = gx + b * this.barWidth - scrollLeft;
       if (vx < gx - 4 || vx > cssW + 4) continue;
-      ctx.fillStyle = 'rgba(255,255,255,0.22)';
+      ctx.fillStyle = 'rgba(255,255,255,0.26)';
       ctx.fillRect(Math.round(vx), 13, 1, 8);
-      ctx.fillStyle = '#dbe4f3';
-      ctx.fillText(String(b + 1), vx + 4, 15);
-
-      ctx.fillStyle = 'rgba(255,255,255,0.16)';
+      ctx.fillStyle = 'rgba(255,255,255,0.18)';
       ctx.fillRect(Math.round(vx), 33, 1, 6);
-      ctx.fillStyle = '#8b9ab6';
-      ctx.fillText(formatTimecode(b * barSec), vx + 4, 34);
+      if (vx < lastLabelRight + 6) continue;
+      const barTxt = `Bar ${b + 1}`;
+      const timeTxt = formatRulerTime(b * barSec);
+      const colW = Math.max(textW(barTxt), textW(timeTxt));
+      ctx.fillStyle = '#dbe4f3';
+      ctx.fillText(barTxt, vx + 4, 15);
+      ctx.fillStyle = '#93c5fd';
+      ctx.fillText(timeTxt, vx + 4, 34);
+      lastLabelRight = vx + 4 + colW;
     }
 
-    // Tempo label
+    // Tempo + Total Session Length readout
     ctx.font = '500 9.5px ui-monospace, SFMono-Regular, Menlo, monospace';
     ctx.fillStyle = '#94a3b8';
-    ctx.fillText(`Manual Tempo: ♩${this.bpm}`, gx + 8, 50);
+    const totalDurStr = formatRulerTime(this.totalBars * barSec);
+    ctx.fillText(`Manual Tempo: ♩${this.bpm} BPM  ·  Length: ${totalDurStr} (${this.totalBars} bars)`, gx + 8, 50);
 
-    // Chords & Markers flags
+    // Chords & Markers flags with collision culling so labels NEVER pile up!
     const chordMarkers = this.markers.filter((m) => m.kind === 'chord').sort((a, b) => a.tick - b.tick);
     const secMarkers = this.markers.filter((m) => m.kind !== 'chord').sort((a, b) => a.tick - b.tick);
 
     ctx.font = '700 9.5px ui-monospace, SFMono-Regular, Menlo, monospace';
+    let lastChordRight = gx - 10;
     for (const cm of chordMarkers) {
       const mx = gx + (cm.tick / TICKS_PER_BAR) * this.barWidth - scrollLeft;
       if (mx < gx - 50 || mx > cssW + 20) continue;
-      ctx.fillStyle = 'rgba(132, 204, 22, 0.25)';
-      ctx.fillRect(mx, 55, Math.max(32, cm.name.length * 7 + 10), 15);
+      const boxW = Math.max(32, textW(cm.name) + 10);
+      if (mx < lastChordRight + 4) continue;
+      ctx.fillStyle = 'rgba(132, 204, 22, 0.26)';
+      ctx.fillRect(mx, 55, boxW, 15);
       ctx.fillStyle = '#bef264';
       ctx.fillText(cm.name, mx + 5, 66);
+      lastChordRight = mx + boxW;
     }
 
-    for (const sm of secMarkers) {
+    // Prioritize ACT markers when zoomed out so major chapters always show cleanly!
+    const overviewMarkers = this.barWidth < 3
+      ? secMarkers.filter((m) => /^ACT\b/i.test(m.name || ''))
+      : secMarkers;
+    const drawMarkers = overviewMarkers.length ? overviewMarkers : secMarkers;
+    let lastMarkerRight = gx - 10;
+    ctx.font = '600 9.5px ui-sans-serif, system-ui, sans-serif';
+    for (const sm of drawMarkers) {
       const mx = gx + (sm.tick / TICKS_PER_BAR) * this.barWidth - scrollLeft;
       if (mx < gx - 60 || mx > cssW + 20) continue;
-      const mc = sm.color || '#f59e0b';
-      // Pro Tools diamond flag!
+      const mc = /^ACT\b/i.test(sm.name || '') ? '#38bdf8' : (sm.color || '#f59e0b');
+      // Subtle vertical marker hairline through lanes
+      ctx.strokeStyle = hexToRgba(mc, /^ACT\b/i.test(sm.name || '') ? 0.36 : 0.18);
+      ctx.lineWidth = /^ACT\b/i.test(sm.name || '') ? 1.2 : 1;
+      ctx.beginPath();
+      ctx.moveTo(Math.round(mx) + 0.5, this.rulerHeight);
+      ctx.lineTo(Math.round(mx) + 0.5, cssH);
+      ctx.stroke();
+
+      if (mx < lastMarkerRight + 10) continue;
       ctx.fillStyle = mc;
       ctx.beginPath();
       ctx.moveTo(mx, 75);
@@ -1220,16 +1455,9 @@ export class ArrangementTimeline {
       ctx.lineTo(mx - 5, 80);
       ctx.closePath();
       ctx.fill();
-      ctx.font = '600 9.5px ui-sans-serif, system-ui, sans-serif';
-      ctx.fillStyle = '#e2e8f0';
+      ctx.fillStyle = /^ACT\b/i.test(sm.name || '') ? '#f8fafc' : '#e2e8f0';
       ctx.fillText(sm.name, mx + 8, 84);
-      // Subtle vertical marker hairline through lanes
-      ctx.strokeStyle = hexToRgba(mc, 0.20);
-      ctx.lineWidth = 1;
-      ctx.beginPath();
-      ctx.moveTo(Math.round(mx) + 0.5, this.rulerHeight);
-      ctx.lineTo(Math.round(mx) + 0.5, cssH);
-      ctx.stroke();
+      lastMarkerRight = mx + 8 + textW(sm.name);
     }
 
     // 7. Embedded Gutter (only when used standalone without external HTML Track Headers)
@@ -1241,7 +1469,7 @@ export class ArrangementTimeline {
       ctx.font = '700 9px ui-monospace, SFMono-Regular, Menlo, monospace';
       ctx.fillStyle = '#94a3b8';
       ctx.fillText('BARS|BEATS', 8, 15);
-      ctx.fillText('MIN:SECS', 8, 34);
+      ctx.fillText('TIME (H:M:S)', 8, 34);
       ctx.fillText('TEMPO', 8, 50);
       ctx.fillText('CHORDS', 8, 66);
       ctx.fillText('MARKERS', 8, 84);
@@ -1260,28 +1488,158 @@ export class ArrangementTimeline {
       ctx.fillRect(gx - 1, 0, 1, cssH);
     }
 
-    // 8. Playhead / Cursor Line + Pro Tools Red Downward Pointer in Ruler
-    const activeTick = this.playheadStep >= 0 ? this.playheadStep * 120 : this.cursorTick;
+    // 8. Large, Tactile Playhead Scrub Handle + Live Scrub HUD Pill
+    const activeTick = this._drag?.kind === 'scrub'
+      ? this.cursorTick
+      : (this.playheadStep >= 0 ? this.playheadStep * 120 : this.cursorTick);
     const phX = gx + (activeTick / TICKS_PER_BAR) * this.barWidth - scrollLeft;
-    if (phX >= gx && phX <= cssW) {
+    if (phX >= gx - 12 && phX <= cssW + 12) {
       const isPlaying = this.playheadStep >= 0;
-      const phColor = isPlaying ? '#22d3ee' : '#f43f5e';
+      const isScrubbing = this._drag?.kind === 'scrub';
+      const phColor = isScrubbing ? '#38bdf8' : (isPlaying ? '#22d3ee' : '#f43f5e');
+      const halfW = (this._hoverPlayhead || isScrubbing) ? 10 : 9;
+
+      // Subtle glow behind grab handle on hover/scrub
+      if (this._hoverPlayhead || isScrubbing) {
+        ctx.fillStyle = hexToRgba(phColor, 0.28);
+        ctx.fillRect(phX - halfW - 3, 0, (halfW + 3) * 2, 23);
+      }
+
+      // Wide studio pentagon scrub cap (18-20px wide, easy to grab!)
       ctx.fillStyle = phColor;
       ctx.beginPath();
-      ctx.moveTo(phX - 6, 2);
-      ctx.lineTo(phX + 6, 2);
-      ctx.lineTo(phX + 6, 11);
-      ctx.lineTo(phX, 19);
-      ctx.lineTo(phX - 6, 11);
+      ctx.moveTo(phX - halfW, 1);
+      ctx.lineTo(phX + halfW, 1);
+      ctx.lineTo(phX + halfW, 13);
+      ctx.lineTo(phX, 22);
+      ctx.lineTo(phX - halfW, 13);
       ctx.closePath();
       ctx.fill();
+      ctx.strokeStyle = '#070a10';
+      ctx.lineWidth = 1;
+      ctx.stroke();
 
+      // Tactile 3-bar grip ridges inside scrub cap
+      ctx.fillStyle = 'rgba(7, 10, 16, 0.55)';
+      for (const dx of [-3, 0, 3]) {
+        ctx.fillRect(Math.round(phX + dx) - 0.5, 4, 1, 7);
+      }
+
+      // Crisp vertical playhead needle
       ctx.strokeStyle = phColor;
-      ctx.lineWidth = isPlaying ? 1.8 : 1.3;
+      ctx.lineWidth = (isPlaying || isScrubbing) ? 2 : 1.5;
       ctx.beginPath();
-      ctx.moveTo(Math.round(phX) + 0.5, 19);
+      ctx.moveTo(Math.round(phX) + 0.5, 22);
       ctx.lineTo(Math.round(phX) + 0.5, cssH);
       ctx.stroke();
+
+      // Live Scrub HUD Pill while dragging the playhead!
+      if (isScrubbing) {
+        const curBar = Math.floor(activeTick / TICKS_PER_BAR) + 1;
+        const curSec = (activeTick / TICKS_PER_BAR) * barSec;
+        const curSecM = [...secMarkers].reverse().find((m) => m.tick <= activeTick);
+        const hud = `Bar ${curBar} · ${formatRulerTime(curSec)}${curSecM ? ` · ${curSecM.name}` : ''}`;
+        ctx.font = '700 10.5px ui-monospace, SFMono-Regular, Menlo, monospace';
+        const hudW = textW(hud) + 14;
+        const hudX = Math.max(gx + 6, Math.min(cssW - hudW - 6, phX + 14));
+        ctx.fillStyle = 'rgba(7, 12, 22, 0.94)';
+        ctx.fillRect(hudX, 24, hudW, 20);
+        ctx.strokeStyle = '#38bdf8';
+        ctx.lineWidth = 1;
+        ctx.strokeRect(hudX + 0.5, 24.5, hudW - 1, 19);
+        ctx.fillStyle = '#e0f2fe';
+        ctx.fillText(hud, hudX + 7, 37);
+      }
     }
+
+    this.drawMinimap();
+  }
+
+  drawMinimap() {
+    const mm = this.minimapCanvas;
+    if (!mm) return;
+    const rect = mm.getBoundingClientRect?.();
+    const cssW = Math.max(180, Math.round(rect?.width || 600));
+    const cssH = Math.max(24, Math.round(rect?.height || 30));
+    const dpr = Math.max(1, Math.min(2, window.devicePixelRatio || 1));
+    if (mm.width !== Math.round(cssW * dpr) || mm.height !== Math.round(cssH * dpr)) {
+      mm.width = Math.round(cssW * dpr);
+      mm.height = Math.round(cssH * dpr);
+    }
+    const ctx = mm.getContext?.('2d');
+    if (!ctx) return;
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+
+    // Dark recessed overview track
+    ctx.fillStyle = '#080c14';
+    ctx.fillRect(0, 0, cssW, cssH);
+
+    const totalTicks = Math.max(TICKS_PER_BAR, this.totalBars * TICKS_PER_BAR);
+    const barSec = (4 * 60) / Math.max(20, this.bpm);
+    const totalSec = this.totalBars * barSec;
+
+    // Subtle alternating Act bands
+    const actMarkers = this.markers.filter((m) => m.kind !== 'chord' && /^ACT\b/i.test(m.name || '')).sort((a, b) => a.tick - b.tick);
+    for (let i = 0; i < actMarkers.length; i += 1) {
+      const x0 = (actMarkers[i].tick / totalTicks) * cssW;
+      const x1 = i + 1 < actMarkers.length ? (actMarkers[i + 1].tick / totalTicks) * cssW : cssW;
+      if (i % 2 === 1) {
+        ctx.fillStyle = 'rgba(255,255,255,0.035)';
+        ctx.fillRect(x0, 0, x1 - x0, cssH);
+      }
+      ctx.fillStyle = 'rgba(56,189,248,0.28)';
+      ctx.fillRect(Math.round(x0), 0, 1, cssH);
+    }
+
+    // Miniature staggered clips across all playable audio/midi lanes
+    const playableTracks = this.tracks.filter((t) => t.kind !== 'bus' && t.kind !== 'aux');
+    const rowMap = new Map(playableTracks.map((t, idx) => [t.id, idx]));
+    const rows = Math.max(1, playableTracks.length);
+    const topPad = 10;
+    const bodyH = Math.max(8, cssH - topPad - 2);
+    const rowH = Math.max(1.5, bodyH / rows);
+    for (const clip of this.clips) {
+      if (!clip || clip.muted) continue;
+      const rIdx = rowMap.get(clip.track_id);
+      if (rIdx === undefined) continue;
+      const tr = playableTracks[rIdx];
+      const x = ((Number(clip.start_tick) || 0) / totalTicks) * cssW;
+      const w = Math.max(1.5, ((Number(clip.length_ticks) || TICKS_PER_BAR) / totalTicks) * cssW);
+      ctx.fillStyle = hexToRgba(tr.color || '#38bdf8', 0.78);
+      ctx.fillRect(x, topPad + rIdx * rowH, w, Math.max(1, rowH - 0.5));
+    }
+
+    // Top time landmarks (0m, 30m, 1h, 1h30m, ... or 5 evenly spaced marks)
+    ctx.font = '600 8.5px ui-monospace, SFMono-Regular, Menlo, monospace';
+    ctx.fillStyle = '#94a3b8';
+    const marks = totalSec >= 3600 ? 6 : 4;
+    const mmTextW = (txt) => (typeof ctx.measureText === 'function' ? ctx.measureText(txt).width : String(txt).length * 5.5);
+    for (let i = 0; i <= marks; i += 1) {
+      const frac = i / marks;
+      const lbl = formatDurationCompact(frac * totalSec);
+      const tx = i === marks ? cssW - mmTextW(lbl) - 3 : Math.max(3, frac * cssW + 3);
+      ctx.fillText(lbl, tx, 8);
+    }
+
+    // Viewport frame box (draggable pan indicator!)
+    if (this.scrollEl) {
+      const totalW = Math.max(1, this.scrollEl.scrollWidth);
+      const viewW = this.scrollEl.clientWidth || cssW;
+      const vx0 = Math.max(0, (this.scrollEl.scrollLeft / totalW) * cssW);
+      const vw = Math.max(10, Math.min(cssW - vx0, (viewW / totalW) * cssW));
+      ctx.fillStyle = 'rgba(56, 189, 248, 0.16)';
+      ctx.fillRect(vx0, 1, vw, cssH - 2);
+      ctx.strokeStyle = '#38bdf8';
+      ctx.lineWidth = 1.4;
+      ctx.strokeRect(vx0 + 0.5, 1.5, Math.max(8, vw - 1), cssH - 3);
+    }
+
+    // Live playhead needle inside minimap
+    const activeTick = this._drag?.kind === 'scrub'
+      ? this.cursorTick
+      : (this.playheadStep >= 0 ? this.playheadStep * 120 : this.cursorTick);
+    const px = Math.max(1, Math.min(cssW - 1, (activeTick / totalTicks) * cssW));
+    ctx.fillStyle = this.playheadStep >= 0 ? '#22d3ee' : '#f43f5e';
+    ctx.fillRect(Math.round(px) - 1, 0, 2, cssH);
   }
 }
