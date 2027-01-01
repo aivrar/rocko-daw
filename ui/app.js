@@ -50,6 +50,9 @@ let markerDraft = null;
 let selectedEq = null;
 let midiStepBuckets = new Map();
 let editChain = Promise.resolve();
+let takePreview = null;
+let planVersion = 0;
+const clipAnalyses = new Map();
 
 // Pro Tools Edit & Studio Dock State
 const armedTrackIds = new Set();
@@ -289,6 +292,7 @@ async function api(tool, args = {}, options = {}) {
   if (currentProject?.id === args.project_id && (
     (tool === 'audio_import_chunk' && args.done) ||
     (tool === 'sample_prep' && (res?.clip_id || args.place_on_track_id)) ||
+    (tool === 'producer_session' && ['commit', 'generate_takes', 'promote_take'].includes(args.action)) ||
     ['stem_split', 'ace_flash_render', 'overtone_enhance', 'arrangement_apply', 'fx_chain_set'].includes(tool)
   )) clearHistory();
   return res;
@@ -494,6 +498,12 @@ function updateClipInspectorBar() {
     $('active-track-label').textContent = activeTrack ? activeTrack.name : 'Edit Window';
   }
   const readout = $('clip-inspector-readout');
+  const analysis = clipAnalyses.get(clip?.audio_ref_id);
+  readout?.classList.toggle('analyzed', Boolean(analysis));
+  if ($('prod-analysis')) {
+    $('prod-analysis').textContent = analysis ? analysisText(analysis)
+      : clip?.audio_ref_id ? clip.name || clip.audio_ref_id : 'Select an audio clip';
+  }
   const loopBtn = $('btn-clip-loop');
   const revBtn = $('btn-clip-rev');
   if (clip) {
@@ -501,7 +511,9 @@ function updateClipInspectorBar() {
     const bars = ((clip.length_ticks || 0) / TICKS_PER_BAR).toFixed(2);
     const gDb = Number(clip.gain_db) || 0;
     if (readout) {
-      readout.textContent = `${clip.name || clip.id} · ${isAudio ? 'Audio' : 'MIDI'} · ${bars}b · ${gDb >= 0 ? '+' : ''}${gDb.toFixed(1)} dB${clip.loop_enabled ? ' · LOOP' : ''}${clip.reverse ? ' · REV' : ''}`;
+      const details = `${clip.name || clip.id} · ${isAudio ? 'Audio' : 'MIDI'} · ${bars}b · ${gDb >= 0 ? '+' : ''}${gDb.toFixed(1)} dB${clip.loop_enabled ? ' · LOOP' : ''}${clip.reverse ? ' · REV' : ''}`;
+      readout.textContent = analysis ? analysisText(analysis) : details;
+      readout.title = analysis ? `${readout.textContent} · ${details}` : details;
     }
     if (loopBtn) {
       loopBtn.disabled = false;
@@ -513,6 +525,7 @@ function updateClipInspectorBar() {
     }
   } else {
     if (readout) {
+      readout.title = '';
       readout.textContent = 'Smart Tool: upper=Select · lower=Move · edges=Trim · corners=Fade · S=Split';
     }
     if (loopBtn) {
@@ -710,7 +723,13 @@ async function readProjectSnapshot(pid, load) {
 
   const { metaR, trR, clR, noR, arR, auR, mkR } = snapshot;
   const switchedProject = currentProject?.id !== pid;
+  if (switchedProject || currentProject.revision !== metaR.revision) invalidatePlan();
   if (switchedProject) {
+    clipAnalyses.clear();
+    labs.clearLastWav();
+    $('dock-take-cards').replaceChildren();
+    $('dock-take-cards').hidden = false;
+    $('dock-ai-out').textContent = '';
     closeMarker(false);
     arrangement.resetViewState();
     eqDragBand = null;
@@ -2461,6 +2480,7 @@ async function startTransport(startStep = null) {
 }
 
 function stopTransport() {
+  stopTakePreview();
   transportGen += 1;
   engine.stop();
   $('btn-play')?.classList.remove('playing');
@@ -2698,6 +2718,268 @@ async function downloadMix() {
   }
 }
 
+// The host can refresh the project during a render. Capture scalars, never a
+// reference to the live selection, and resolve queued write revisions at dispatch.
+function producerContext() {
+  return Object.freeze({ projectId: currentProject.id, revision: currentProject.revision });
+}
+
+function producerWrite(projectId, action, params) {
+  return enqueueEdit(async () => {
+    const context = producerContext();
+    try {
+      const result = await api('producer_session', {
+        project_id: context.projectId, expected_revision: context.revision,
+        request_id: reqId(action), action, ...params,
+      }, { timeoutMs: 600000 });
+      if (!isCurrent(projectId)) return;
+      if (action === 'generate_takes') {
+        selectedTrackId = result.track_id;
+        selectedClipId = result.active_clip_id;
+      }
+      if (await reloadProject(projectId)) return result;
+    } catch (err) {
+      if (err.code === 'daw.revision_conflict') await reloadProject(projectId);
+      throw err;
+    }
+  }, projectId);
+}
+
+function invalidatePlan() {
+  planVersion++;
+  $('prod-plan-preview').hidden = true;
+  $('prod-out').textContent = '';
+}
+
+function planList(items) {
+  if (!Array.isArray(items)) return String(items ?? '—');
+  return items.map(item => typeof item === 'object' && item
+    ? item.name || item.label || item.chord || item.title || item.id || item.role
+    : item).filter(Boolean).join(' · ') || '—';
+}
+
+function renderPlan(plan) {
+  const preview = $('prod-plan-preview');
+  preview.replaceChildren();
+  for (const [label, items] of [
+    ['Buses', plan.buses], ['Aux returns', plan.aux_returns], ['Tracks', plan.tracks],
+    ['Markers', plan.markers], ['Chords', plan.chords], ['Preserved tracks', plan.preserved_tracks],
+  ]) {
+    const heading = document.createElement('b');
+    const value = document.createElement('span');
+    heading.textContent = label;
+    value.textContent = planList(items);
+    preview.append(heading, value);
+  }
+  preview.hidden = false;
+  preview.scrollIntoView?.({ block: 'nearest' });
+}
+
+async function buildSession(commit) {
+  if (!isCurrent(currentProject?.id) || !$('prod-bars').reportValidity()) return;
+  const { projectId, revision } = producerContext();
+  const prompt = $('prod-brief').value.trim();
+  const params = {
+    style: $('prod-style').value, bars: Number($('prod-bars').value) || 32,
+    root: $('prod-root').value, scale: $('prod-scale').value, bpm: currentProject.bpm,
+    ...(prompt && { prompt }),
+  };
+  const out = $('prod-out');
+  const version = ++planVersion;
+  $('btn-prod-plan').disabled = $('btn-prod-commit').disabled = true;
+  out.textContent = commit ? 'Building session…' : 'Planning session…';
+  try {
+    if (commit) {
+      const result = await producerWrite(projectId, 'commit', params);
+      if (!result || !isCurrent(projectId)) return;
+      invalidatePlan();
+      out.textContent = result.summary || 'Studio session built.';
+    } else {
+      const plan = await api('producer_session', { action: 'plan', project_id: projectId, ...params });
+      if (!isCurrent(projectId)) return;
+      if (version !== planVersion || revision !== currentProject.revision) {
+        out.textContent = 'Settings or project changed. Preview again.';
+        return;
+      }
+      renderPlan(plan);
+      out.textContent = plan.summary || '';
+    }
+  } catch (err) {
+    if (isCurrent(projectId)) out.textContent = err.message;
+  } finally {
+    $('btn-prod-plan').disabled = $('btn-prod-commit').disabled = false;
+  }
+}
+
+function keyText(data) {
+  const mode = String(data.key_mode || '').toLowerCase();
+  return [data.key_root, mode === 'minor' || mode === 'major' ? mode.slice(0, 3) : mode]
+    .filter(Boolean).join(' ');
+}
+
+function analysisText(data) {
+  return [
+    data.bpm_estimate > 0 && `${Math.round(data.bpm_estimate)} BPM`,
+    data.key_root && keyText(data), data.predicted_role,
+    Number.isFinite(data.integrated_lufs) && `${data.integrated_lufs.toFixed(1)} LUFS`,
+  ].filter(Boolean).join(' · ') || 'No analysis available';
+}
+
+async function analyzeClip() {
+  if (!isCurrent(currentProject?.id)) return;
+  const { projectId, revision } = producerContext();
+  const clip = clips.find(c => c.id === selectedClipId && c.audio_ref_id);
+  if (!clip) return showBanner('Select an audio clip to analyze.', true);
+  const { id, audio_ref_id } = clip;
+  const stillSelected = () => isCurrent(projectId) && currentProject.revision === revision
+    && selectedClipId === id && clips.some(c => c.id === id && c.audio_ref_id === audio_ref_id);
+  $('btn-analyze-clip').disabled = $('btn-dock-analyze').disabled = true;
+  $('prod-analysis').textContent = 'Analyzing…';
+  try {
+    const data = await api('media_analyze', { project_id: projectId, audio_ref_id, save_to_ref: true });
+    if (!stillSelected()) return;
+    clipAnalyses.set(audio_ref_id, data);
+    updateClipInspectorBar();
+    if (data.key_root && data.key_confidence >= 0.7) {
+      $('lcd-key').textContent = [data.key_root, data.key_mode?.slice(0, 3).toUpperCase()].filter(Boolean).join(' ');
+    }
+  } catch (err) {
+    if (stillSelected()) {
+      updateClipInspectorBar();
+      showBanner(err.message, true);
+    }
+  } finally {
+    $('btn-analyze-clip').disabled = $('btn-dock-analyze').disabled = false;
+  }
+}
+
+function stopTakePreview() {
+  const previous = takePreview;
+  takePreview = null; // Also cancels a pending decode.
+  if (!previous) return;
+  previous.button.setAttribute('aria-pressed', 'false');
+  previous.button.textContent = 'Audition';
+  if (previous.source) {
+    previous.source.onended = null;
+    previous.source.stop();
+    previous.source.disconnect();
+  }
+}
+
+async function auditionTake(projectId, candidate, button) {
+  if (!isCurrent(projectId)) return;
+  const same = takePreview?.button === button;
+  stopTakePreview();
+  if (same) return;
+  const preview = { button };
+  takePreview = preview;
+  button.textContent = 'Loading…';
+  button.setAttribute('aria-pressed', 'true');
+  try {
+    const ctx = engine.ensureCtx();
+    const ref = audioRefs.find(r => r.id === candidate.audio_ref_id) || { id: candidate.audio_ref_id };
+    const buffer = await engine.loadAudioBuffer(
+      ref,
+      (audio_ref_id, offset) => api('audio_read', {
+        project_id: projectId, audio_ref_id, offset, limit: 25500, preview: true,
+      }),
+      playbackAudio().allNeeded,
+    );
+    if (preview !== takePreview || !isCurrent(projectId)) return;
+    const source = ctx.createBufferSource();
+    source.buffer = buffer;
+    source.connect(engine.masterGain || ctx.destination);
+    source.onended = () => {
+      source.disconnect();
+      if (takePreview === preview) {
+        preview.source = null;
+        stopTakePreview();
+      }
+    };
+    source.start();
+    preview.source = source;
+    button.textContent = 'Stop';
+  } catch (err) {
+    if (preview !== takePreview) return;
+    stopTakePreview();
+    if (isCurrent(projectId)) showBanner(err.message, true);
+  }
+}
+
+function renderTakes(projectId, result, activeRef = null) {
+  const cards = $('dock-take-cards');
+  stopTakePreview();
+  cards.replaceChildren();
+  cards.hidden = false;
+  const candidates = [...result.candidates].sort((a, b) => a.rank - b.rank);
+  const selected = activeRef || clips.find(c => c.id === result.active_clip_id)?.audio_ref_id
+    || candidates[0]?.audio_ref_id;
+  const out = $('dock-ai-out');
+  for (const take of candidates) {
+    const card = document.createElement('div');
+    card.className = 'take-card';
+    const active = take.audio_ref_id === selected;
+    card.classList.toggle('active', active);
+    const rank = document.createElement('strong');
+    rank.className = 'take-rank';
+    rank.textContent = `#${take.rank}`;
+    const score = document.createElement('span');
+    score.textContent = `${take.score ?? '—'}/100`;
+    score.title = take.scoring_mode || 'Musical score';
+    const details = document.createElement('span');
+    details.className = 'mono';
+    details.textContent = analysisText(take);
+    const audition = document.createElement('button');
+    const use = document.createElement('button');
+    audition.type = use.type = 'button';
+    audition.className = use.className = 'mini-btn';
+    audition.textContent = 'Audition';
+    audition.setAttribute('aria-pressed', 'false');
+    audition.addEventListener('click', () => auditionTake(projectId, take, audition));
+    use.textContent = 'Use Take';
+    use.setAttribute('aria-pressed', String(active));
+    use.addEventListener('click', async () => {
+      if (!isCurrent(projectId)) return;
+      stopTakePreview();
+      use.disabled = true;
+      try {
+        const promoted = await producerWrite(projectId, 'promote_take', {
+          clip_id: result.active_clip_id, audio_ref_id: take.audio_ref_id,
+        });
+        if (!promoted || !isCurrent(projectId)) return;
+        renderTakes(projectId, result, take.audio_ref_id);
+      } catch (err) {
+        if (isCurrent(projectId)) showBanner(err.message, true);
+      } finally {
+        use.disabled = false;
+      }
+    });
+    card.append(rank, score, audition, use, details);
+    cards.append(card);
+    if (active) {
+      labs.setLastWav(take.relative_path);
+      const engineLabel = { synth_kit: 'Synth Kit', ace_step: 'ACE-Step' }[result.engine_used];
+      out.textContent = `Using #${take.rank} · ${engineLabel || result.engine_used || 'Auto'} · ${candidates.length} takes`;
+    }
+  }
+  if (!activeRef) cards.firstElementChild?.scrollIntoView({ block: 'nearest' });
+}
+
+async function splitAudio(projectId, clipId, audioRefId, startTick, quality) {
+  const result = await api('stem_split', {
+    project_id: projectId, mute_source_clip_id: clipId, audio_ref_id: audioRefId,
+    start_tick: startTick, place_on_tracks: true, quality_mode: quality,
+  }, { timeoutMs: 300000 });
+  if (!await reloadProject(projectId)) return;
+  const name = {
+    instant_dsp: 'Instant DSP', studio_htdemucs: 'Studio HTDemucs', premium_roformer: 'Premium BS-RoFormer',
+  }[result.separator_used] || result.separator_used;
+  const separator = name ? ' · ' + name : '';
+  const message = `Split into ${result.stems.length} stems${separator}`;
+  showBanner(message);
+  return message;
+}
+
 function wireEvents() {
   wireTrackTools();
   wirePads();
@@ -2715,6 +2997,7 @@ function wireEvents() {
   $('btn-oct-up').addEventListener('click', () => transformClip('transpose', { semitones: 12 }));
   $('project-select').addEventListener('change', async event => {
     const targetPid = event.target.value;
+    stopTakePreview();
     try {
       await loadProject(targetPid);
     } catch (err) {
@@ -2789,32 +3072,19 @@ function wireEvents() {
     if (clip && clip.audio_ref_id) mutateClip(clip, { reverse: !clip.reverse });
   });
 
-  // 1-Click 3-Stem Split on Selected Audio Clip
-  $('btn-stem-split-sel')?.addEventListener('click', async () => {
-    if (!currentProject) return;
-    const clip = clips.find((c) => c.id === selectedClipId && c.audio_ref_id)
-      || clips.find((c) => c.track_id === selectedTrackId && c.audio_ref_id)
-      || clips.find((c) => c.audio_ref_id);
-    if (!clip) {
-      showBanner('Select an audio clip first to run 3-Stem Split.', true);
-      return;
-    }
-    const targetPid = currentProject.id;
-    const targetClipId = clip.id;
+  $('btn-analyze-clip').addEventListener('click', analyzeClip);
+  $('btn-dock-analyze').addEventListener('click', analyzeClip);
+  $('btn-stem-split-sel').addEventListener('click', async () => {
+    if (!isCurrent(currentProject?.id)) return;
+    const clip = clips.find(c => c.id === selectedClipId && c.audio_ref_id);
+    if (!clip) return showBanner('Select an audio clip first to split stems.', true);
+    const projectId = currentProject.id;
     $('btn-stem-split-sel').disabled = true;
-    showBanner(`Splitting "${clip.name || clip.audio_ref_id}" into 3 exact stems (Sub & Kick, Drums & Perc, Harmonic)…`);
+    showBanner(`Splitting "${clip.name || clip.audio_ref_id}" into stems…`);
     try {
-      const res = await api('stem_split', {
-        project_id: targetPid,
-        mute_source_clip_id: targetClipId,
-        audio_ref_id: clip.audio_ref_id,
-        start_tick: clip.start_tick || 0,
-        place_on_tracks: true,
-      }, { timeoutMs: 300000 });
-      if (!await reloadProject(targetPid)) return;
-      showBanner(`Split "${res.source_name || clip.name}" into ${res.stems.length} exact additive stems (Sub & Kick, Drums & Perc, Harmonic).`);
+      await splitAudio(projectId, clip.id, clip.audio_ref_id, clip.start_tick || 0, $('stem-quality-mode').value || 'auto');
     } catch (err) {
-      showBanner(`Stem split failed: ${err.message}`, true);
+      if (isCurrent(projectId)) showBanner(`Stem split failed: ${err.message}`, true);
     } finally {
       $('btn-stem-split-sel').disabled = false;
     }
@@ -2847,50 +3117,73 @@ function wireEvents() {
     });
   });
 
-  // Dock Panel 4: AI Producer (ACE-Step 1.5 Generate & Auto 3-Stem Split!)
-  $('btn-dock-ai-gen')?.addEventListener('click', async () => {
-    if (!currentProject) return;
+  // Dock Panel 4: session builder and ranked takes.
+  for (const id of ['prod-style', 'prod-bars', 'prod-root', 'prod-scale', 'prod-brief']) {
+    $(id).addEventListener('input', invalidatePlan);
+  }
+  $('btn-prod-plan').addEventListener('click', () => buildSession(false));
+  $('btn-prod-commit').addEventListener('click', () => buildSession(true));
+  $('dock-ai-takes').addEventListener('change', () => {
+    const ranked = Number($('dock-ai-takes').value) > 1;
+    $('dock-ai-engine').disabled = !ranked;
+    if (!ranked) $('dock-ai-engine').value = 'auto';
+    $('dock-ai-single').hidden = ranked;
+    $('dock-ai-ranked').hidden = !ranked;
+    $('btn-dock-ai-gen').textContent = ranked ? 'Generate & Rank' : 'Generate & Place';
+  });
+  $('btn-dock-ai-gen').addEventListener('click', async () => {
+    if (!isCurrent(currentProject?.id) || !$('dock-ai-dur').reportValidity()) return;
     const out = $('dock-ai-out');
-    const prompt = ($('dock-ai-prompt')?.value || '').trim();
+    const prompt = $('dock-ai-prompt').value.trim();
     if (!prompt) {
-      if (out) out.textContent = 'Enter a musical prompt first.';
+      out.textContent = 'Enter a musical prompt first.';
       return;
     }
-    const dur = Number($('dock-ai-dur')?.value) || 30;
-    const autoSplit = Boolean($('dock-ai-autosplit')?.checked);
-    const targetPid = currentProject.id;
-    const startTick = Math.max(0, Math.round(arrangement.cursorTick || 0));
+    const numTakes = Number($('dock-ai-takes').value) || 1;
+    const duration = Number($('dock-ai-dur').value) || 30;
+    const autoSplit = $('dock-ai-autosplit').checked;
+    const quality = $('stem-quality-mode').value || 'auto';
+    const projectId = currentProject.id;
+    const params = {
+      prompt, duration_seconds: duration, bpm: currentProject.bpm || 128,
+      start_tick: Math.max(0, Math.round(arrangement.cursorTick || 0)),
+    };
     $('btn-dock-ai-gen').disabled = true;
-    if (out) out.textContent = `Generating ${dur}s studio track with local ACE-Step 1.5 GPU…`;
+    stopTakePreview();
+    const cards = $('dock-take-cards');
+    cards.hidden = true;
+    out.textContent = numTakes > 1 ? `Generating and ranking ${numTakes} takes…` : `Rendering ${duration}s with ACE-Step…`;
     try {
+      if (numTakes > 1) {
+        const result = await producerWrite(projectId, 'generate_takes', {
+          ...params, num_takes: numTakes, engine: $('dock-ai-engine').value || 'auto',
+          root: $('prod-root').value, scale: $('prod-scale').value,
+        });
+        if (result && isCurrent(projectId)) renderTakes(projectId, result);
+        return;
+      }
       const r = await api('ace_flash_render', {
-        project_id: targetPid,
-        start_tick: startTick,
-        prompt,
-        lyrics: '[Instrumental]',
-        duration_seconds: dur,
-        bpm: currentProject.bpm || 128,
+        ...params, project_id: projectId, lyrics: '[Instrumental]',
       }, { timeoutMs: 600000 });
-      if (!isCurrent(targetPid)) return;
+      if (!isCurrent(projectId)) return;
+      cards.replaceChildren();
       labs.setLastWav(r.relative_path);
       if (autoSplit && r.audio_ref_id && r.clip_id) {
-        if (out) out.textContent = `Generated ${r.duration_s}s master — auto-splitting into 3 colored stems…`;
-        const spRes = await api('stem_split', {
-          project_id: targetPid,
-          audio_ref_id: r.audio_ref_id,
-          start_tick: r.start_tick,
-          mute_source_clip_id: r.clip_id,
-          place_on_tracks: true,
-        }, { timeoutMs: 300000 });
-        if (!await reloadProject(targetPid)) return;
-        if (out) out.textContent = `Generated ${r.duration_s}s (${r.source}) & auto-split into ${spRes.stems.length} stem tracks!`;
-      } else {
-        if (!await reloadProject(targetPid)) return;
-        if (out) out.textContent = `Placed ${r.duration_s}s clip on track ${r.track_id} (${r.source}).`;
+        out.textContent = 'Rendered clip. Splitting stems…';
+        try {
+          const message = await splitAudio(projectId, r.clip_id, r.audio_ref_id, r.start_tick ?? params.start_tick, quality);
+          if (message) out.textContent = message;
+        } catch (err) {
+          // Rendering already committed the master, even if separation failed.
+          if (await reloadProject(projectId)) out.textContent = `Clip placed. Auto-Split failed: ${err.message}`;
+        }
+      } else if (await reloadProject(projectId)) {
+        out.textContent = `Placed ${r.duration_s || duration}s clip on track ${r.track_id}.`;
       }
     } catch (err) {
-      if (out) out.textContent = err.message;
+      if (isCurrent(projectId)) out.textContent = err.message;
     } finally {
+      cards.hidden = false;
       $('btn-dock-ai-gen').disabled = false;
     }
   });

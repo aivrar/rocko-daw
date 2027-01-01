@@ -27,13 +27,22 @@ export function wireLabs({ getProject, getTrack, api, reload, insertChordEvents,
   let chain = [];
   let selectedSoundfontPreset = 'generaluser_gs';
   let lastProgression = null;
+  let lastWav = null;
 
   function setLastWav(relPath) {
     if (!/\.wav$/i.test(relPath || '')) return;
-    const input = $('ot-input-wav');
-    if (input && relPath) input.value = relPath;
-    const meterInput = $('meter-wav-path');
-    if (meterInput && relPath) meterInput.value = relPath;
+    lastWav = relPath;
+    for (const input of [$('ot-input-wav'), $('meter-wav-path')]) {
+      if (input) input.value = relPath;
+    }
+  }
+
+  // A promoted take belongs to its project. Keep manually edited paths intact.
+  function clearLastWav() {
+    for (const input of [$('ot-input-wav'), $('meter-wav-path')]) {
+      if (input?.value === lastWav) input.value = '';
+    }
+    lastWav = null;
   }
 
   for (const id of ['sfx', 'fx', 'engines', 'studio-tools']) {
@@ -652,5 +661,5 @@ export function wireLabs({ getProject, getTrack, api, reload, insertChordEvents,
     }
   });
 
-  return { updateRack, refreshEngines, setLastWav };
+  return { updateRack, refreshEngines, setLastWav, clearLastWav };
 }

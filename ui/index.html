@@ -247,7 +247,8 @@
               <button id="track-bounce" class="mini-btn" type="button" title="Bounce selected track in place" disabled>Bounce</button>
               <button id="btn-clip-loop" class="mini-btn" type="button" title="Toggle Loop on selected clip" disabled>Loop Clip</button>
               <button id="btn-clip-rev" class="mini-btn" type="button" title="Reverse selected audio clip" disabled>Rev</button>
-              <button id="btn-stem-split-sel" class="mini-btn active" type="button" title="Split selected audio clip into 3 exact stems (Sub/Kick, Drums/Perc, Harmonic)">3-Stem Split</button>
+              <button id="btn-stem-split-sel" class="mini-btn active" type="button" title="Split the selected clip using the separator quality in AI Producer">3-Stem Split</button>
+              <button id="btn-analyze-clip" class="mini-btn" type="button" title="Detect tempo, key, role and loudness for the selected audio clip">Analyze Clip</button>
               <select id="arrange-auto-param" class="field arrange-param-select" aria-label="Automation pencil parameter">
                 <option value="lowpass_hz">Auto: Lowpass Hz</option>
                 <option value="lowpass_q">Auto: Lowpass Q</option>
@@ -272,14 +273,14 @@
         </section>
       </div>
 
-      <!-- Bottom Collapsible Studio Dock: Mix Console | Piano Roll | Visual FX & EQ | AI & Special Sounds -->
+      <!-- Bottom Collapsible Studio Dock: Mix Console | Piano Roll | Visual FX & EQ | AI Producer -->
       <section id="studio-dock" class="pt-dock collapsed" aria-label="Studio lower dock">
         <div class="pt-dock-bar">
           <div class="view-tabs" role="tablist" aria-label="Studio dock views">
             <button id="dock-tab-mix" class="mini-btn" type="button" role="tab" data-dock="mix">Mix Console</button>
             <button id="dock-tab-roll" class="mini-btn" type="button" role="tab" data-dock="roll">Piano Roll</button>
             <button id="dock-tab-fx" class="mini-btn" type="button" role="tab" data-dock="fx">Visual FX &amp; EQ</button>
-            <button id="dock-tab-ai" class="mini-btn" type="button" role="tab" data-dock="ai">AI &amp; Special Sounds</button>
+            <button id="dock-tab-ai" class="mini-btn" type="button" role="tab" data-dock="ai" aria-controls="dock-panel-ai">AI Producer</button>
             <button id="dock-tab-pads" class="mini-btn" type="button" role="tab" data-dock="pads" aria-controls="dock-panel-pads">Drum Pads</button>
           </div>
           <div class="row">
@@ -389,29 +390,88 @@
         </div>
 
         <!-- Dock Panel 4: AI Producer & 20 Special Sounds Studio -->
-        <div id="dock-panel-ai" class="pt-dock-panel pt-dock-ai" hidden>
+        <div id="dock-panel-ai" class="pt-dock-panel pt-dock-ai" role="tabpanel" aria-labelledby="dock-tab-ai" hidden>
           <div class="pt-ai-grid">
-            <div class="engine-panel">
-              <div class="engine-panel-hdr">
-                <strong>AI Track &amp; Stem Generator (ACE-Step 1.5 GPU)</strong>
-                <span class="pill">Auto-Organize to Tracks</span>
+            <section class="engine-panel" aria-labelledby="prod-builder-title">
+              <strong id="prod-builder-title">AI Studio Session Builder</strong>
+              <div class="prod-fields">
+                <label>Style
+                  <select id="prod-style" class="field">
+                    <option value="dark_minimal_techno">Dark Minimal Techno</option>
+                    <option value="dub_techno">Dub Techno</option>
+                    <option value="house">House</option>
+                    <option value="synthwave">Synthwave</option>
+                    <option value="ambient">Ambient</option>
+                    <option value="cinematic">Cinematic</option>
+                    <option value="trap_808">Trap 808</option>
+                  </select>
+                </label>
+                <label>Bars<input id="prod-bars" type="number" min="16" max="128" value="32" required class="field"></label>
+                <label>Root
+                  <select id="prod-root" class="field">
+                    <option>C</option><option>C#</option><option>D</option><option>D#</option>
+                    <option>E</option><option selected>F</option><option>F#</option><option>G</option>
+                    <option>G#</option><option>A</option><option>A#</option><option>B</option>
+                  </select>
+                </label>
+                <label>Scale
+                  <select id="prod-scale" class="field">
+                    <option value="minor">Minor</option><option value="major">Major</option>
+                    <option value="dorian">Dorian</option><option value="phrygian">Phrygian</option>
+                  </select>
+                </label>
               </div>
-              <textarea id="dock-ai-prompt" class="field" rows="2" placeholder="Describe the track or stem (e.g. dark hypnotic Berlin minimal techno, 128 bpm, F minor, crisp 909 kick & rolling sub, no vocals, no lead solo)"></textarea>
+              <label>Brief<input id="prod-brief" class="field" placeholder="Sparse intro, build tension into the drop"></label>
               <div class="row row-between">
-                <div class="row">
-                  <label class="inline-check"><span>Sec</span><input id="dock-ai-dur" class="field pt-num-sm" type="number" min="10" max="240" value="30"></label>
-                  <label class="inline-check"><input id="dock-ai-autosplit" type="checkbox" checked><span>Auto 3-Stem Split</span></label>
-                </div>
+                <button id="btn-prod-plan" class="btn" type="button">Preview Plan</button>
+                <button id="btn-prod-commit" class="btn btn-primary" type="button">Build Studio Session</button>
+              </div>
+              <div id="prod-plan-preview" class="prod-preview" hidden></div>
+              <output id="prod-out" class="receipt mono" aria-live="polite"></output>
+            </section>
+            <section class="engine-panel" aria-labelledby="prod-generator-title">
+              <strong id="prod-generator-title">Multi-Take Generator &amp; Musical Ranker</strong>
+              <div class="prod-fields">
+                <label>Engine
+                  <select id="dock-ai-engine" class="field" disabled title="One take uses ACE-Step. Choose 2–4 takes to switch engines.">
+                    <option value="auto">Auto</option>
+                    <option value="ace_step">ACE-Step</option>
+                    <option value="synth_kit">Synth Kit</option>
+                  </select>
+                </label>
+                <label>Takes
+                  <select id="dock-ai-takes" class="field">
+                    <option value="1">1</option><option value="2">2</option>
+                    <option value="3">3</option><option value="4">4</option>
+                  </select>
+                </label>
+                <label>Sec<input id="dock-ai-dur" class="field" type="number" min="10" max="240" value="30"></label>
+              </div>
+              <textarea id="dock-ai-prompt" class="field" rows="2" aria-label="Musical prompt" placeholder="Describe a track or stem, e.g. crisp 909 kick and rolling sub, no vocals"></textarea>
+              <div class="row row-between">
+                <label id="dock-ai-single" class="inline-check"><input id="dock-ai-autosplit" type="checkbox" checked><span>Auto-Split</span></label>
+                <span id="dock-ai-ranked" class="mono" hidden>Split after choosing a take</span>
                 <button id="btn-dock-ai-gen" class="btn btn-primary" type="button">Generate &amp; Place</button>
               </div>
               <output id="dock-ai-out" class="receipt mono" aria-live="polite"></output>
-            </div>
-            <div class="engine-panel">
-              <div class="engine-panel-hdr">
-                <strong>Special Sounds &amp; Studio Loops (20 Presets)</strong>
-                <span class="pill">Instant Drop on Selected Track</span>
-              </div>
+              <div id="dock-take-cards" class="take-cards"></div>
+            </section>
+            <section class="engine-panel" aria-labelledby="prod-tools-title">
+              <strong id="prod-tools-title">Stem Separator &amp; Clip Analyzer</strong>
+              <label>Separator Quality
+                <select id="stem-quality-mode" class="field">
+                  <option value="auto">Auto (Best Installed)</option>
+                  <option value="instant_dsp">Instant DSP 3-Band</option>
+                  <option value="studio_htdemucs">Studio HTDemucs 4-Stem</option>
+                  <option value="premium_roformer">Premium BS-RoFormer</option>
+                </select>
+              </label>
               <div class="row">
+                <button id="btn-dock-analyze" class="mini-btn" type="button">Analyze Clip</button>
+                <output id="prod-analysis" class="mono" aria-live="polite">Select an audio clip</output>
+              </div>
+              <strong>20 Special Sounds</strong>
+              <div class="prod-fields">
                 <select id="dock-sound-preset" class="field" aria-label="Special sound preset">
                   <optgroup label="Drums &amp; Percussion">
                     <option value="techno_kick_4x4">909 Berlin Techno Kick (4x4)</option>
@@ -440,11 +500,11 @@
                     <option value="tape_stop_downer">Analog Tape-Stop Downer</option>
                   </optgroup>
                 </select>
-                <input id="dock-sound-bars" class="field pt-num-sm" type="number" min="0.5" max="16" step="0.5" value="2" title="Length in bars">
+                <input id="dock-sound-bars" class="field pt-num-sm" type="number" min="0.5" max="16" step="0.5" value="2" aria-label="Length in bars" title="Length in bars">
                 <button id="btn-dock-sound-drop" class="btn btn-primary" type="button">Drop on Track</button>
               </div>
               <output id="dock-sound-out" class="receipt mono" aria-live="polite"></output>
-            </div>
+            </section>
           </div>
         </div>
 
