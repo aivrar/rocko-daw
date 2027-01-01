@@ -105,7 +105,7 @@ test('Save Rack retries once with the latest revision and preserves edited inser
 function appHarness(invoke) {
   const nodes = new Map();
   const element = () => ({
-    value: '', dataset: {}, classList: { toggle() {}, add() {}, remove() {} },
+    value: '', dataset: {}, style: {}, classList: { toggle() {}, add() {}, remove() {} },
     addEventListener(name, fn) { this[name] = fn; },
     focus() { document.activeElement = this; }, select() {},
     children: [], add(item) { this.append(item); }, get lastChild() { return this.children.at(-1); },
@@ -128,7 +128,7 @@ function appHarness(invoke) {
     patternTick, STEP_TICKS, TICKS_PER_BAR: 1920,
     document, window, requestAnimationFrame() {}, connect: () => ({ invoke }),
     MasterScopeVisualizer: stub, LedMeterState: stub, ArrangementTimeline: stub, ProPianoRoll: stub,
-    wireLabs: () => ({ setLastWav() {}, updateRack() {} }), Blob, atob, setTimeout, clearTimeout,
+    wireLabs: () => ({ setLastWav() {}, clearLastWav() {}, updateRack() {} }), Blob, atob, setTimeout, clearTimeout,
   };
   const run = code => runInNewContext(code, context);
   run(app.slice(app.indexOf('const APP_ID')) + `
@@ -497,6 +497,251 @@ test('AI generation and split keep the returned placement and mute the source', 
   assert.equal(calls[0].args.start_tick, 721);
   assert.equal(calls[1].args.start_tick, 720);
   assert.equal(calls[1].args.mute_source_clip_id, 'src');
+});
+
+const metrics = {
+  bpm_estimate: 127.96, key_root: 'F', key_mode: 'minor', key_confidence: 0.94,
+  predicted_role: 'drums', integrated_lufs: -11.4,
+};
+const rankedResult = {
+  revision: 2, track_id: 'takes', active_clip_id: 'comp', take_group_id: 'g', engine_used: 'synth_kit',
+  candidates: [
+    { ...metrics, rank: 2, audio_ref_id: 'second', score: 76, relative_path: '2.wav' },
+    { ...metrics, rank: 1, audio_ref_id: 'first', score: 91, relative_path: '1.wav' },
+  ],
+};
+const cardButton = (card, label) => card.children.find(el => el.textContent === label);
+
+test('Wave C project changes clear the take path in Labs while retaining manual paths', t => {
+  const get = labsHarness(t);
+  const labs = wireLabs({});
+  labs.setLastWav('takes/second.wav');
+  get('meter-wav-path').value = 'manual.wav';
+  labs.clearLastWav();
+  assert.equal(get('ot-input-wav').value, '');
+  assert.equal(get('meter-wav-path').value, 'manual.wav');
+});
+
+test('Wave C session plan previews routing, arrangement and preserved tracks before a revisioned commit', async () => {
+  const calls = [];
+  const { get, run } = appHarness((tool, args) => {
+    calls.push({ tool, ...args });
+    return args.action === 'plan' ? {
+      buses: [{ name: 'Drums' }], aux_returns: ['Dub delay'], tracks: [{ name: 'Kick' }],
+      markers: [{ name: 'Intro' }], chords: [{ label: 'Fm9' }, 'Ab'], preserved_tracks: 3,
+    } : { summary: 'Built 32 bars', revision: 2 };
+  });
+  run('currentProject.bpm = 128; pushUndoSnapshot(cloneSnapshot()); redoStack.push(cloneSnapshot())');
+  get('prod-style').value = 'dub_techno';
+  get('prod-bars').value = '32';
+  get('prod-root').value = 'F';
+  get('prod-scale').value = 'minor';
+  get('prod-brief').value = '  Sparse intro ';
+  const common = {
+    tool: 'producer_session', project_id: 'p', style: 'dub_techno', bars: 32,
+    bpm: 128, root: 'F', scale: 'minor', prompt: 'Sparse intro',
+  };
+  await get('btn-prod-plan').click();
+  assert.deepEqual(calls, [{ ...common, action: 'plan' }]);
+  assert.equal(run('undoStack.length + redoStack.length'), 2);
+  const preview = get('prod-plan-preview');
+  assert.equal(preview.hidden, false);
+  assert.deepEqual(preview.children.map(n => n.textContent), [
+    'Buses', 'Drums', 'Aux returns', 'Dub delay', 'Tracks', 'Kick',
+    'Markers', 'Intro', 'Chords', 'Fm9 · Ab', 'Preserved tracks', '3',
+  ]);
+  await get('btn-prod-commit').click();
+  const { request_id, ...commit } = calls[1];
+  assert.ok(request_id);
+  assert.deepEqual(commit, { ...common, action: 'commit', expected_revision: 1 });
+  assert.equal(get('prod-out').textContent, 'Built 32 bars');
+  assert.equal(preview.hidden, true);
+  assert.equal(run('undoStack.length + redoStack.length'), 0);
+});
+
+test('Wave C ranked generation orders cards and promotes the chosen ref on the original clip', async () => {
+  const calls = [];
+  const { get, run } = appHarness((tool, args) => {
+    calls.push({ tool, ...args });
+    return args.action === 'generate_takes' ? rankedResult : { revision: 3, audio_ref_id: 'second' };
+  });
+  run('arrangement.cursorTick = 721; pushUndoSnapshot(cloneSnapshot()); redoStack.push(cloneSnapshot())');
+  get('dock-ai-takes').value = '2';
+  get('dock-ai-takes').change();
+  get('dock-ai-engine').value = 'synth_kit';
+  get('dock-ai-prompt').value = 'tight drums';
+  get('dock-ai-dur').value = '16';
+  get('prod-root').value = 'F';
+  get('prod-scale').value = 'minor';
+  await get('btn-dock-ai-gen').click();
+  const { request_id, ...generation } = calls[0];
+  assert.ok(request_id);
+  assert.deepEqual(generation, {
+    tool: 'producer_session', action: 'generate_takes', project_id: 'p', expected_revision: 1,
+    prompt: 'tight drums', engine: 'synth_kit', num_takes: 2, start_tick: 721,
+    duration_seconds: 16, root: 'F', scale: 'minor', bpm: 128,
+  });
+  assert.equal(run('undoStack.length + redoStack.length'), 0);
+  assert.equal(run('selectedClipId'), 'comp');
+  const cards = get('dock-take-cards').children;
+  assert.equal(cards.length, 2);
+  assert.deepEqual(cards[0].children.map(n => n.textContent), [
+    '#1', '91/100', 'Audition', 'Use Take', '128 BPM · F min · drums · -11.4 LUFS',
+  ]);
+  run("selectedClipId = 'other'");
+  await cardButton(cards[1], 'Use Take').click();
+  const { request_id: promotionId, ...promotion } = calls[1];
+  assert.ok(promotionId && promotionId !== request_id);
+  assert.deepEqual(promotion, {
+    tool: 'producer_session', action: 'promote_take', project_id: 'p', expected_revision: 2,
+    clip_id: 'comp', audio_ref_id: 'second',
+  });
+  assert.match(get('dock-ai-out').textContent, /Using #2/);
+});
+
+test('Wave C audition is read-only, replaces the old source, and Stop cancels a pending load', async () => {
+  const reads = [];
+  const { get, run } = appHarness((tool, args) => {
+    if (tool === 'producer_session') return rankedResult;
+    reads.push([tool, args.project_id, args.audio_ref_id]);
+    return {};
+  });
+  get('dock-ai-takes').value = '2';
+  get('dock-ai-prompt').value = 'beat';
+  await get('btn-dock-ai-gen').click();
+  run(`
+    const sources = [];
+    arrangement.setPlayhead = () => {};
+    engine.ctx = { createBufferSource() {
+      const source = {
+        connect() {}, start() { this.started = true; }, stop() { this.stopped = true; },
+        disconnect() { this.disconnected = true; },
+      };
+      sources.push(source);
+      return source;
+    }};
+    engine.loadAudioBuffer = (ref, read) => read(ref.id, 0);
+    pushUndoSnapshot(cloneSnapshot());
+  `);
+  const [one, two] = get('dock-take-cards').children.map(c => cardButton(c, 'Audition'));
+  await one.click();
+  await two.click();
+  assert.equal(run('sources[0].stopped && sources[0].disconnected && sources[1].started'), true);
+  get('btn-stop').click();
+  assert.equal(run('sources[1].stopped && sources[1].disconnected'), true);
+  run('let decode; engine.loadAudioBuffer = () => new Promise(resolve => { decode = resolve; })');
+  const pending = one.click();
+  get('btn-stop').click();
+  run('decode({})');
+  await pending;
+  assert.equal(run('sources.length'), 2);
+  assert.deepEqual(reads, [['audio_read', 'p', 'first'], ['audio_read', 'p', 'second']]);
+  assert.equal(run('undoStack.length'), 1);
+});
+
+test('Wave C analysis saves only the selected audio ref and respects key confidence', async () => {
+  const calls = [];
+  const { get, run } = appHarness((tool, args) => {
+    calls.push({ tool, ...args });
+    return calls.length === 1 ? metrics : { ...metrics, key_root: 'A', key_confidence: 0.15, integrated_lufs: 0 };
+  });
+  run("clips = [{id: 'midi'}, {id: 'beat', audio_ref_id: 'wav'}]; selectedClipId = 'midi'");
+  await get('btn-analyze-clip').click();
+  assert.equal(calls.length, 0);
+  run("selectedClipId = 'beat'");
+  await get('btn-analyze-clip').click();
+  assert.deepEqual(calls[0], { tool: 'media_analyze', project_id: 'p', audio_ref_id: 'wav', save_to_ref: true });
+  assert.equal(get('clip-inspector-readout').textContent, '128 BPM · F min · drums · -11.4 LUFS');
+  assert.equal(get('lcd-key').textContent, 'F MIN');
+  await get('btn-dock-analyze').click();
+  assert.equal(get('lcd-key').textContent, 'F MIN');
+  assert.match(get('clip-inspector-readout').textContent, /0\.0 LUFS/);
+  run("selectedClipId = 'midi'; updateClipInspectorBar()");
+  assert.doesNotMatch(get('clip-inspector-readout').textContent, /LUFS/);
+});
+
+test('Wave C ignores a stale plan, analysis and late generation after switching projects', async () => {
+  let respond;
+  const { get, run } = appHarness(() => new Promise(resolve => { respond = resolve; }));
+  get('prod-plan-preview').hidden = true;
+  const plan = get('btn-prod-plan').click();
+  run('currentProject.revision++');
+  respond({ tracks: ['stale'] });
+  await plan;
+  assert.equal(get('prod-plan-preview').hidden, true);
+  run("clips = [{id: 'beat', audio_ref_id: 'wav'}]; selectedClipId = 'beat'");
+  const analysis = get('btn-analyze-clip').click();
+  run("selectedClipId = 'other'");
+  respond(metrics);
+  await analysis;
+  assert.equal(get('lcd-key').textContent, undefined);
+  assert.equal(run('clipAnalyses.size'), 0);
+  get('dock-ai-prompt').value = 'beat';
+  get('dock-ai-takes').value = '3';
+  const generation = get('btn-dock-ai-gen').click();
+  await new Promise(resolve => setImmediate(resolve));
+  run("currentProject = { id: 'other', revision: 10 }; pushUndoSnapshot(cloneSnapshot())");
+  respond(rankedResult);
+  await generation;
+  assert.equal(run('currentProject.id'), 'other');
+  assert.equal(run('undoStack.length'), 1);
+  assert.equal(get('dock-take-cards').children.length, 0);
+});
+
+test('Wave C forwards the selected separator to manual and automatic splits and reports the one used', async () => {
+  const splits = [];
+  const { get, run } = appHarness((tool, args) => {
+    if (tool === 'ace_flash_render') return { clip_id: 'generated', audio_ref_id: 'new', start_tick: 99 };
+    splits.push({ tool, ...args });
+    return { stems: [1, 2, 3, 4], separator_used: 'studio_htdemucs' };
+  });
+  run("clips = [{id: 'beat', audio_ref_id: 'wav', start_tick: 480}]; selectedClipId = 'beat'");
+  get('stem-quality-mode').value = 'studio_htdemucs';
+  await get('btn-stem-split-sel').click();
+  assert.equal(splits[0].tool, 'stem_split');
+  assert.equal(splits[0].quality_mode, 'studio_htdemucs');
+  assert.equal(splits[0].start_tick, 480);
+  assert.match(get('banner').textContent, /4 stems.*Studio HTDemucs/);
+  get('dock-ai-takes').value = '1';
+  get('dock-ai-prompt').value = 'drums';
+  get('dock-ai-autosplit').checked = true;
+  get('stem-quality-mode').value = 'auto';
+  const render = get('btn-dock-ai-gen').click();
+  get('stem-quality-mode').value = 'instant_dsp';
+  await render;
+  assert.equal(splits[1].quality_mode, 'auto');
+  assert.equal(splits[1].mute_source_clip_id, 'generated');
+  assert.match(get('banner').textContent, /Studio HTDemucs/);
+});
+
+test('Wave C keeps a successful single render visible when the separator fails', async () => {
+  const { get, run } = appHarness(tool => {
+    if (tool === 'ace_flash_render') return { clip_id: 'clip', audio_ref_id: 'master' };
+    return { ok: false, error: { message: 'Separator unavailable' } };
+  });
+  get('dock-ai-prompt').value = 'drums';
+  get('dock-ai-autosplit').checked = true;
+  await get('btn-dock-ai-gen').click();
+  assert.equal(run('currentProject.revision'), 2);
+  assert.equal(get('btn-dock-ai-gen').disabled, false);
+  assert.match(get('dock-ai-out').textContent, /Clip placed.*Separator unavailable/);
+});
+
+test('Wave C preserves all sound presets, strict CSP and the timeline hidden rule', () => {
+  const html = source('index.html');
+  assert.match(html, /id="dock-tab-ai"[^>]*>AI Producer</);
+  for (const id of ['prod-style', 'prod-bars', 'prod-root', 'prod-scale', 'prod-brief', 'prod-plan-preview',
+    'dock-ai-engine', 'dock-ai-takes', 'dock-take-cards', 'stem-quality-mode', 'btn-analyze-clip']) {
+    assert.equal(html.split('id="' + id + '"').length, 2, id);
+  }
+  const select = id => html.split('id="' + id + '"')[1].split('</select>')[0];
+  assert.equal(select('dock-sound-preset').match(/<option\b/g).length, 20);
+  assert.deepEqual([...select('stem-quality-mode').matchAll(/value="([^"]+)"/g)].map(m => m[1]),
+    ['auto', 'instant_dsp', 'studio_htdemucs', 'premium_roformer']);
+  assert.match(html, /style-src 'self'; img-src 'self' data:; font-src 'self'; connect-src 'none'/);
+  assert.doesNotMatch(html, /<style\b|\s(?:style|on\w+)\s*=/i);
+  for (const file of ['app.js', 'labs.js']) assert.doesNotMatch(source(file), /window\.(?:prompt|alert|confirm)\s*\(/);
+  assert.match(source('daw.css'), /\.roll-wrap \[hidden\][^{]*\{\s*display: none !important;/);
 });
 
 test('primary mix export polls the job and downloads raw FLAC pages in order', async () => {
