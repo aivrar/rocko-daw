@@ -1,4 +1,4 @@
-// Studio 10-insert Web Audio FX Rack (mirrors src/fx.py) with bypass & live metering.
+// Studio Web Audio FX rack with six slots, bypass and live metering.
 export const EFFECTS = {
   eq3: {
     low_gain: [0, -18, 18, 0.5, 'Low Gain (dB)'],
@@ -201,7 +201,7 @@ export function buildRack(ctx, chain, destination = ctx.destination) {
         const lp = keep(ctx.createBiquadFilter());
         lp.type = 'lowpass';
         lp.frequency.value = Math.min(maxFreq, p.frequency);
-        lp.Q.value = p.q;
+        lp.Q.value = 20 * Math.log10(Math.max(0.5, p.q));
         effectIn = lp;
         effectOut = lp;
         break;
@@ -210,7 +210,7 @@ export function buildRack(ctx, chain, destination = ctx.destination) {
         const hp = keep(ctx.createBiquadFilter());
         hp.type = 'highpass';
         hp.frequency.value = Math.min(maxFreq, p.frequency);
-        hp.Q.value = p.q;
+        hp.Q.value = 20 * Math.log10(Math.max(0.5, p.q));
         effectIn = hp;
         effectOut = hp;
         break;
@@ -232,7 +232,13 @@ export function buildRack(ctx, chain, destination = ctx.destination) {
         lim.release.value = p.release;
         compressors.push(lim);
         effectIn = lim;
-        effectOut = lim;
+        const cap = keep(ctx.createWaveShaper());
+        const ceiling = 10 ** (p.ceiling / 20);
+        // Clamp both polarities after the compressor's automatic makeup gain.
+        cap.curve = Float32Array.from({ length: 4097 }, (_, i) =>
+          Math.max(-ceiling, Math.min(ceiling, i / 2048 - 1)));
+        lim.connect(cap);
+        effectOut = cap;
         break;
       }
     }

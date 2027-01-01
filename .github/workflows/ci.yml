@@ -16,6 +16,11 @@ jobs:
         python-version: ["3.13", "3.14"]
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - name: Run UI tests
+        run: node --test tests/studio_tools.test.mjs
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python-version }}

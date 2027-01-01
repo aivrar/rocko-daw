@@ -9,7 +9,7 @@ import {
 } from './arrangement.js';
 import { FX_LABELS, defaultParamsFor } from './fx_rack.js';
 import { wireLabs } from './labs.js';
-import { ProPianoRoll, STEP_TICKS } from './piano_roll.js';
+import { ProPianoRoll, patternTick, STEP_TICKS } from './piano_roll.js';
 import {
   MasterScopeVisualizer,
   LedMeterState,
@@ -43,6 +43,10 @@ let rollTotalSteps = 64;
 let transportGen = 0;
 let activeRenderJobId = null;
 let renderCancelRequested = false;
+let lastMix = null;
+let downloading = false;
+let markerDraft = null;
+let selectedEq = null;
 let midiStepBuckets = new Map();
 let editChain = Promise.resolve();
 
@@ -52,6 +56,8 @@ const monitorTrackIds = new Set();
 const trackViews = new Map(); // trackId -> 'waveform' | paramName
 let recording = false;
 let recordedNotesBuffer = [];
+const heldNotes = new Map();
+let recordingFlush = null;
 let dockOpen = false;
 let dockTab = 'mix'; // 'mix' | 'roll' | 'fx' | 'ai'
 let loopRegion = null; // { startTick, endTick }
@@ -67,8 +73,20 @@ const masterMeterState = new LedMeterState();
 const $ = (id) => document.getElementById(id);
 const scopeViz = new MasterScopeVisualizer($('master-scope'), $('scope-mode-tag'));
 
-function enqueueEdit(fn) {
-  editChain = editChain.then(fn, fn);
+function isCurrent(pid) {
+  const selection = $('project-select')?.value;
+  return Boolean(pid && currentProject?.id === pid && (!selection || selection === pid));
+}
+
+async function reloadProject(pid) {
+  if (!isCurrent(pid)) return false;
+  await loadProject(pid);
+  return isCurrent(pid);
+}
+
+function enqueueEdit(fn, targetPid = currentProject?.id) {
+  const run = () => isCurrent(targetPid) ? fn(targetPid) : false;
+  editChain = editChain.then(run, run);
   return editChain;
 }
 
@@ -86,16 +104,23 @@ function reqId(prefix) {
 
 function cloneSnapshot() {
   return {
-    tracks: tracks.map((x) => ({ ...x })),
+    tracks: tracks.map(tr => ({ ...tr, fx_chain: tr.fx_chain ?? [] })),
     clips: clips.map((x) => ({ ...x })),
     notes: notes.map((x) => ({ ...x })),
     markers: markers.map((x) => ({ ...x })),
   };
 }
 
-function pushUndoSnapshot() {
-  if (!currentProject) return;
-  undoStack.push(cloneSnapshot());
+function captureUndo() {
+  const pid = currentProject.id;
+  const snapshot = cloneSnapshot();
+  return () => {
+    if (isCurrent(pid)) pushUndoSnapshot(snapshot);
+  };
+}
+
+function pushUndoSnapshot(snapshot) {
+  undoStack.push(snapshot);
   if (undoStack.length > MAX_UNDO) undoStack.shift();
   redoStack = [];
   syncUndoButtons();
@@ -111,16 +136,8 @@ function buildDiffEdits(curSnap, targetSnap) {
   const sectionsPutOrder = ['tracks', 'clips', 'notes', 'markers'];
   const sectionsDelOrder = ['notes', 'clips', 'markers', 'tracks'];
 
-  // Deletes first (children before parents so dangling references never happen)
-  for (const sec of sectionsDelOrder) {
-    const targetIds = new Set((targetSnap[sec] || []).map((r) => r.id));
-    for (const r of (curSnap[sec] || [])) {
-      if (!targetIds.has(r.id)) {
-        edits.push({ op: 'delete', section: sec, id: r.id });
-      }
-    }
-  }
-  // Puts next (parents before children)
+  // Restore parents and reassign surviving notes before deleting their old
+  // clips. The backend validates references at every batch boundary.
   for (const sec of sectionsPutOrder) {
     const curMap = new Map((curSnap[sec] || []).map((r) => [r.id, JSON.stringify(r)]));
     for (const r of (targetSnap[sec] || [])) {
@@ -130,39 +147,73 @@ function buildDiffEdits(curSnap, targetSnap) {
       }
     }
   }
+  for (const sec of sectionsDelOrder) {
+    const targetIds = new Set((targetSnap[sec] || []).map((r) => r.id));
+    for (const r of (curSnap[sec] || [])) {
+      if (!targetIds.has(r.id)) {
+        edits.push({ op: 'delete', section: sec, id: r.id });
+      }
+    }
+  }
   return edits;
 }
 
-async function applySnapshot(targetSnap, label) {
-  if (!currentProject || !targetSnap) return;
-  await enqueueEdit(async () => {
-    const edits = buildDiffEdits(cloneSnapshot(), targetSnap);
-    if (!edits.length) return;
-    // Apply in chunks of 200 edits to stay inside backend batch limits
-    for (let i = 0; i < edits.length; i += 200) {
-      const batch = edits.slice(i, i + 200);
-      await applyProjectEdits(label, () => batch);
-    }
+async function applyBatches(label, edits, pid) {
+  for (let i = 0; i < edits.length; i += 200) {
+    const batch = edits.slice(i, i + 200);
+    if (!await applyProjectEdits(label, () => batch, pid)) return false;
+  }
+  return isCurrent(pid);
+}
+
+function applySnapshot(label) {
+  return enqueueEdit(async pid => {
+    const from = label === 'undo' ? undoStack : redoStack;
+    const to = label === 'undo' ? redoStack : undoStack;
+    const target = from.at(-1);
+    if (!target) return;
+    const before = cloneSnapshot();
+    if (!await applyBatches(label, buildDiffEdits(before, target), pid)) return;
+    if (!isCurrent(pid) || from.at(-1) !== target) return;
+    from.pop();
+    to.push(before);
+    syncUndoButtons();
+    showBanner(label === 'undo' ? 'Undid last edit.' : 'Redid edit.');
   });
 }
 
-async function applyProjectEdits(prefix, buildEdits) {
-  if (!currentProject) return false;
+function queueProjectEdits(prefix, buildEdits) {
+  return enqueueEdit(async pid => {
+    const commit = captureUndo();
+    const ok = await applyProjectEdits(prefix, buildEdits, pid);
+    if (ok) commit();
+    return ok;
+  });
+}
+
+async function applyProjectEdits(prefix, buildEdits, expectedProjectId) {
   for (let attempt = 0; attempt < 2; attempt += 1) {
-    const edits = buildEdits();
-    if (!edits || !edits.length) return true;
+    if (!isCurrent(expectedProjectId)) return false;
     try {
+      const edits = buildEdits();
+      if (!edits?.length) return true;
       await api('project_edit', {
-        project_id: currentProject.id,
+        project_id: expectedProjectId,
         expected_revision: currentProject.revision,
         request_id: reqId(prefix),
         edits,
       });
-      await loadProject(currentProject.id);
-      return true;
+      if (!isCurrent(expectedProjectId)) return false;
+      return await reloadProject(expectedProjectId);
     } catch (err) {
-      if (attempt === 0 && (err.code === 'daw.revision_conflict' || /revision/i.test(err.message || ''))) {
-        await loadProject(currentProject.id);
+      if (!isCurrent(expectedProjectId)) return false;
+      if (!attempt && err.code === 'daw.revision_conflict') {
+        try {
+          if (!await reloadProject(expectedProjectId)) return false;
+        } catch (reloadError) {
+          if (isCurrent(expectedProjectId)) showBanner(reloadError.message, true);
+          return false;
+        }
         continue;
       }
       showBanner(err.message, true);
@@ -232,18 +283,19 @@ async function api(tool, args = {}, options = {}) {
 }
 
 async function refreshProjects(selectId = null) {
-  projects = [];
+  const listed = [];
   let offset = 0;
   do {
     const page = await api('project_list', { offset });
-    projects.push(...(page.projects || []));
+    listed.push(...(page.projects || []));
     offset = page.next_offset;
   } while (offset !== undefined);
+  projects = listed;
 
   if (projects.length === 0) {
     const created = await api('project_create', { name: SHOWCASE_NAME, bpm: SHOWCASE_BPM });
     await refreshProjects(created.project_id);
-    await seedCyberPulseShowcase();
+    await seedCyberPulseShowcase(created.project_id);
     return;
   }
 
@@ -289,7 +341,8 @@ function computeTotalSteps(clipList, noteList, forArrangement = false) {
   for (const n of noteList) {
     const clip = clipMap.get(n.clip_id);
     if (!clip) continue;
-    const end = (clip.start_tick || 0) + (n.start_tick || 0) + (n.length_ticks || STEP_TICKS);
+    if (clip.length_ticks > 0) continue;
+    const end = (clip.start_tick || 0) + (n.start_tick || 0) - (clip.offset_ticks || 0) + (n.length_ticks || STEP_TICKS);
     if (end > maxTick) maxTick = end;
   }
   const rawBars = Math.max(4, Math.ceil(maxTick / TICKS_PER_BAR));
@@ -299,7 +352,6 @@ function computeTotalSteps(clipList, noteList, forArrangement = false) {
 
 function rebuildMidiStepIndex() {
   midiStepBuckets = new Map();
-  const anySolo = tracks.some((t) => t.solo);
   const trackMap = new Map(tracks.map((t) => [t.id, t]));
   const clipMap = new Map(clips.map((c) => [c.id, c]));
   const maxStep = Math.max(1, transportTotalSteps);
@@ -316,33 +368,27 @@ function rebuildMidiStepIndex() {
     const clip = clipMap.get(n.clip_id);
     if (!clip || clip.muted) continue;
     const tr = trackMap.get(clip.track_id);
-    if (!tr || tr.mute) continue;
-    if (anySolo && !tr.solo) continue;
+    if (!tr) continue; // mute and solo are applied by the live strip
     const cStart = Number(clip.start_tick) || 0;
     const cLen = Number(clip.length_ticks) || 0;
     const cEnd = cLen > 0 ? cStart + cLen : Infinity;
-    const relStart = Number(n.start_tick) || 0;
-    const nLen = Math.max(STEP_TICKS, Number(n.length_ticks) || STEP_TICKS);
+    const first = patternTick(clip, n);
+    const nLen = Math.max(1, Number(n.length_ticks) || STEP_TICKS);
     const baseEv = {
       trackId: tr.id,
       voice: tr.voice || 'synth',
       pitch: n.pitch,
-      lengthTicks: nLen,
       velocity: n.velocity || 90,
       gain: tr.gain ?? 0.8,
     };
-    if (clip.loop_enabled && cLen > 0) {
-      const loopTicks = Math.max(STEP_TICKS, Number(clip.loop_length_ticks) || TICKS_PER_BAR);
-      for (let iter = 0; cStart + iter * loopTicks + relStart < cEnd; iter += 1) {
-        const absTick = cStart + iter * loopTicks + relStart;
-        const step = Math.round(absTick / STEP_TICKS);
-        if (step >= maxStep) break;
-        pushStep(step, baseEv);
-      }
-    } else {
-      const absTick = cStart + relStart;
-      if (absTick >= cEnd) continue;
-      pushStep(Math.round(absTick / STEP_TICKS), baseEv);
+    const period = clip.loop_enabled && cLen > 0 ? clip.loop_length_ticks || cLen : 0;
+    if (first < 0) continue;
+    // Buckets index the callback only. Keep each event's exact timestamp.
+    for (let tick = cStart + first; tick < cEnd && tick < maxStep * STEP_TICKS; tick += period) {
+      pushStep(Math.floor(tick / STEP_TICKS), {
+        ...baseEv, startTick: tick, lengthTicks: Math.min(nLen, cEnd - tick),
+      });
+      if (!period) break;
     }
   }
 }
@@ -549,8 +595,13 @@ async function preloadProjectAudioBuffers(
 }
 
 let lastLoad = 0;
-async function loadProject(pid) {
-  const load = ++lastLoad;
+let latestLoad;
+function loadProject(pid) {
+  latestLoad = readProjectSnapshot(pid, ++lastLoad);
+  return latestLoad;
+}
+
+async function readProjectSnapshot(pid, load) {
   let snapshot = null;
   for (let attempt = 0; attempt < 3; attempt += 1) {
     try {
@@ -581,7 +632,9 @@ async function loadProject(pid) {
       throw err;
     }
   }
-  if (load !== lastLoad) return;
+  // A host state notification may have started a newer refresh of this same
+  // project. Wait for it before a queued write reads the revision.
+  if (load !== lastLoad) return latestLoad;
   if (!snapshot) {
     throw new Error('Concurrent project edits prevented a consistent snapshot; retry load.');
   }
@@ -589,6 +642,12 @@ async function loadProject(pid) {
   const { metaR, trR, clR, noR, arR, auR, mkR } = snapshot;
   const switchedProject = currentProject?.id !== pid;
   if (switchedProject) {
+    closeMarker(false);
+    arrangement.resetViewState();
+    eqDragBand = null;
+    selectedEq = null;
+    lastMix = null;
+    $('btn-download-mix').disabled = true;
     selectedTrackId = null;
     selectedClipId = null;
     loopRegion = null;
@@ -616,13 +675,9 @@ async function loadProject(pid) {
   rollTotalSteps = computeTotalSteps(clips, notes, false);
   rebuildMidiStepIndex();
 
-  engine.setTrackRacks(tracks);
-  engine.setAutomationLanes(automation);
-  engine.setBpm(currentProject.bpm);
   engine.totalSteps = transportTotalSteps;
-  if (!switchedProject && engine.playing) {
-    engine.resyncPlayingClips();
-  }
+  engine.setBpm(currentProject.bpm);
+  engine.updateLiveArrangement({ tracks, clips, automation });
 
   if ($('bpm-input')) $('bpm-input').value = String(currentProject.bpm);
   if ($('rev-pill')) $('rev-pill').textContent = `rev ${currentProject.revision}`;
@@ -651,6 +706,8 @@ async function loadProject(pid) {
   }
 
   if (switchedProject) {
+    showBanner(recordedNotesBuffer.some(ev => ev.pid === pid)
+      ? 'Unsaved MIDI take. Press Record to retry saving.' : '', true);
     updateOledCounter(0);
     updateSelectionOled(null);
     requestAnimationFrame(() => {
@@ -664,8 +721,8 @@ async function loadProject(pid) {
   }
 }
 
-async function seedDefaultTrackIfEmpty() {
-  if (!currentProject || tracks.length > 0) return;
+async function seedDefaultTrackIfEmpty(pid) {
+  if (!isCurrent(pid) || tracks.length > 0) return;
   const edits = [
     {
       op: 'put',
@@ -691,19 +748,20 @@ async function seedDefaultTrackIfEmpty() {
       record: JSON.stringify({ id: 'c-synth', track_id: 't-synth', start_tick: 0, length_ticks: 3840, name: 'Main Pattern' }),
     },
   ];
-  await api('project_edit', {
-    project_id: currentProject.id,
-    expected_revision: currentProject.revision,
-    request_id: reqId('init'),
-    edits,
-  });
-  await loadProject(currentProject.id);
+  await applyProjectEdits('init', () => edits, pid);
 }
 
-function ensureClipForTrack(trackId) {
-  let clip = clips.find((c) => c.track_id === trackId && !c.audio_ref_id);
+function activePattern(trackId) {
+  const patterns = clips.filter(c => c.track_id === trackId && !c.audio_ref_id);
+  return patterns.find(c => c.id === selectedClipId) || patterns[0];
+}
+
+function ensureClipForTrack(trackId, clipId) {
+  let clip = clipId ? clips.find(c => c.id === clipId && c.track_id === trackId && !c.audio_ref_id)
+    : clips.find(c => c.track_id === trackId && !c.audio_ref_id);
+  if (clipId && !clip) throw new Error('The target MIDI clip was removed.');
   if (clip) return { clip, extraEdit: null };
-  const cid = `c-${trackId}-${Date.now().toString(36).slice(-4)}`;
+  const cid = reqId('c');
   clip = { id: cid, track_id: trackId, start_tick: 0, length_ticks: Math.max(3840, rollTotalSteps * STEP_TICKS), name: 'MIDI Pattern' };
   return { clip, extraEdit: { op: 'put', section: 'clips', id: cid, record: JSON.stringify(clip) } };
 }
@@ -711,24 +769,31 @@ function ensureClipForTrack(trackId) {
 // ============================================================================
 // Pro Tools Track Headers (92px exact height, 1:1 locked to Timeline Canvas!)
 // ============================================================================
-async function toggleInsertBypass(track, slotIndex) {
-  if (!currentProject || !track) return;
-  const chain = Array.isArray(track.fx_chain) ? track.fx_chain.map((fx) => ({ ...fx, params: { ...(fx.params || {}) } })) : [];
-  if (!chain[slotIndex]) return;
-  pushUndoSnapshot();
-  chain[slotIndex].enabled = chain[slotIndex].enabled === false;
-  await enqueueEdit(async () => {
+function editRack(trackId, edit) {
+  return enqueueEdit(async pid => {
+    const track = tracks.find(t => t.id === trackId);
+    if (!track) return;
+    const chain = (track.fx_chain || []).map(fx => ({ ...fx, params: { ...fx.params } }));
     try {
+      if (edit(chain) === false) return;
+      if (chain.length > 6) throw new Error('Track already has six inserts.');
+      const commit = captureUndo();
       await api('fx_chain_set', {
-        project_id: currentProject.id,
-        track_id: track.id,
-        expected_revision: currentProject.revision,
-        chain,
+        project_id: pid, track_id: trackId, expected_revision: currentProject.revision, chain,
       });
-      await loadProject(currentProject.id);
+      if (!isCurrent(pid)) return;
+      commit();
+      await reloadProject(pid);
     } catch (err) {
-      showBanner(err.message, true);
+      if (isCurrent(pid)) showBanner(err.message, true);
     }
+  });
+}
+
+function toggleInsertBypass(track, slotIndex) {
+  return editRack(track.id, chain => {
+    if (!chain[slotIndex]) return false;
+    chain[slotIndex].enabled = chain[slotIndex].enabled === false;
   });
 }
 
@@ -736,24 +801,23 @@ function buildInsertsColumn(tr, extraClass = '') {
   const col = document.createElement('div');
   col.className = extraClass || 'pt-inserts-col';
   const chain = Array.isArray(tr.fx_chain) ? tr.fx_chain : [];
-  for (let slot = 0; slot < 5; slot += 1) {
+  for (let slot = 0; slot < 6; slot += 1) {
     const fx = chain[slot] || null;
     const btn = document.createElement('button');
     btn.type = 'button';
     const isBypassed = fx && fx.enabled === false;
     btn.className = 'pt-ins-slot' + (fx ? (isBypassed ? ' bypassed' : ' loaded') : '');
-    btn.textContent = fx ? (FX_LABELS[fx.type] || fx.type) : `${String.fromCharCode(65 + slot)} ·`;
+    btn.textContent = `${String.fromCharCode(65 + slot)} ${fx ? FX_LABELS[fx.type] || fx.type : '·'}`;
     btn.title = fx
       ? `${FX_LABELS[fx.type] || fx.type} (Click: Visual FX/EQ · Right-click: Bypass)`
       : `Empty Insert Slot ${String.fromCharCode(65 + slot)} (Click to add effect)`;
     btn.addEventListener('click', (e) => {
       e.stopPropagation();
       selectedTrackId = tr.id;
+      if (fx?.type === 'eq3' && !isBypassed) selectedEq = { trackId: tr.id, slot };
       renderTracks();
       syncArrangementView();
-      if (fx && fx.type === 'eq3') {
-        setDock(true, 'fx');
-      } else if (fx) {
+      if (fx) {
         setDock(true, 'fx');
       } else {
         $('btn-fx').click();
@@ -770,6 +834,10 @@ function buildInsertsColumn(tr, extraClass = '') {
 }
 
 function renderTracks() {
+  if (selectedClipId && !clips.some(c => c.id === selectedClipId && c.track_id === selectedTrackId)) {
+    selectedClipId = null;
+    updateClipInspectorBar();
+  }
   updateRack();
   const list = $('tracks-list');
   if (!list) return;
@@ -905,7 +973,7 @@ function renderTracks() {
     if (!trackMeterStates.has(tr.id)) trackMeterStates.set(tr.id, new LedMeterState());
     trackMeterEls.set(tr.id, { vertCanvas, mixCanvas: null });
 
-    // Col 4: Inserts A-E 5-Slot Rack
+    // Track inserts A–F
     const insertsCol = buildInsertsColumn(tr);
 
     // Col 5: I/O Badge + Mini Vol & Pan Sliders
@@ -1099,9 +1167,15 @@ function renderMixConsole() {
 // ============================================================================
 // Dock Panel 3: Interactive Visual Pro-EQ 3 Frequency Curve + Track Inserts
 // ============================================================================
+function activeEqSlot(track) {
+  const chain = track?.fx_chain || [];
+  const enabled = fx => fx?.type === 'eq3' && fx.enabled !== false;
+  if (selectedEq && selectedEq.trackId === track?.id && enabled(chain[selectedEq.slot])) return selectedEq.slot;
+  return chain.findIndex(enabled);
+}
+
 function getActiveEqParams(track) {
-  const chain = Array.isArray(track?.fx_chain) ? track.fx_chain : [];
-  const eq = chain.find((fx) => fx && fx.type === 'eq3' && fx.enabled !== false);
+  const eq = track?.fx_chain?.[activeEqSlot(track)];
   const def = defaultParamsFor('eq3');
   return { ...def, ...(eq?.params || {}) };
 }
@@ -1277,6 +1351,7 @@ function wireVisualEqCanvas() {
   const canvas = $('visual-eq-canvas');
   if (!canvas) return;
   let liveParams = null;
+  let dragTarget = null;
 
   canvas.addEventListener('pointerdown', (e) => {
     const activeTrack = tracks.find((t) => t.id === selectedTrackId);
@@ -1301,6 +1376,7 @@ function wireVisualEqCanvas() {
     }
     if (!best) return;
     eqDragBand = best;
+    dragTarget = { pid: currentProject.id, trackId: activeTrack.id, slot: activeEqSlot(activeTrack) };
     canvas.setPointerCapture?.(e.pointerId);
     drawVisualEqCurve(liveParams);
   });
@@ -1328,191 +1404,172 @@ function wireVisualEqCanvas() {
     const savedParams = { ...liveParams };
     eqDragBand = null;
     liveParams = null;
-    const activeTrack = tracks.find((t) => t.id === selectedTrackId);
-    if (!activeTrack) return;
-    pushUndoSnapshot();
-    const chain = Array.isArray(activeTrack.fx_chain)
-      ? activeTrack.fx_chain.map((fx) => ({ ...fx, params: { ...(fx.params || {}) } }))
-      : [];
-    const eqIdx = chain.findIndex((fx) => fx.type === 'eq3');
-    if (eqIdx >= 0) {
-      chain[eqIdx].params = savedParams;
-      chain[eqIdx].enabled = true;
-    } else if (chain.length < 6) {
-      chain.unshift({ type: 'eq3', params: savedParams, enabled: true });
-    }
-    await enqueueEdit(async () => {
-      try {
-        await api('fx_chain_set', {
-          project_id: currentProject.id,
-          track_id: activeTrack.id,
-          expected_revision: currentProject.revision,
-          chain,
-        });
-        await loadProject(currentProject.id);
-      } catch (err) {
-        showBanner(err.message, true);
+    const { pid, trackId, slot } = dragTarget;
+    dragTarget = null;
+    if (!isCurrent(pid)) return;
+    await editRack(trackId, chain => {
+      if (slot < 0) {
+        chain.push({ type: 'eq3', params: savedParams, enabled: true });
+      } else {
+        if (chain[slot]?.type !== 'eq3' || chain[slot].enabled === false) {
+          throw new Error('The EQ slot changed. Retry the edit.');
+        }
+        chain[slot].params = savedParams;
       }
     });
   };
   canvas.addEventListener('pointerup', finishEqDrag);
-  canvas.addEventListener('pointercancel', finishEqDrag);
+  canvas.addEventListener('pointercancel', () => {
+    eqDragBand = liveParams = dragTarget = null;
+    drawVisualEqCurve();
+  });
 }
 
 // ============================================================================
 // Clip Mutations: Move, Trim, Fade, Gain, Split, Duplicate, Delete, Audio Import
 // ============================================================================
 async function updateTrack(trackId, updated) {
-  return enqueueEdit(() =>
-    applyProjectEdits('tr', () => {
-      const latest = tracks.find((t) => t.id === trackId) || {};
-      return [{ op: 'put', section: 'tracks', id: trackId, record: JSON.stringify({ ...latest, ...updated }) }];
-    }),
-  );
+  return queueProjectEdits('tr', () => {
+    const latest = tracks.find(t => t.id === trackId);
+    if (!latest) return [];
+    return [{ op: 'put', section: 'tracks', id: trackId, record: JSON.stringify({ ...latest, ...updated }) }];
+  });
 }
 
 async function mutateClip(clip, patch) {
   if (!currentProject || !clip) return;
-  pushUndoSnapshot();
-  return enqueueEdit(() =>
-    applyProjectEdits('clmut', () => {
-      const latest = clips.find((c) => c.id === clip.id);
-      if (!latest) return [];
-      return [{ op: 'put', section: 'clips', id: latest.id, record: JSON.stringify({ ...latest, ...patch }) }];
-    }),
-  );
+  return queueProjectEdits('clmut', () => {
+    const latest = clips.find(c => c.id === clip.id);
+    if (!latest) return [];
+    return [{ op: 'put', section: 'clips', id: latest.id, record: JSON.stringify({ ...latest, ...patch }) }];
+  });
 }
 
-async function splitClipAtTick(clip, splitTick) {
-  if (!currentProject || !clip) return;
-  const cs = Number(clip.start_tick) || 0;
-  const cl = Number(clip.length_ticks) || TICKS_PER_BAR;
-  const ce = cs + cl;
+// Older hosts have only project_edit. Preserve every note, in dependency order.
+function legacyClipEdits(action, { track_id, clip_id, split_tick }, newId) {
+  const put = (section, record) => ({ op: 'put', section, id: record.id, record: JSON.stringify(record) });
+  const remove = (section, id) => ({ op: 'delete', section, id });
+  if (action === 'clear_track_notes') {
+    const ids = new Set(clips.filter(c => c.track_id === track_id).map(c => c.id));
+    return notes.filter(n => ids.has(n.clip_id)).map(n => remove('notes', n.id));
+  }
+  const clip = clips.find(c => c.id === clip_id);
+  if (!clip) throw new Error('Clip no longer exists.');
+  const children = notes.filter(n => n.clip_id === clip_id);
+  if (action === 'delete') {
+    return [...children.map(n => remove('notes', n.id)), remove('clips', clip_id)];
+  }
+  const end = (clip.start_tick || 0) + clip.length_ticks;
+  const copy = { ...clip, id: newId, start_tick: end };
+  const edits = [];
+  if (action === 'split') {
+    const left = split_tick - (clip.start_tick || 0);
+    if (left <= 0 || split_tick >= end) throw new Error('Split point outside clip.');
+    edits.push(put('clips', { ...clip, length_ticks: left, fade_out_ticks: 0 }));
+    const offset = (clip.offset_ticks || 0) + left;
+    Object.assign(copy, {
+      start_tick: split_tick, length_ticks: end - split_tick, fade_in_ticks: 0,
+      offset_ticks: clip.loop_enabled && clip.loop_length_ticks ? offset % clip.loop_length_ticks : offset,
+    });
+  }
+  edits.push(put('clips', copy));
+  for (const n of children) {
+    if (action === 'split' && !clip.loop_enabled) {
+      const tick = (n.start_tick || 0) - copy.offset_ticks;
+      if (tick >= 0) edits.push(put('notes', { ...n, clip_id: newId }));
+      else if (tick + n.length_ticks > 0) {
+        edits.push(put('notes', { ...n, length_ticks: -tick }));
+        edits.push(put('notes', { ...n, id: reqId('n'), clip_id: newId,
+          start_tick: copy.offset_ticks, length_ticks: tick + n.length_ticks }));
+      }
+    } else {
+      edits.push(put('notes', { ...n, id: reqId('n'), clip_id: newId }));
+    }
+  }
+  return edits;
+}
+
+function runClipAction(action, target) {
+  return enqueueEdit(async pid => {
+    const commit = captureUndo();
+    let result;
+    try {
+      try {
+        result = await api('clip_action', {
+          project_id: pid, expected_revision: currentProject.revision,
+          request_id: reqId(action), action, ...target,
+        });
+      } catch (err) {
+        if (!isCurrent(pid)) return;
+        const unavailable = /(?:^|\.)(?:unknown_tool|tool_not_found|unsupported_tool)$/.test(err.code)
+          || /unknown tool|tool (?:not found|unavailable)|unsupported tool/i.test(err.message);
+        if (!unavailable) throw err;
+        const newId = reqId('c');
+        const edits = legacyClipEdits(action, target, newId);
+        if (!await applyBatches(action, edits, pid)) return;
+        result = { clip_id: newId };
+      }
+      if (!isCurrent(pid)) return;
+      commit();
+      if (selectedClipId === target.clip_id && action !== 'clear_track_notes') {
+        selectedClipId = action === 'delete' ? null : result.clip_id || target.clip_id;
+      }
+      await reloadProject(pid);
+    } catch (err) {
+      if (isCurrent(pid)) showBanner(err.message, true);
+    }
+  });
+}
+
+function splitClipAtTick(clip, splitTick) {
   const cut = Math.round(splitTick);
-  if (cut <= cs + 60 || cut >= ce - 60) {
-    showBanner('Place playhead or Split tool inside the clip to slice it.');
+  const start = clip?.start_tick || 0;
+  if (!clip || cut <= start || cut >= start + clip.length_ticks) {
+    showBanner('Place the playhead inside the clip to split it.');
     return;
   }
-  pushUndoSnapshot();
-  const leftLen = cut - cs;
-  const rightLen = ce - cut;
-  const newClipId = `c-sp-${Date.now().toString(36).slice(-5)}`;
-
-  await enqueueEdit(() =>
-    applyProjectEdits('split', () => {
-      const latest = clips.find((c) => c.id === clip.id);
-      if (!latest) return [];
-      const edits = [];
-      const leftRec = { ...latest, length_ticks: leftLen, fade_out_ticks: 0 };
-      const origOff = Number(latest.offset_ticks) || 0;
-      const loopLen = Number(latest.loop_length_ticks) || 0;
-      const newOff = latest.loop_enabled && loopLen > 0
-        ? (origOff + leftLen) % loopLen
-        : origOff + leftLen;
-      const rightRec = {
-        ...latest,
-        id: newClipId,
-        name: `${latest.name || 'Region'} B`,
-        start_tick: cut,
-        length_ticks: rightLen,
-        offset_ticks: latest.audio_ref_id ? newOff : 0,
-        fade_in_ticks: 0,
-      };
-      edits.push({ op: 'put', section: 'clips', id: latest.id, record: JSON.stringify(leftRec) });
-      edits.push({ op: 'put', section: 'clips', id: newClipId, record: JSON.stringify(rightRec) });
-
-      // If MIDI clip, redistribute notes across left & right clips!
-      if (!latest.audio_ref_id) {
-        const cNotes = notes.filter((n) => n.clip_id === latest.id);
-        for (const n of cNotes) {
-          const ns = Number(n.start_tick) || 0;
-          const nl = Number(n.length_ticks) || STEP_TICKS;
-          if (ns >= leftLen) {
-            edits.push({
-              op: 'put',
-              section: 'notes',
-              id: n.id,
-              record: JSON.stringify({ ...n, clip_id: newClipId, start_tick: ns - leftLen }),
-            });
-          } else if (ns + nl > leftLen) {
-            edits.push({
-              op: 'put',
-              section: 'notes',
-              id: n.id,
-              record: JSON.stringify({ ...n, length_ticks: Math.max(60, leftLen - ns) }),
-            });
-          }
-        }
-      }
-      return edits;
-    }),
-  );
-  selectedClipId = newClipId;
-  syncArrangementView();
-  showBanner(`Split "${clip.name || clip.id}" at ${formatBarBeatTick(cut)}.`);
+  return runClipAction('split', { clip_id: clip.id, split_tick: cut });
 }
 
-async function duplicateSelectedClip() {
-  const clip = clips.find((c) => c.id === selectedClipId);
-  if (!currentProject || !clip) {
-    showBanner('Click a clip on the timeline first to duplicate it.');
-    return;
-  }
-  pushUndoSnapshot();
-  const newId = `c-dup-${Date.now().toString(36).slice(-5)}`;
-  const nextStart = (Number(clip.start_tick) || 0) + (Number(clip.length_ticks) || TICKS_PER_BAR);
-  await enqueueEdit(() =>
-    applyProjectEdits('dup', () => {
-      const latest = clips.find((c) => c.id === clip.id);
-      if (!latest) return [];
-      const edits = [
-        { op: 'put', section: 'clips', id: newId, record: JSON.stringify({ ...latest, id: newId, start_tick: nextStart }) },
-      ];
-      if (!latest.audio_ref_id) {
-        notes
-          .filter((n) => n.clip_id === latest.id)
-          .slice(0, 180)
-          .forEach((n, idx) => {
-            const nid = `n-dup-${newId}-${idx}`;
-            edits.push({ op: 'put', section: 'notes', id: nid, record: JSON.stringify({ ...n, id: nid, clip_id: newId }) });
-          });
-      }
-      return edits;
-    }),
-  );
-  selectedClipId = newId;
-  syncArrangementView();
+function duplicateSelectedClip() {
+  if (!selectedClipId) return showBanner('Select a clip to duplicate.');
+  return runClipAction('duplicate', { clip_id: selectedClipId });
 }
 
-async function deleteSelectedClip() {
-  const clip = clips.find((c) => c.id === selectedClipId);
-  if (!currentProject || !clip) {
-    showBanner('Select a clip first to delete it.');
-    return;
-  }
-  pushUndoSnapshot();
-  await enqueueEdit(() =>
-    applyProjectEdits('delcl', () => {
-      const edits = notes
-        .filter((n) => n.clip_id === clip.id)
-        .slice(0, 195)
-        .map((n) => ({ op: 'delete', section: 'notes', id: n.id }));
-      edits.push({ op: 'delete', section: 'clips', id: clip.id });
-      return edits;
-    }),
-  );
-  selectedClipId = null;
-  syncArrangementView();
+function deleteSelectedClip() {
+  if (!selectedClipId) return showBanner('Select a clip to delete.');
+  return runClipAction('delete', { clip_id: selectedClipId });
 }
 
-async function addMarkerFlag(tick, kind = 'section') {
+function addMarkerFlag(tick, kind = 'section') {
   if (!currentProject) return;
-  const count = markers.filter((m) => (m.kind === 'chord') === (kind === 'chord')).length + 1;
-  const defaultName = kind === 'chord' ? 'Fm9' : `Section ${count}`;
-  const entered = window.prompt(kind === 'chord' ? 'Chord symbol (e.g. Fm9, DbMaj7, Eb6):' : 'Section marker name:', defaultName);
-  if (!entered || !entered.trim()) return;
-  pushUndoSnapshot();
-  const mid = `m-${Date.now().toString(36).slice(-5)}`;
+  const count = markers.filter(m => m.kind === kind).length + 1;
+  const trigger = kind === 'chord' ? $('btn-add-chord-flag') : $('btn-add-marker-flag');
+  markerDraft = { pid: currentProject.id, tick, trigger };
+  $('marker-kind-select').value = kind;
+  const input = $('marker-name-input');
+  input.value = kind === 'chord' ? 'Fm9' : `Section ${count}`;
+  $('marker-popover').hidden = false;
+  input.focus();
+  input.select();
+}
+
+function closeMarker(restore = true) {
+  $('marker-popover').hidden = true;
+  if (restore) markerDraft?.trigger?.focus();
+  markerDraft = null;
+}
+
+function confirmMarker(event) {
+  event.preventDefault();
+  if (!markerDraft || !isCurrent(markerDraft.pid)) return;
+  const entered = $('marker-name-input').value.trim();
+  if (!entered) return $('marker-name-input').focus();
+  const { tick } = markerDraft;
+  const kind = $('marker-kind-select').value;
+  const count = markers.filter(m => m.kind === kind).length + 1;
+  closeMarker();
+  const mid = reqId('m');
   const palette = ['#f59e0b', '#22d3ee', '#a855f7', '#10b981', '#f43f5e', '#38bdf8'];
   const rec = {
     id: mid,
@@ -1521,9 +1578,7 @@ async function addMarkerFlag(tick, kind = 'section') {
     kind: kind === 'chord' ? 'chord' : 'section',
     color: kind === 'chord' ? '#a3e635' : palette[(count - 1) % palette.length],
   };
-  await enqueueEdit(() =>
-    applyProjectEdits('mark', () => [{ op: 'put', section: 'markers', id: mid, record: JSON.stringify(rec) }]),
-  );
+  return queueProjectEdits('mark', () => [{ op: 'put', section: 'markers', id: mid, record: JSON.stringify(rec) }]);
 }
 
 // ============================================================================
@@ -1573,11 +1628,16 @@ function bytesToBase64(bytes) {
 
 async function importLocalAudioFile(file) {
   if (!currentProject || !file) return;
+  const targetPid = currentProject.id;
+  const targetTrackId = selectedTrackId;
+  const startTick = Math.max(0, Math.round(arrangement.cursorTick || 0));
   showBanner(`Decoding "${file.name}"…`);
   try {
     const ctx = engine.ensureCtx();
     const rawBuf = await file.arrayBuffer();
+    if (!isCurrent(targetPid)) return;
     const decoded = await ctx.decodeAudioData(rawBuf.slice(0));
+    if (!isCurrent(targetPid)) return;
     const wavBytes = encodeStereoWavPcm16(decoded);
     const uploadId = `up-${Date.now().toString(36)}`;
     const CHUNK = 21000; // safe base64 chunk size (< 30 KB JSON)
@@ -1590,7 +1650,7 @@ async function importLocalAudioFile(file) {
       const pct = Math.round((end / wavBytes.length) * 100);
       showBanner(`Uploading "${file.name}" (${pct}%)…`);
       const payload = {
-        project_id: currentProject.id,
+        project_id: targetPid,
         expected_revision: rev,
         request_id: reqId('aup'),
         upload_id: uploadId,
@@ -1598,14 +1658,16 @@ async function importLocalAudioFile(file) {
         offset: off,
         base64: bytesToBase64(wavBytes.subarray(off, end)),
         done,
-        start_tick: Math.max(0, Math.round(arrangement.cursorTick || 0)),
+        start_tick: startTick,
       };
-      if (selectedTrackId) payload.track_id = selectedTrackId;
+      if (targetTrackId) payload.track_id = targetTrackId;
       res = await api('audio_import_chunk', payload);
+      if (!isCurrent(targetPid)) return;
+      if (res.next_offset !== end) throw new Error('Unexpected audio upload offset.');
       off = res.next_offset;
       if (Number.isFinite(res.revision)) rev = res.revision;
     }
-    await loadProject(currentProject.id);
+    if (!await reloadProject(targetPid)) return;
     showBanner(`Imported "${file.name}" (${res?.duration_s || '?'}s) onto timeline!`);
   } catch (err) {
     showBanner(`Audio import failed: ${err.message}`, true);
@@ -1615,49 +1677,71 @@ async function importLocalAudioFile(file) {
 // ============================================================================
 // Live MIDI Keyboard / Piano Recording (R-armed + ● Rec)
 // ============================================================================
-async function flushRecordedMidiNotes() {
-  if (!recordedNotesBuffer.length || !currentProject) return;
-  const captured = recordedNotesBuffer.slice();
-  recordedNotesBuffer = [];
-  const byTrack = new Map();
-  for (const ev of captured) {
-    if (!byTrack.has(ev.trackId)) byTrack.set(ev.trackId, []);
-    byTrack.get(ev.trackId).push(ev);
-  }
-  pushUndoSnapshot();
-  await enqueueEdit(() =>
-    applyProjectEdits('rec', () => {
-      const edits = [];
-      for (const [tid, list] of byTrack) {
-        const { clip, extraEdit } = ensureClipForTrack(tid);
-        const maxEnd = list.reduce((m, e) => Math.max(m, e.tick + e.lengthTicks), clip.length_ticks || 3840);
-        if (extraEdit || maxEnd > (clip.length_ticks || 0)) {
-          edits.push({ op: 'put', section: 'clips', id: clip.id, record: JSON.stringify({ ...clip, length_ticks: maxEnd }) });
-        }
-        list.forEach((ev, idx) => {
-          const nid = `n-rec-${Date.now().toString(36).slice(-4)}-${idx}`;
-          edits.push({
-            op: 'put',
-            section: 'notes',
-            id: nid,
-            record: JSON.stringify({
-              id: nid,
-              clip_id: clip.id,
-              pitch: ev.pitch,
-              start_tick: Math.max(0, ev.tick - (clip.start_tick || 0)),
-              length_ticks: ev.lengthTicks,
-              velocity: ev.velocity,
-            }),
-          });
-        });
-      }
-      return edits;
-    }),
-  );
-  showBanner(`Recorded ${captured.length} quantized MIDI note${captured.length === 1 ? '' : 's'}!`);
+function releaseKey(code) {
+  const ev = heldNotes.get(code);
+  if (!ev) return;
+  heldNotes.delete(code);
+  ev.lengthTicks = Math.max(1, Math.round((engine.ctx.currentTime - ev.started) * ev.ticksPerSec));
 }
 
-function triggerLiveMidiPitch(pitch, velocity = 104) {
+function finishRecording() {
+  if (!recording) return;
+  recording = false;
+  $('btn-record')?.classList.remove('recording');
+  for (const code of heldNotes.keys()) releaseKey(code);
+  return flushRecordedMidiNotes();
+}
+
+async function flushRecordedMidiNotes() {
+  const pid = currentProject?.id;
+  const captured = recordedNotesBuffer.filter(ev => ev.pid === pid);
+  if (!captured.length || !pid) return;
+  if (recordingFlush) return recordingFlush;
+  recordingFlush = enqueueEdit(async () => {
+    const commit = captureUndo();
+    const groups = new Map();
+    for (const ev of captured) {
+      if (!groups.has(ev.clipId)) groups.set(ev.clipId, []);
+      groups.get(ev.clipId).push(ev);
+    }
+    const edits = [];
+    for (const [clipId, list] of groups) {
+      const { trackId, newClip } = list[0];
+      const saved = clips.find(c => c.id === clipId && c.track_id === trackId);
+      const clip = saved || newClip;
+      if (!clip || !tracks.some(t => t.id === trackId)) throw new Error('Recording target no longer exists.');
+      let length = clip.length_ticks || 0;
+      const noteEdits = list.map(ev => {
+        const rel = Math.max(0, ev.tick - (clip.start_tick || 0));
+        let start = rel + (clip.offset_ticks || 0);
+        if (clip.loop_enabled && clip.loop_length_ticks) start %= clip.loop_length_ticks;
+        length = Math.max(length, rel + ev.lengthTicks);
+        const record = { id: ev.id, clip_id: clipId, pitch: ev.pitch,
+          start_tick: start, length_ticks: ev.lengthTicks, velocity: ev.velocity };
+        return { op: 'put', section: 'notes', id: ev.id, record: JSON.stringify(record) };
+      });
+      if (!saved || length > clip.length_ticks) {
+        edits.push({ op: 'put', section: 'clips', id: clipId, record: JSON.stringify({ ...clip, length_ticks: length }) });
+      }
+      for (const edit of noteEdits) edits.push(edit);
+    }
+    if (!await applyBatches('rec', edits, pid)) return false;
+    commit();
+    return true;
+  }, pid);
+  try {
+    if (!await recordingFlush) throw new Error('The take was not fully saved.');
+    const persisted = new Set(captured);
+    recordedNotesBuffer = recordedNotesBuffer.filter(ev => !persisted.has(ev));
+    if (isCurrent(pid)) showBanner(`Recorded ${captured.length} MIDI notes.`);
+  } catch (err) {
+    if (isCurrent(pid)) showBanner(`${err.message} MIDI kept in memory. Press Record to retry.`, true);
+  } finally {
+    recordingFlush = null;
+  }
+}
+
+function triggerLiveMidiPitch(pitch, velocity = 104, code = null) {
   const armedId = armedTrackIds.size > 0
     ? [...armedTrackIds][0]
     : (monitorTrackIds.size > 0 ? [...monitorTrackIds][0] : selectedTrackId);
@@ -1668,15 +1752,18 @@ function triggerLiveMidiPitch(pitch, velocity = 104) {
   if (dockOpen && dockTab === 'roll') pianoRoll.flashPitches([{ pitch }]);
   if (recording && engine.playing && armedTrackIds.has(tr.id)) {
     const rawTick = Math.max(0, engine.getFractionalStep() * STEP_TICKS);
-    const grid = Math.max(120, arrangement.gridTicks || 240);
-    const snappedTick = Math.round(rawTick / grid) * grid;
-    recordedNotesBuffer.push({
-      trackId: tr.id,
-      pitch,
-      tick: snappedTick,
-      lengthTicks: Math.max(STEP_TICKS, grid),
-      velocity,
-    });
+    const pid = currentProject.id;
+    const tick = Math.round(rawTick);
+    const clip = activePattern(tr.id);
+    const newClip = !clip && (recordedNotesBuffer.find(ev => ev.pid === pid && ev.trackId === tr.id)?.newClip
+      || ensureClipForTrack(tr.id).clip);
+    const ev = {
+      id: reqId('n-rec'), pid, trackId: tr.id, clipId: clip?.id || newClip.id, newClip,
+      pitch, tick, velocity, lengthTicks: arrangement.gridTicks || STEP_TICKS,
+      started: engine.ctx.currentTime, ticksPerSec: engine.bpm * 8,
+    };
+    recordedNotesBuffer.push(ev);
+    if (code) heldNotes.set(code, ev);
   }
 }
 
@@ -1715,6 +1802,7 @@ function renderRoll() {
     clips,
     notes,
     selectedTrackId,
+    activeClipId: activePattern(selectedTrackId)?.id ?? null,
     totalSteps: rollTotalSteps,
   });
 }
@@ -1733,62 +1821,46 @@ async function toggleCell(pitch, step, existing) {
     engine.playNote(activeTrack?.voice || 'synth', pitch, 0.24, 100, activeTrack?.gain ?? 0.8, trackId);
     if ($('lcd-sr')) $('lcd-sr').textContent = engine.getSampleRateKhz();
   }
-  pushUndoSnapshot();
-  return enqueueEdit(() =>
-    applyProjectEdits('cell', () => {
-      const trackClips = new Set(clips.filter((c) => c.track_id === trackId).map((c) => c.id));
-      const curExisting = existing
-        ? notes.find((n) => n.id === existing.id)
-        : notes.find((n) => trackClips.has(n.clip_id) && n.pitch === pitch && Math.round((n.start_tick || 0) / STEP_TICKS) === step);
-      const edits = [];
-      if (curExisting) {
-        edits.push({ op: 'delete', section: 'notes', id: curExisting.id });
-      } else {
-        const { clip, extraEdit } = ensureClipForTrack(trackId);
-        if (extraEdit) edits.push(extraEdit);
-        const nid = `n-${trackId}-${pitch}-${step}`;
-        const lenSteps = defaultNoteLengthSteps(activeTrack?.voice);
-        edits.push({
-          op: 'put',
-          section: 'notes',
-          id: nid,
-          record: JSON.stringify({
-            id: nid,
-            clip_id: clip.id,
-            pitch,
-            start_tick: step * STEP_TICKS,
-            length_ticks: STEP_TICKS * lenSteps,
-            velocity: 100,
-          }),
-        });
-      }
-      return edits;
-    }),
-  );
+  const targetClipId = activePattern(trackId)?.id;
+  return queueProjectEdits('cell', () => {
+    if (existing) {
+      if (existing.clip_id !== targetClipId) return [];
+      return [{ op: 'delete', section: 'notes', id: existing.id }];
+    }
+    const { clip, extraEdit } = ensureClipForTrack(trackId, targetClipId);
+    const edits = [];
+    const length = STEP_TICKS * defaultNoteLengthSteps(activeTrack?.voice);
+    const tick = Math.round(step * STEP_TICKS);
+    let start = tick + (clip.offset_ticks || 0);
+    if (clip.loop_enabled && clip.loop_length_ticks) start %= clip.loop_length_ticks;
+    if (extraEdit || tick + length > clip.length_ticks) {
+      edits.push({ op: 'put', section: 'clips', id: clip.id,
+        record: JSON.stringify({ ...clip, length_ticks: Math.max(clip.length_ticks, tick + length) }) });
+    }
+    const nid = reqId('n');
+    edits.push({ op: 'put', section: 'notes', id: nid, record: JSON.stringify({
+      id: nid, clip_id: clip.id, pitch, start_tick: start, length_ticks: length, velocity: 100,
+    }) });
+    return edits;
+  });
 }
 
 async function resizeNote(note, newLengthTicks) {
   if (!currentProject || !note) return;
-  pushUndoSnapshot();
-  return enqueueEdit(() =>
-    applyProjectEdits('nlen', () => {
-      const latest = notes.find((n) => n.id === note.id);
-      if (!latest) return [];
-      return [{ op: 'put', section: 'notes', id: latest.id, record: JSON.stringify({ ...latest, length_ticks: Math.max(STEP_TICKS, newLengthTicks) }) }];
-    }),
-  );
+  return queueProjectEdits('nlen', () => {
+    const latest = notes.find((n) => n.id === note.id);
+    if (!latest) return [];
+    return [{ op: 'put', section: 'notes', id: latest.id, record: JSON.stringify({ ...latest, length_ticks: Math.max(1, Math.round(newLengthTicks)) }) }];
+  });
 }
 
 async function changeNoteVelocity(note, newVelocity) {
   if (!currentProject || !note) return;
-  pushUndoSnapshot();
-  return enqueueEdit(() =>
-    applyProjectEdits('nvel', () => {
-      const latest = notes.find((n) => n.id === note.id);
-      if (!latest) return [];
-      return [{ op: 'put', section: 'notes', id: latest.id, record: JSON.stringify({ ...latest, velocity: Math.max(1, Math.min(127, Math.round(newVelocity))) }) }];
-    }),
-  );
+  return queueProjectEdits('nvel', () => {
+    const latest = notes.find((n) => n.id === note.id);
+    if (!latest) return [];
+    return [{ op: 'put', section: 'notes', id: latest.id, record: JSON.stringify({ ...latest, velocity: Math.max(1, Math.min(127, Math.round(newVelocity))) }) }];
+  });
 }
 
 function scheduleForStep(step) {
@@ -1882,7 +1954,8 @@ async function startTransport(startStep = null) {
     }
   };
 
-  engine.start(scheduleForStep, resolvedStartStep, () => ({ clips, tracks }));
+  engine.onEnded = finishRecording;
+  engine.start(scheduleForStep, resolvedStartStep, () => ({ clips, tracks }), { exactMidi: true });
   $('btn-play')?.classList.add('playing');
   if ($('lcd-sr')) $('lcd-sr').textContent = engine.getSampleRateKhz();
 }
@@ -1891,25 +1964,32 @@ function stopTransport() {
   transportGen += 1;
   engine.stop();
   $('btn-play')?.classList.remove('playing');
-  if (recording) {
-    recording = false;
-    $('btn-record')?.classList.remove('recording');
-    flushRecordedMidiNotes().catch((err) => showBanner(err.message, true));
-  }
+  finishRecording();
   arrangement.setPlayhead(-1);
   if (dockOpen && dockTab === 'roll') pianoRoll.setPlayhead(-1);
 }
 
-async function seedCyberPulseShowcase() {
-  if (!currentProject) return;
-  const { batches, data } = buildShowcaseBatches(currentProject.id, tracks, clips, notes);
-  await enqueueEdit(async () => {
+async function createShowcase() {
+  const previousId = currentProject?.id;
+  const created = await api('project_create', { name: SHOWCASE_NAME, bpm: SHOWCASE_BPM });
+  if (previousId && !isCurrent(previousId)) return;
+  await refreshProjects(created.project_id);
+  await seedCyberPulseShowcase(created.project_id);
+}
+
+async function seedCyberPulseShowcase(targetPid) {
+  if (!isCurrent(targetPid) || tracks.length || clips.length || notes.length) return;
+  const { batches, data } = buildShowcaseBatches(targetPid);
+  const ok = await enqueueEdit(async () => {
     for (const batch of batches) {
-      await applyProjectEdits('showcase', () => batch);
+      if (!await applyProjectEdits('showcase', () => batch, targetPid)) return false;
     }
-  });
+    return true;
+  }, targetPid);
+  if (!ok || !isCurrent(targetPid)) return;
   selectedTrackId = data.defaultTrackId;
-  await loadProject(currentProject.id);
+  renderTracks();
+  syncArrangementView();
   showBanner(`Loaded 5-track "${data.name}" (${data.tracks.length} tracks · ${data.notes.length} notes · 4 bars in D minor). Hit Play!`);
 }
 
@@ -1983,6 +2063,7 @@ const arrangement = new ArrangementTimeline($('arrange-canvas'), $('arrange-scro
   onSelectClip: (clip) => {
     selectedClipId = clip?.id || null;
     updateClipInspectorBar();
+    if (dockOpen && dockTab === 'roll') renderRoll();
   },
   onOpenMidiClip: (clip) => {
     selectedTrackId = clip.track_id;
@@ -2004,6 +2085,7 @@ const arrangement = new ArrangementTimeline($('arrange-canvas'), $('arrange-scro
     } else {
       engine.setLoopRegion(0, 0);
     }
+    engine.resyncPlayingClips();
   },
   onAddMarker: ({ tick, kind }) => addMarkerFlag(tick, kind),
   onScrollVertical: (top) => {
@@ -2046,7 +2128,7 @@ const arrangement = new ArrangementTimeline($('arrange-canvas'), $('arrange-scro
         };
         if (existing?.id) payload.lane_id = existing.id;
         await api('automation_set', payload);
-        await loadProject(targetPid);
+        await reloadProject(targetPid);
       } catch (err) {
         showBanner(err.message, true);
       }
@@ -2068,9 +2150,66 @@ function setToolUI(tool) {
   });
 }
 
+function downloadBlob(blob, name) {
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement('a');
+  link.href = url;
+  link.download = name;
+  link.click();
+  setTimeout(() => URL.revokeObjectURL(url), 30000);
+}
+
+async function downloadMix() {
+  const mix = lastMix;
+  if (!mix || downloading || !isCurrent(mix.pid)) return;
+  downloading = true;
+  $('btn-download-mix').disabled = true;
+  $('btn-render').disabled = true;
+  $('btn-arr-render').disabled = true;
+  try {
+    const chunks = [];
+    let offset = 0;
+    let total;
+    do {
+      const page = await api('audio_read', {
+        project_id: mix.pid, relative_path: mix.path, offset, limit: 25500, preview: false,
+      });
+      if (mix !== lastMix || !isCurrent(mix.pid)) return;
+      total ??= page.total_bytes;
+      const bytes = Uint8Array.from(atob(page.base64), c => c.charCodeAt(0));
+      if (!bytes.length || page.total_bytes !== total || page.next_offset !== offset + bytes.length
+          || page.next_offset > total || page.done !== (page.next_offset === total)) {
+        throw new Error('Incomplete mix download. Retry Download Mix.');
+      }
+      chunks.push(bytes);
+      offset = page.next_offset;
+      showBanner(`Downloading mix · ${Math.floor(100 * offset / total)}%`);
+    } while (offset < total);
+    const name = mix.path.split('/').pop();
+    const type = /\.flac$/i.test(name) ? 'audio/flac' : 'audio/wav';
+    downloadBlob(new Blob(chunks, { type }), name);
+    showBanner(`Download requested for ${name}.`);
+  } catch (err) {
+    if (mix === lastMix) showBanner(err.message, true);
+  } finally {
+    downloading = false;
+    $('btn-download-mix').disabled = !lastMix;
+    $('btn-render').disabled = false;
+    $('btn-arr-render').disabled = false;
+  }
+}
+
 function wireEvents() {
-  $('project-select').addEventListener('change', (event) =>
-    loadProject(event.target.value).catch((err) => showBanner(err.message, true)));
+  $('project-select').addEventListener('change', async event => {
+    const targetPid = event.target.value;
+    try {
+      await loadProject(targetPid);
+    } catch (err) {
+      if ($('project-select').value !== targetPid) return;
+      $('project-select').value = currentProject?.id || '';
+      showBanner(err.message, true);
+    }
+  });
 
   // Mouse wheel over Track Headers forwards directly into timeline scroll (1:1 lockstep!)
   $('tracks-list')?.addEventListener('wheel', (e) => {
@@ -2089,26 +2228,24 @@ function wireEvents() {
   $('grid-select')?.addEventListener('change', (e) => arrangement.setGridTicks(Number(e.target.value)));
 
   // Marker & Chord Flags in Ruler Legends
+  $('marker-popover').addEventListener('submit', confirmMarker);
+  $('marker-cancel').addEventListener('click', () => closeMarker());
+  $('marker-popover').addEventListener('keydown', event => {
+    event.stopPropagation();
+    if (event.key === 'Escape') {
+      event.preventDefault();
+      closeMarker();
+    } else if (event.key === 'Enter' && event.target.tagName !== 'BUTTON' && !event.isComposing) {
+      event.preventDefault();
+      $('marker-popover').requestSubmit();
+    }
+  });
   $('btn-add-marker-flag')?.addEventListener('click', () => addMarkerFlag(arrangement.cursorTick || 0, 'section'));
   $('btn-add-chord-flag')?.addEventListener('click', () => addMarkerFlag(arrangement.cursorTick || 0, 'chord'));
 
   // Edit History & Clip Action Toolbar
-  $('btn-undo')?.addEventListener('click', async () => {
-    const prev = undoStack.pop();
-    if (!prev) return;
-    redoStack.push(cloneSnapshot());
-    syncUndoButtons();
-    await applySnapshot(prev, 'undo');
-    showBanner('Undid last edit.');
-  });
-  $('btn-redo')?.addEventListener('click', async () => {
-    const next = redoStack.pop();
-    if (!next) return;
-    undoStack.push(cloneSnapshot());
-    syncUndoButtons();
-    await applySnapshot(next, 'redo');
-    showBanner('Redid edit.');
-  });
+  $('btn-undo')?.addEventListener('click', () => applySnapshot('undo'));
+  $('btn-redo')?.addEventListener('click', () => applySnapshot('redo'));
   $('btn-split-now')?.addEventListener('click', () => {
     const clip = clips.find((c) => c.id === selectedClipId)
       || clips.find((c) => c.track_id === selectedTrackId && arrangement.cursorTick > (c.start_tick || 0) && arrangement.cursorTick < (c.start_tick || 0) + (c.length_ticks || 0));
@@ -2126,7 +2263,13 @@ function wireEvents() {
 
   $('btn-clip-loop')?.addEventListener('click', () => {
     const clip = clips.find((c) => c.id === selectedClipId);
-    if (clip) mutateClip(clip, { loop_enabled: !clip.loop_enabled });
+    if (!clip) return;
+    const patch = { loop_enabled: !clip.loop_enabled };
+    if (patch.loop_enabled && !clip.loop_length_ticks) {
+      const ref = audioRefs.find(r => r.id === clip.audio_ref_id);
+      patch.loop_length_ticks = Math.round(ref?.bars * TICKS_PER_BAR) || clip.length_ticks;
+    }
+    mutateClip(clip, patch);
   });
   $('btn-clip-rev')?.addEventListener('click', () => {
     const clip = clips.find((c) => c.id === selectedClipId);
@@ -2143,16 +2286,19 @@ function wireEvents() {
       showBanner('Select an audio clip first to run 3-Stem Split.', true);
       return;
     }
+    const targetPid = currentProject.id;
+    const targetClipId = clip.id;
     $('btn-stem-split-sel').disabled = true;
     showBanner(`Splitting "${clip.name || clip.audio_ref_id}" into 3 exact stems (Sub & Kick, Drums & Perc, Harmonic)…`);
     try {
       const res = await api('stem_split', {
-        project_id: currentProject.id,
+        project_id: targetPid,
+        mute_source_clip_id: targetClipId,
         audio_ref_id: clip.audio_ref_id,
         start_tick: clip.start_tick || 0,
         place_on_tracks: true,
       }, { timeoutMs: 300000 });
-      await loadProject(currentProject.id);
+      if (!await reloadProject(targetPid)) return;
       showBanner(`Split "${res.source_name || clip.name}" into ${res.stems.length} exact additive stems (Sub & Kick, Drums & Perc, Harmonic).`);
     } catch (err) {
       showBanner(`Stem split failed: ${err.message}`, true);
@@ -2183,28 +2329,8 @@ function wireEvents() {
     const activeTrack = tracks.find((t) => t.id === selectedTrackId);
     if (!currentProject || !activeTrack) return;
     const type = $('quick-add-fx-type')?.value || 'eq3';
-    const chain = Array.isArray(activeTrack.fx_chain)
-      ? activeTrack.fx_chain.map((fx) => ({ ...fx, params: { ...(fx.params || {}) } }))
-      : [];
-    if (chain.length >= 6) {
-      showBanner('Track already has maximum 6 inserts.', true);
-      return;
-    }
-    pushUndoSnapshot();
-    chain.push({ type, params: defaultParamsFor(type), enabled: true });
-    await enqueueEdit(async () => {
-      try {
-        await api('fx_chain_set', {
-          project_id: currentProject.id,
-          track_id: activeTrack.id,
-          expected_revision: currentProject.revision,
-          chain,
-        });
-        await loadProject(currentProject.id);
-        renderVisualFxDock();
-      } catch (err) {
-        showBanner(err.message, true);
-      }
+    await editRack(activeTrack.id, chain => {
+      chain.push({ type, params: defaultParamsFor(type), enabled: true });
     });
   });
 
@@ -2219,29 +2345,34 @@ function wireEvents() {
     }
     const dur = Number($('dock-ai-dur')?.value) || 30;
     const autoSplit = Boolean($('dock-ai-autosplit')?.checked);
+    const targetPid = currentProject.id;
+    const startTick = Math.max(0, Math.round(arrangement.cursorTick || 0));
     $('btn-dock-ai-gen').disabled = true;
     if (out) out.textContent = `Generating ${dur}s studio track with local ACE-Step 1.5 GPU…`;
     try {
       const r = await api('ace_flash_render', {
-        project_id: currentProject.id,
+        project_id: targetPid,
+        start_tick: startTick,
         prompt,
         lyrics: '[Instrumental]',
         duration_seconds: dur,
         bpm: currentProject.bpm || 128,
       }, { timeoutMs: 600000 });
+      if (!isCurrent(targetPid)) return;
       labs.setLastWav(r.relative_path);
-      if (autoSplit && r.audio_ref_id) {
+      if (autoSplit && r.audio_ref_id && r.clip_id) {
         if (out) out.textContent = `Generated ${r.duration_s}s master — auto-splitting into 3 colored stems…`;
         const spRes = await api('stem_split', {
-          project_id: currentProject.id,
+          project_id: targetPid,
           audio_ref_id: r.audio_ref_id,
-          start_tick: arrangement.cursorTick || 0,
+          start_tick: r.start_tick,
+          mute_source_clip_id: r.clip_id,
           place_on_tracks: true,
         }, { timeoutMs: 300000 });
-        await loadProject(currentProject.id);
+        if (!await reloadProject(targetPid)) return;
         if (out) out.textContent = `Generated ${r.duration_s}s (${r.source}) & auto-split into ${spRes.stems.length} stem tracks!`;
       } else {
-        await loadProject(currentProject.id);
+        if (!await reloadProject(targetPid)) return;
         if (out) out.textContent = `Placed ${r.duration_s}s clip on track ${r.track_id} (${r.source}).`;
       }
     } catch (err) {
@@ -2271,7 +2402,7 @@ function wireEvents() {
       };
       if (selectedTrackId) dropPayload.place_on_track_id = selectedTrackId;
       const r = await api('sample_prep', dropPayload);
-      await loadProject(currentProject.id);
+      if (!await reloadProject(dropPayload.project_id)) return;
       if (out) out.textContent = `Dropped ${r.name} [${r.role}] (${r.bars}b, ${r.duration_s}s) onto track!`;
     } catch (err) {
       if (out) out.textContent = err.message;
@@ -2323,7 +2454,7 @@ function wireEvents() {
     out.textContent = 'Conditioning sample loop…';
     try {
       const r = await api('sample_prep', payload);
-      await loadProject(currentProject.id);
+      if (!await reloadProject(payload.project_id)) return;
       out.textContent = `Saved ${r.name} [${r.role}] · ${r.bars} bars @ ${r.bpm} BPM (${r.duration_s}s) · ${r.relative_path}`;
     } catch (err) {
       out.textContent = err.message;
@@ -2355,11 +2486,11 @@ function wireEvents() {
             scale,
             replace_generated: true,
           });
-          await loadProject(targetPid);
+          if (!await reloadProject(targetPid)) return;
           return;
         } catch (err) {
           if (attempt === 0 && (err.code === 'daw.revision_conflict' || /revision/i.test(err.message || ''))) {
-            await loadProject(targetPid);
+            if (!await reloadProject(targetPid)) return;
             continue;
           }
           throw err;
@@ -2400,7 +2531,7 @@ function wireEvents() {
         });
       }
       if (currentProject?.id !== targetPid) return;
-      await loadProject(targetPid);
+      if (!await reloadProject(targetPid)) return;
       await applyArrangementFromPlan($('arr-genre').value, Number($('arr-minutes').value) || 4, root, scale);
     } catch (err) {
       out.textContent = err.message;
@@ -2432,63 +2563,85 @@ function wireEvents() {
     $('arr-render-result').textContent = 'Cancelling render job…';
   });
 
-  $('arrangement-render-form')?.addEventListener('submit', async (e) => {
+  $('btn-render').addEventListener('click', () => exportMix(false));
+  $('btn-download-mix').addEventListener('click', downloadMix);
+  $('arrangement-render-form')?.addEventListener('submit', e => {
     e.preventDefault();
-    if (!currentProject) return;
+    exportMix(true);
+  });
+
+  async function exportMix(useRange) {
+    if (!currentProject || $('btn-render').disabled || downloading) return;
     const targetPid = currentProject.id;
     const out = $('arr-render-result');
+    const report = (message, danger = false) => {
+      if (!isCurrent(targetPid)) return;
+      out.textContent = message;
+      showBanner(message, danger);
+    };
     const basePayload = {
       project_id: targetPid,
       format: $('arr-render-fmt').value,
       sample_rate: Number($('arr-render-sr').value) || 44100,
+      master_gain: engine.masterVolume,
+      tail_seconds: 1.5,
       max_wall_seconds: 8,
     };
-    if ($('arr-render-start').value !== '') basePayload.start_seconds = Number($('arr-render-start').value);
-    if ($('arr-render-end').value !== '') basePayload.end_seconds = Number($('arr-render-end').value);
+    if (useRange && $('arr-render-start').value !== '') basePayload.start_seconds = Number($('arr-render-start').value);
+    if (useRange && $('arr-render-end').value !== '') basePayload.end_seconds = Number($('arr-render-end').value);
 
     renderCancelRequested = false;
     activeRenderJobId = null;
+    $('btn-render').disabled = true;
+    $('btn-download-mix').disabled = true;
+    lastMix = null;
     $('btn-arr-render').disabled = true;
     if ($('btn-arr-render-cancel')) $('btn-arr-render-cancel').hidden = false;
-    out.textContent = 'Streaming mixdown to disk…';
+    report('Rendering mix…');
     try {
       let r = await api('arrangement_render', basePayload, { timeoutMs: 360000 });
       activeRenderJobId = r.job_id || null;
       while (!r.done && !r.cancelled && activeRenderJobId) {
-        if (renderCancelRequested || currentProject?.id !== targetPid) {
+        if (renderCancelRequested || !isCurrent(targetPid)) {
           await api('arrangement_render', { project_id: targetPid, job_id: activeRenderJobId, cancel: true });
-          out.textContent = 'Render cancelled and temporary files cleaned up.';
+          report('Render cancelled.');
           return;
         }
-        out.textContent = `Rendering ${r.progress_pct}% · ${Math.round(r.rendered_seconds)}s / ${Math.round(r.total_seconds)}s (${r.backend_accel || 'stream'})…`;
+        report(`Rendering ${r.progress_pct}% · ${Math.round(r.rendered_seconds)}s / ${Math.round(r.total_seconds)}s (${r.backend_accel || 'stream'})…`);
         r = await api(
           'arrangement_render',
           { project_id: targetPid, job_id: activeRenderJobId, max_wall_seconds: 8 },
           { timeoutMs: 360000 },
         );
       }
-      if (r.done) {
-        labs.setLastWav(r.relative_path);
-        out.textContent = `${r.relative_path} (${r.format.toUpperCase()} · ${r.duration_s}s · ${r.chunks_streamed} chunks · Peak ${r.peak_dbfs} dBFS · RMS ${r.rms_dbfs} dBFS · ${r.backend_accel})`;
-      }
+      if (!isCurrent(targetPid)) return;
+      if (r.cancelled) return report('Render cancelled.');
+      if (!r.done || !r.relative_path) throw new Error('Render did not return an audio file.');
+      lastMix = { pid: targetPid, path: r.relative_path };
+      labs.setLastWav(r.relative_path);
+      report(`Mix ready · ${r.relative_path} · ${r.duration_s}s · Peak ${r.peak_dbfs} dBFS. Choose Download Mix to save a copy.`);
     } catch (err) {
-      out.textContent = err.message;
+      report(err.message, true);
     } finally {
       activeRenderJobId = null;
       renderCancelRequested = false;
+      $('btn-render').disabled = false;
+      $('btn-download-mix').disabled = !lastMix;
       $('btn-arr-render').disabled = false;
       if ($('btn-arr-render-cancel')) $('btn-arr-render-cancel').hidden = true;
     }
-  });
+  }
 
   $('btn-open-fx-inline')?.addEventListener('click', () => $('btn-fx').click());
 
   $('btn-new-proj')?.addEventListener('click', async () => {
     try {
       const name = `Session ${projects.length + 1}`;
+      const previousId = currentProject?.id;
       const c = await api('project_create', { name, bpm: 128 });
+      if (previousId && !isCurrent(previousId)) return;
       await refreshProjects(c.project_id);
-      await seedDefaultTrackIfEmpty();
+      await seedDefaultTrackIfEmpty(c.project_id);
     } catch (err) {
       showBanner(err.message, true);
     }
@@ -2498,10 +2651,10 @@ function wireEvents() {
     const bpm = Math.max(20, Math.min(320, Math.round(Number($('bpm-input').value) || 128)));
     engine.setBpm(bpm);
     $('bpm-input').value = String(bpm);
-    await enqueueEdit(() =>
+    await enqueueEdit(pid =>
       applyProjectEdits('bpm', () => [
-        { op: 'put', section: 'meta', id: currentProject.id, record: JSON.stringify({ name: currentProject.name, bpm }) },
-      ]),
+        { op: 'put', section: 'meta', id: pid, record: JSON.stringify({ name: currentProject.name, bpm }) },
+      ], pid),
     );
   });
 
@@ -2530,6 +2683,11 @@ function wireEvents() {
       return;
     }
     if (!currentProject) return;
+    if (recordingFlush) return;
+    if (recordedNotesBuffer.some(ev => ev.pid === currentProject.id)) {
+      await flushRecordedMidiNotes();
+      return;
+    }
     if (armedTrackIds.size === 0) {
       const midiTr = tracks.find((t) => t.id === selectedTrackId && t.kind !== 'audio')
         || tracks.find((t) => t.kind !== 'audio');
@@ -2542,7 +2700,7 @@ function wireEvents() {
         return;
       }
     }
-    recordedNotesBuffer = [];
+    const targetPid = currentProject.id;
     recording = true;
     $('btn-record')?.classList.add('recording');
     if (!engine.metronome) {
@@ -2551,11 +2709,16 @@ function wireEvents() {
       if ($('metro-label')) $('metro-label').textContent = 'Click ON';
     }
     showBanner('Recording MIDI live — play computer keys A–K or Piano Roll keys, press Space/Stop to commit!');
-    startTransport().catch((err) => showBanner(err.message, true));
+    startTransport().catch(err => {
+      if (!isCurrent(targetPid)) return;
+      finishRecording();
+      showBanner(err.message, true);
+    });
   });
 
   $('btn-loop')?.addEventListener('click', () => {
     engine.loop = !engine.loop;
+    engine.resyncPlayingClips();
     $('btn-loop')?.classList.toggle('loop-on', engine.loop);
   });
 
@@ -2566,7 +2729,7 @@ function wireEvents() {
   });
 
   $('btn-demo')?.addEventListener('click', () =>
-    seedCyberPulseShowcase().catch((err) => showBanner(err.message, true)));
+    createShowcase().catch((err) => showBanner(err.message, true)));
 
   $('master-gain')?.addEventListener('input', (e) => {
     const pct = Number(e.target.value);
@@ -2587,71 +2750,57 @@ function wireEvents() {
   $('btn-zoom-fit')?.addEventListener('click', () => arrangement.fitWidth());
 
   $('btn-add-track')?.addEventListener('click', async () => {
-    pushUndoSnapshot();
+    const targetPid = currentProject?.id;
     const n = tracks.length + 1;
     const tid = `t-${Date.now().toString(36)}`;
     const cid = `c-${tid}`;
-    await enqueueEdit(() =>
-      applyProjectEdits('addtr', () => [
-        {
-          op: 'put',
-          section: 'tracks',
+    const ok = await queueProjectEdits('addtr', () => [
+      {
+        op: 'put',
+        section: 'tracks',
+        id: tid,
+        record: JSON.stringify({
           id: tid,
-          record: JSON.stringify({
-            id: tid,
-            name: `Synth ${n}`,
-            kind: 'midi',
-            voice: 'synth',
-            color: TRACK_PALETTE[(n - 1) % TRACK_PALETTE.length],
-            order: n,
-            gain: 0.8,
-            pan: 0,
-            mute: false,
-            solo: false,
-          }),
-        },
-        {
-          op: 'put',
-          section: 'clips',
-          id: cid,
-          record: JSON.stringify({ id: cid, track_id: tid, start_tick: 0, length_ticks: 3840, name: 'MIDI Pattern' }),
-        },
-      ]),
-    );
+          name: `Synth ${n}`,
+          kind: 'midi',
+          voice: 'synth',
+          color: TRACK_PALETTE[(n - 1) % TRACK_PALETTE.length],
+          order: n,
+          gain: 0.8,
+          pan: 0,
+          mute: false,
+          solo: false,
+        }),
+      },
+      {
+        op: 'put',
+        section: 'clips',
+        id: cid,
+        record: JSON.stringify({ id: cid, track_id: tid, start_tick: 0, length_ticks: 3840, name: 'MIDI Pattern' }),
+      },
+    ]);
+    if (!ok || !isCurrent(targetPid)) return;
     selectedTrackId = tid;
     renderTracks();
     syncArrangementView();
   });
 
   $('btn-clear-track')?.addEventListener('click', async () => {
-    pushUndoSnapshot();
-    await enqueueEdit(async () => {
-      const CHUNK_SIZE = 200;
-      while (currentProject) {
-        const tClips = new Set(clips.filter((c) => c.track_id === selectedTrackId).map((c) => c.id));
-        const ids = notes.filter((n) => tClips.has(n.clip_id)).map((n) => n.id);
-        if (!ids.length) break;
-        const batchIds = new Set(ids.slice(0, CHUNK_SIZE));
-        const ok = await applyProjectEdits('clr', () => {
-          const curClips = new Set(clips.filter((c) => c.track_id === selectedTrackId).map((c) => c.id));
-          return notes
-            .filter((n) => curClips.has(n.clip_id) && batchIds.has(n.id))
-            .slice(0, CHUNK_SIZE)
-            .map((n) => ({ op: 'delete', section: 'notes', id: n.id }));
-        });
-        if (!ok) break;
-      }
-    });
+    const targetTrackId = selectedTrackId;
+    if (targetTrackId) await runClipAction('clear_track_notes', { track_id: targetTrackId });
   });
 
   $('btn-export')?.addEventListener('click', async () => {
     if (!currentProject) return;
+    const targetPid = currentProject.id;
+    const fileName = currentProject.name.replace(/[^a-z0-9_-]+/gi, '_') + '.mid';
     try {
       const chunks = [];
       let off = 0;
       let expectedRev = null;
       while (true) {
-        const r = await api('midi_export', { project_id: currentProject.id, offset: off });
+        const r = await api('midi_export', { project_id: targetPid, offset: off });
+        if (!isCurrent(targetPid)) return;
         if (expectedRev === null) expectedRev = r.revision;
         else if (r.revision !== expectedRev) throw new Error('Project changed during MIDI export; retry export.');
         chunks.push(Uint8Array.from(atob(r.base64), (c) => c.charCodeAt(0)));
@@ -2660,21 +2809,19 @@ function wireEvents() {
         off = r.next_offset;
       }
       const blob = new Blob(chunks, { type: 'audio/midi' });
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement('a');
-      a.href = url;
-      a.download = `${currentProject.name.replace(/[^a-z0-9_-]+/gi, '_')}.mid`;
-      a.click();
-      setTimeout(() => URL.revokeObjectURL(url), 1000);
+      downloadBlob(blob, fileName);
       showBanner(`Exported Standard MIDI File (${blob.size} bytes).`);
     } catch (err) {
       showBanner(err.message, true);
     }
   });
 
-  $('btn-render')?.addEventListener('click', async () => {
+  $('btn-render-midi')?.addEventListener('click', async () => {
+    const targetPid = currentProject?.id;
+    if (!targetPid) return;
     try {
-      const r = await api('midi_render', { project_id: currentProject.id, engine: 'auto' });
+      const r = await api('midi_render', { project_id: targetPid, engine: 'auto' });
+      if (!isCurrent(targetPid)) return;
       labs.setLastWav(r.relative_path);
       const label = r.engine === 'builtin' ? 'built-in stereo synth' : 'FluidSynth';
       showBanner(`Rendered WAV via ${label}: ${r.relative_path} (${r.bytes} bytes).`);
@@ -2734,9 +2881,24 @@ function wireEvents() {
   });
 
   // Global Pro Tools Keyboard Shortcuts + Live MIDI Keyboard (A-K when armed/monitored)
+  window.addEventListener('keyup', e => releaseKey(e.code));
+  window.addEventListener('blur', () => {
+    for (const code of heldNotes.keys()) releaseKey(code);
+  });
   window.addEventListener('keydown', (e) => {
-    const tag = document.activeElement?.tagName;
-    if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+    if (e.key === 'Escape' && markerDraft) {
+      e.preventDefault();
+      closeMarker();
+      return;
+    }
+    const focused = document.activeElement;
+    const tag = focused?.tagName;
+    if (focused?.isContentEditable || tag === 'TEXTAREA' || tag === 'SELECT') return;
+    if (tag === 'INPUT' && !(focused.type === 'range' && e.code === 'Space')) return;
+    if (e.repeat) {
+      if (e.code === 'Space' || ((e.ctrlKey || e.metaKey) && e.code === 'KeyD')) e.preventDefault();
+      return;
+    }
 
     if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z') {
       e.preventDefault();
@@ -2755,7 +2917,6 @@ function wireEvents() {
       return;
     }
     if (e.code === 'Space') {
-      if (tag === 'BUTTON') return;
       e.preventDefault();
       if (engine.playing) stopTransport();
       else startTransport().catch((err) => showBanner(err.message || 'Playback failed', true));
@@ -2775,10 +2936,10 @@ function wireEvents() {
     }
 
     // Live MIDI Keyboard play when Recording or Input Monitor active (A-K)
-    if (!e.repeat && !e.ctrlKey && !e.metaKey && !e.altKey && Object.hasOwn(KEY_MIDI_MAP, e.code)) {
+    if (!e.ctrlKey && !e.metaKey && !e.altKey && Object.hasOwn(KEY_MIDI_MAP, e.code)) {
       if (recording || armedTrackIds.size > 0 || monitorTrackIds.size > 0) {
         e.preventDefault();
-        triggerLiveMidiPitch(KEY_MIDI_MAP[e.code], 102);
+        triggerLiveMidiPitch(KEY_MIDI_MAP[e.code], 102, e.code);
         return;
       }
     }
@@ -2866,13 +3027,15 @@ async function insertChordEventsIntoActiveTrack(progression) {
   const events = Array.isArray(progression?.events) ? progression.events : [];
   if (!events.length) throw new Error('No chord note events to insert.');
   const trackId = selectedTrackId;
+  const targetPid = currentProject.id;
+  const targetClipId = activePattern(trackId)?.id;
   const tag = Date.now().toString(36).slice(-5);
   let inserted = 0;
 
-  pushUndoSnapshot();
   await enqueueEdit(async () => {
+    const commit = captureUndo();
     const ok = await applyProjectEdits('chords', () => {
-      const { clip, extraEdit } = ensureClipForTrack(trackId);
+      const { clip, extraEdit } = ensureClipForTrack(trackId, targetClipId);
       const edits = [];
       const maxEndTick = events.reduce((m, ev) => Math.max(m, (ev.start_tick || 0) + (ev.length_ticks || STEP_TICKS)), clip.length_ticks || 3840);
       if (extraEdit || maxEndTick > (clip.length_ticks || 0)) {
@@ -2895,16 +3058,18 @@ async function insertChordEventsIntoActiveTrack(progression) {
             id: nid,
             clip_id: clip.id,
             pitch: ev.pitch,
-            start_tick: ev.start_tick,
+            start_tick: (ev.start_tick || 0) + (clip.offset_ticks || 0),
             length_ticks: ev.length_ticks,
             velocity: ev.velocity || 92,
           }),
         });
       });
       return edits;
-    });
+    }, targetPid);
+    if (ok) commit();
     if (!ok) throw new Error('Failed to write chord events to track.');
-  });
+  }, targetPid);
+  if (!isCurrent(targetPid)) return 0;
 
   if (progression?.root && progression?.scale && $('lcd-key')) {
     $('lcd-key').textContent = `${progression.root} ${progression.scale.slice(0, 3).toUpperCase()}`;
@@ -2914,10 +3079,12 @@ async function insertChordEventsIntoActiveTrack(progression) {
 }
 
 const labs = wireLabs({
-  getProject: () => currentProject,
+  getProject: () => isCurrent(currentProject?.id) ? currentProject : null,
   getTrack: () => tracks.find((track) => track.id === selectedTrackId),
   api,
-  reload: loadProject,
+  reload: reloadProject,
+  getCursorTick: () => arrangement.cursorTick,
+  captureUndo,
   insertChordEvents: insertChordEventsIntoActiveTrack,
   auditionNotes: (midiNotes) => {
     const activeTrack = tracks.find((t) => t.id === selectedTrackId);

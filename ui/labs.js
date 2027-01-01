@@ -21,7 +21,7 @@ function badgeInfo(b) {
   return { cls: 'absent', text: 'NOT INSTALLED' };
 }
 
-export function wireLabs({ getProject, getTrack, api, reload, insertChordEvents, auditionNotes }) {
+export function wireLabs({ getProject, getTrack, api, reload, insertChordEvents, auditionNotes, getCursorTick, captureUndo }) {
   const $ = (id) => document.getElementById(id);
   let target;
   let chain = [];
@@ -29,6 +29,7 @@ export function wireLabs({ getProject, getTrack, api, reload, insertChordEvents,
   let lastProgression = null;
 
   function setLastWav(relPath) {
+    if (!/\.wav$/i.test(relPath || '')) return;
     const input = $('ot-input-wav');
     if (input && relPath) input.value = relPath;
     const meterInput = $('meter-wav-path');
@@ -74,6 +75,7 @@ export function wireLabs({ getProject, getTrack, api, reload, insertChordEvents,
     out.textContent = 'Generating WAV…';
     try {
       const receipt = await api('sfx_generate', payload);
+      if (getProject()?.id !== project.id) return;
       setLastWav(receipt.relative_path);
       out.textContent = [project.name, receipt.relative_path, `SHA-256 ${receipt.sha256}`,
         `${receipt.sample_rate.toLocaleString()} Hz · PCM mono · ${receipt.bytes.toLocaleString()} bytes`].join('\n');
@@ -159,7 +161,7 @@ export function wireLabs({ getProject, getTrack, api, reload, insertChordEvents,
     const track = getTrack();
     if (!force && target?.project_id === project?.id && target?.track_id === track?.id) return;
     target = project && track ? {
-      project_id: project.id, track_id: track.id, expected_revision: project.revision,
+      project_id: project.id, track_id: track.id,
     } : null;
     const saved = Array.isArray(track?.fx_chain) ? track.fx_chain : [];
     chain = saved.filter(({ type }) => Object.hasOwn(EFFECTS, type))
@@ -185,21 +187,38 @@ export function wireLabs({ getProject, getTrack, api, reload, insertChordEvents,
     event.preventDefault();
     if (!target) return;
     const submitted = target;
+    const edited = chain.map(fx => ({ ...fx, params: { ...fx.params } }));
     $('save-fx').disabled = true;
     fxStatus.textContent = 'Saving rack…';
     try {
-      const result = await api('fx_chain_set', { ...submitted, chain });
-      if (getProject()?.id === submitted.project_id) await reload(submitted.project_id);
-      if (target === submitted) {
+      for (let attempt = 0; attempt < 2; attempt++) {
+        const project = getProject();
+        if (project?.id !== submitted.project_id || target !== submitted) return;
+        const commitUndo = captureUndo?.();
+        let result;
+        try {
+          result = await api('fx_chain_set', {
+            ...submitted, expected_revision: project.revision, chain: edited,
+          });
+        } catch (error) {
+          if (attempt || error.code !== 'daw.revision_conflict') throw error;
+          if (getProject()?.id !== submitted.project_id) return;
+          await reload(submitted.project_id);
+          continue;
+        }
+        if (getProject()?.id !== submitted.project_id) return;
+        commitUndo?.();
+        await reload(submitted.project_id);
+        if (getProject()?.id !== submitted.project_id || target !== submitted) return;
         updateRack(true);
         fxStatus.textContent = `Rack saved at revision ${result.revision}.`;
+        break;
       }
     } catch (error) {
       if (target === submitted) {
         fxStatus.textContent = error.code === 'daw.revision_conflict'
-          ? 'The project changed. Reopen the rack to load the saved effects before editing again.'
+          ? 'The project changed again. Your edits are still here. Retry Save Rack.'
           : error.message;
-        if (error.code === 'daw.revision_conflict') await reload(submitted.project_id).catch(() => {});
       }
     } finally {
       $('save-fx').disabled = !target;
@@ -359,8 +378,8 @@ export function wireLabs({ getProject, getTrack, api, reload, insertChordEvents,
       return;
     }
     const inputPath = $('ot-input-wav').value.trim();
-    if (!inputPath) {
-      out.textContent = 'Provide a project WAV path (e.g. from Render WAV or Game SFX).';
+    if (!/\.wav$/i.test(inputPath)) {
+      out.textContent = 'Provide a WAV file from Export Mix or Game SFX.';
       return;
     }
     const payload = {
@@ -382,7 +401,7 @@ export function wireLabs({ getProject, getTrack, api, reload, insertChordEvents,
         `Format: ${res.sample_rate.toLocaleString()} Hz · ${res.channels}ch · ${res.duration_s}s · ${res.bytes.toLocaleString()} bytes`,
         `Audio Ref: ${res.audio_ref_id} (rev ${res.revision}) · SHA-256 ${res.sha256}`,
       ].join('\n');
-      await reload(project.id);
+      if (getProject()?.id === project.id) await reload(project.id);
     } catch (err) {
       out.textContent = err.message;
     } finally {
@@ -405,6 +424,7 @@ export function wireLabs({ getProject, getTrack, api, reload, insertChordEvents,
     }
     const payload = {
       project_id: project.id,
+      start_tick: Math.max(0, Math.round(getCursorTick?.() || 0)),
       prompt,
       duration_seconds: $('ace-render-duration').valueAsNumber || 30,
       bpm: $('ace-render-bpm').valueAsNumber || project.bpm || 128,
@@ -418,6 +438,7 @@ export function wireLabs({ getProject, getTrack, api, reload, insertChordEvents,
     out.textContent = 'Submitting live render to local ACE-Step 1.5 service…';
     try {
       const res = await api('ace_flash_render', payload, { timeoutMs: 600000 });
+      if (getProject()?.id !== project.id) return;
       setLastWav(res.relative_path);
       out.textContent = [
         `Imported ACE-Step clip: ${res.relative_path}`,
@@ -575,8 +596,8 @@ export function wireLabs({ getProject, getTrack, api, reload, insertChordEvents,
     event.preventDefault();
     const out = $('meter-detail');
     const wavPath = ($('meter-wav-path')?.value || '').trim();
-    if (!wavPath) {
-      out.textContent = 'Provide a WAV path (e.g. from Render WAV or Game SFX).';
+    if (!/\.wav$/i.test(wavPath)) {
+      out.textContent = 'Provide a WAV file from Export Mix or Game SFX.';
       return;
     }
     $('btn-meter-analyze').disabled = true;

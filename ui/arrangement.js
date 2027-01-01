@@ -7,6 +7,8 @@
 // - Full Pro Edit Tools: Smart, Selector (Range), Grabber (Move), Trim, Split (Razor), Pencil
 // - GRID / SLIP snap modes, 1:1 vertical scroll lock with external Track Headers, strict CSP compliant.
 
+import { patternTick } from './piano_roll.js';
+
 export const TICKS_PER_BAR = 1920;
 export const MAX_VIEWPORT_CANVAS_CSS = 4096;
 export const RULER_HEIGHT = 90;
@@ -163,6 +165,18 @@ export class ArrangementTimeline {
     if (!this.spacerEl) return;
     this.spacerEl.style.width = `${this._logicalWidth()}px`;
     this.spacerEl.style.height = `${this._logicalHeight()}px`;
+  }
+
+  resetViewState() {
+    this.cursorTick = 0;
+    this.playheadStep = -1;
+    this.selection = null;
+    this.loopRegion = null;
+    this.selectedClipId = null;
+    this._drag = null;
+    this._lastClick = { time: 0, clipId: null };
+    this.scrollEl.scrollLeft = 0;
+    this.scrollEl.scrollTop = 0;
   }
 
   setState({ tracks, clips, notes, audioRefs, automation, markers, trackViews, selectedTrackId, selectedClipId, bpm, totalBars, loopRegion }) {
@@ -385,6 +399,7 @@ export class ArrangementTimeline {
             return;
           }
           if (e.shiftKey || !hitM) {
+            e.preventDefault(); // keep focus in the name field after pointerdown
             this.onAddMarker?.({ tick: snapped, kind: isChordLane ? 'chord' : 'section' });
             return;
           }
@@ -416,7 +431,10 @@ export class ArrangementTimeline {
       if (track.id !== this.selectedTrackId) {
         this.onSelectTrack?.(track.id);
       }
-      if (clip && clip.id !== this.selectedClipId) {
+      if (!clip) {
+        this.selectedClipId = null;
+        this.onSelectClip?.(null);
+      } else if (clip.id !== this.selectedClipId) {
         this.selectedClipId = clip.id;
         this.onSelectClip?.(clip);
       }
@@ -962,8 +980,11 @@ export class ArrangementTimeline {
           const span = Math.max(12, hiP - loP + 4);
           ctx.fillStyle = isMuted ? 'rgba(148,163,184,0.45)' : '#f8fafc';
           for (const n of cNotes) {
-            const nx = rx + ((Number(n.start_tick) || 0) / TICKS_PER_BAR) * this.barWidth;
-            const nw = Math.max(2, ((Number(n.length_ticks) || 120) / TICKS_PER_BAR) * this.barWidth);
+            const tick = patternTick(clip, n);
+            if (tick < 0 || tick >= cl) continue;
+            const nx = rx + (tick / TICKS_PER_BAR) * this.barWidth;
+            const length = Math.min(n.length_ticks || 120, cl - tick);
+            const nw = Math.max(2, (length / TICKS_PER_BAR) * this.barWidth);
             if (nx + nw < cx0 || nx > cx1) continue;
             const normP = (n.pitch - loP + 2) / span;
             const ny = bodyY + bodyH - 5 - normP * (bodyH - 10);
