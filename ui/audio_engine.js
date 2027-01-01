@@ -4,7 +4,7 @@ import { buildRack } from './fx_rack.js';
 
 const LOOKAHEAD_SEC = 0.25;
 const SCHEDULER_INTERVAL_MS = 40;
-const MAX_AUDIO_CACHE_BYTES = 64 * 1024 * 1024; // 64 MiB decoded PCM cache cap
+const MAX_AUDIO_CACHE_BYTES = 384 * 1024 * 1024; // 384 MiB decoded PCM cache cap (supports full-song multi-track stems)
 
 function linearQToDb(linearQ) {
   // Web Audio BiquadFilterNode lowpass/highpass Q is specified in decibels.

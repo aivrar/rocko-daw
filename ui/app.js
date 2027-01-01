@@ -295,10 +295,31 @@ function renderSampleBankList() {
   }
 }
 
-async function preloadProjectAudioBuffers(projectId, myGen, { onProgress = null, silent = false } = {}) {
+async function preloadProjectAudioBuffers(
+  projectId,
+  myGen,
+  { onProgress = null, silent = false, refIds = null, startStep = 0 } = {},
+) {
   if (!projectId || !audioRefs.length) return { ok: true, cancelled: false, failed: [] };
-  const needed = new Set(clips.filter((c) => !c.muted && c.audio_ref_id).map((c) => c.audio_ref_id));
-  const refsToLoad = audioRefs.filter((ref) => needed.has(ref.id));
+  const activeClips = clips.filter((c) => !c.muted && c.audio_ref_id);
+  const allNeeded = new Set(activeClips.map((c) => c.audio_ref_id));
+  const targetSet = refIds ? new Set(refIds) : allNeeded;
+  // Prioritize refs nearest to startStep so immediate playback starts fast and streams ahead!
+  const startTick = Math.max(0, Number(startStep) || 0) * STEP_TICKS;
+  const earliestDist = new Map();
+  for (const c of activeClips) {
+    if (!targetSet.has(c.audio_ref_id)) continue;
+    const cStart = Number(c.start_tick) || 0;
+    const cEnd = cStart + (Number(c.length_ticks) || 0);
+    const dist = (cEnd > startTick && cStart <= startTick)
+      ? 0
+      : (cStart >= startTick ? (cStart - startTick) : (1e12 + cStart));
+    const prev = earliestDist.get(c.audio_ref_id);
+    if (prev === undefined || dist < prev) earliestDist.set(c.audio_ref_id, dist);
+  }
+  const refsToLoad = audioRefs
+    .filter((ref) => targetSet.has(ref.id))
+    .sort((a, b) => (earliestDist.get(a.id) ?? 1e13) - (earliestDist.get(b.id) ?? 1e13));
   if (!refsToLoad.length) return { ok: true, cancelled: false, failed: [] };
 
   const failed = [];
@@ -327,7 +348,7 @@ async function preloadProjectAudioBuffers(projectId, myGen, { onProgress = null,
             limit: 25500,
             preview: true,
           }),
-          needed,
+          allNeeded,
         );
       } catch (err) {
         failed.push(`${ref.name || ref.id}: ${err.message || 'load failed'}`);
@@ -337,7 +358,7 @@ async function preloadProjectAudioBuffers(projectId, myGen, { onProgress = null,
     }
   };
 
-  // Match bridge MAX_IN_FLIGHT = 4 for fast parallel stem loading (~1.5s for 9 stems!)
+  // Match bridge MAX_IN_FLIGHT = 4 for fast parallel stem loading
   const workers = Array.from({ length: Math.min(4, refsToLoad.length) }, () => worker());
   await Promise.all(workers);
   return { ok: failed.length === 0, cancelled: isCancelled(), failed };
@@ -831,15 +852,32 @@ async function startTransport(startStep = 0) {
   engine.stop();
   const hasAudioClips = clips.some((c) => !c.muted && Boolean(c.audio_ref_id));
   if (hasAudioClips) {
-    const needed = new Set(clips.filter((c) => !c.muted && c.audio_ref_id).map((c) => c.audio_ref_id));
-    const missingCount = audioRefs.filter((r) => needed.has(r.id) && !engine.audioBuffers.has(r.id)).length;
+    // Load refs active within the first 20 bars from startStep immediately so Play starts in ~1-2s,
+    // then keep streaming any remaining sections silently in the background while audio plays!
+    const startTick = Math.max(0, Number(startStep) || 0) * STEP_TICKS;
+    const immediateHorizon = startTick + 20 * TICKS_PER_BAR;
+    const activeClips = clips.filter((c) => !c.muted && c.audio_ref_id);
+    const allNeeded = new Set(activeClips.map((c) => c.audio_ref_id));
+    const immediateRefs = new Set(
+      activeClips
+        .filter((c) => {
+          const cs = Number(c.start_tick) || 0;
+          const ce = cs + (Number(c.length_ticks) || 0);
+          return ce > startTick && cs < immediateHorizon;
+        })
+        .map((c) => c.audio_ref_id),
+    );
+    const firstBatch = immediateRefs.size > 0 ? immediateRefs : allNeeded;
+    const missingCount = audioRefs.filter((r) => firstBatch.has(r.id) && !engine.audioBuffers.has(r.id)).length;
     if (missingCount > 0) {
-      showBanner(`Loading ${missingCount} audio loop${missingCount === 1 ? '' : 's'}…`);
+      showBanner(`Loading ${missingCount} audio stem${missingCount === 1 ? '' : 's'}…`);
     }
     const pre = await preloadProjectAudioBuffers(targetPid, myGen, {
+      refIds: firstBatch,
+      startStep,
       onProgress: (done, total) => {
         if (missingCount > 0 && myGen === transportGen) {
-          showBanner(`Loading audio loops (${done}/${total})…`);
+          showBanner(`Loading audio stems (${done}/${total})…`);
         }
       },
     });
@@ -848,6 +886,15 @@ async function startTransport(startStep = 0) {
       showBanner(`Some audio samples failed to load: ${pre.failed.slice(0, 2).join('; ')}`, true);
     } else {
       showBanner('');
+    }
+    // Stream remaining timeline sections silently in background so playback never stalls
+    const remaining = [...allNeeded].filter((id) => !engine.audioBuffers.has(id));
+    if (remaining.length > 0) {
+      preloadProjectAudioBuffers(targetPid, null, {
+        refIds: remaining,
+        startStep,
+        silent: true,
+      }).catch(() => {});
     }
   }
   if (myGen !== transportGen || currentProject?.id !== targetPid) return;
