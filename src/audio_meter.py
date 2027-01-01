@@ -201,6 +201,126 @@ def _meter_verdict(
     )
 
 
+def _k_coefficients(rate: int) -> tuple:
+    """BS.1770 shelf and RLB, bilinear prewarping with De Man's design parameters."""
+    rate = max(rate, 4000)
+    k = math.tan(math.pi * 1681.9744509555319 / rate)
+    damping = k / 0.7071752369554193
+    high = 10 ** (3.99984385397 / 20)
+    mid = high ** 0.4996667741545416
+    d = 1 + damping + k * k
+    shelf = ((high + mid * damping + k * k) / d, 2 * (k * k - high) / d,
+             (high - mid * damping + k * k) / d, 2 * (k * k - 1) / d,
+             (1 - damping + k * k) / d)
+    k = math.tan(math.pi * 38.13547087613982 / rate)
+    damping = k / 0.5003270373253953
+    d = 1 + damping + k * k
+    # The reference RLB numerator is exactly (1, -2, 1).
+    return (*shelf, 2 * (k * k - 1) / d, (1 - damping + k * k) / d)
+
+
+def _phase(fraction: float) -> tuple[float, ...]:
+    """DC-normalized, Blackman-windowed sinc between samples 7 and 8."""
+    taps = []
+    for i in range(16):
+        x = math.pi * (i - 7 - fraction)
+        window = 0.42 + 0.5 * math.cos(x / 8) + 0.08 * math.cos(x / 4)
+        taps.append(window * math.sin(x) / x)
+    return tuple(t / sum(taps) for t in taps)
+
+
+_PHASES = tuple(_phase(f) for f in (0.25, 0.5, 0.75))
+
+
+class _ProgramMeter:
+    """Continuous per-channel filters and interpolation across arbitrary PCM reads."""
+
+    def __init__(self, rate: int, channels: int):
+        self.coeffs = _k_coefficients(rate)
+        self.states = [(0.0,) * 4] * channels
+        self.history = [[] for _ in range(channels)]
+        self.hop = max(1, round(rate / 10))
+        self.partial = 0
+        self.energy = 0.0
+        self.hops = []
+        self.blocks = []
+        self.peak = self.ll = self.rr = self.lr = 0.0
+
+    def _interpolate(self, ch, data, final):
+        buf = (self.history[ch] or [data[0]] * 7) + data
+        if final:
+            buf.extend([data[-1]] * 7)
+        quarter, half, three_quarters = _PHASES
+        dot = math.sumprod
+        peak = self.peak
+        for i in range(len(buf) - 15):
+            span = buf[i:i + 16]
+            peak = max(peak, abs(dot(span, quarter)), abs(dot(span, half)),
+                       abs(dot(span, three_quarters)))
+        self.peak = peak
+        self.history[ch] = buf[-15:]
+
+    def add(self, samples, final):
+        channels = len(self.states)
+        frames = len(samples) // channels
+        if channels >= 2:
+            left, right = samples[::channels], samples[1::channels]
+            self.ll += math.sumprod(left, left)
+            self.rr += math.sumprod(right, right)
+            self.lr += math.sumprod(left, right)
+
+        b0, b1, b2, a1, a2, r1, r2 = self.coeffs
+        # Conventional WAV order: L R C [LFE] Ls Rs. LFE is excluded from LUFS.
+        energy = [0.0] * frames
+        for ch in range(channels):
+            data = samples[ch::channels]
+            self._interpolate(ch, data, final)
+            if channels >= 6 and ch == 3:
+                continue
+            weight = 1.41 if ch >= (2 if channels == 4 else 3) else 1.0
+            s1, s2, h1, h2 = self.states[ch]
+            for i, x in enumerate(data):
+                y = b0 * x + s1
+                s1, s2 = b1 * x - a1 * y + s2, b2 * x - a2 * y
+                z = y + h1
+                h1, h2 = h2 - 2 * y - r1 * z, y - r2 * z
+                energy[i] += weight * z * z
+            self.states[ch] = s1, s2, h1, h2
+
+        # Each group of four consecutive 100 ms hops is one gating block.
+        start = 0
+        while start < frames:
+            end = min(frames, start + self.hop - self.partial)
+            self.energy += sum(energy[start:end])
+            self.partial += end - start
+            start = end
+            if self.partial == self.hop:
+                self.hops.append(self.energy)
+                self.partial = 0
+                self.energy = 0.0
+                if len(self.hops) == 4:
+                    self.blocks.append(sum(self.hops) / (4 * self.hop))
+                    self.hops.pop(0)
+
+    def integrated_lufs(self):
+        # For short previews use the available programme as one block.
+        blocks = self.blocks or [(sum(self.hops) + self.energy) /
+                                 (len(self.hops) * self.hop + self.partial)]
+        absolute = 10 ** ((-70 + 0.691) / 10)
+        audible = [v for v in blocks if v > absolute]
+        if not audible:
+            return -70.0
+        relative = sum(audible) / len(audible) * 0.1
+        gated = [v for v in audible if v > relative]
+        return round(-0.691 + 10 * math.log10(sum(gated) / len(gated)), 2)
+
+    def correlation(self):
+        if len(self.states) == 1:
+            return 1.0
+        norm = math.sqrt(self.ll * self.rr)
+        return round(max(-1.0, min(1.0, self.lr / norm)), 6) if norm else 0.0
+
+
 def analyze_wav(
     app_dir: Path,
     args: dict[str, Any],
@@ -259,6 +379,7 @@ def analyze_wav(
             if nframes * frame_bytes > file_bytes:
                 raise AudioMeterError("audio_meter.invalid_wav", "Declared PCM data exceeds file size")
             chunk_frames = min(CHUNK_FRAMES, max(1, 262144 // frame_bytes))
+            meter = _ProgramMeter(sample_rate, channels)
             while True:
                 raw = wf.readframes(chunk_frames)
                 if not raw:
@@ -267,60 +388,24 @@ def analyze_wav(
                 if usable % frame_bytes:
                     raise AudioMeterError("audio_meter.invalid_wav", "Incomplete PCM frame")
 
-                if sample_width == 2:
-                    count = usable // 2
-                    samples = struct.unpack(f"<{count}h", raw)
-                    inv = 1.0 / 32768.0
-                    for s in samples:
-                        norm = s * inv
-                        av = -norm if norm < 0.0 else norm
-                        if av > peak_linear:
-                            peak_linear = av
-                        if av >= clip_linear:
-                            clipping_count += 1
-                        sum_sq += norm * norm
-                    total_samples += count
-                elif sample_width == 1:
-                    inv = 1.0 / 128.0
-                    is_default_clip = clip_dbfs_arg is None
-                    for b in raw:
-                        norm = (b - 128) * inv
-                        av = -norm if norm < 0.0 else norm
-                        if av > peak_linear:
-                            peak_linear = av
-                        if (is_default_clip and (b == 0 or b == 255)) or av >= clip_linear:
-                            clipping_count += 1
-                        sum_sq += norm * norm
-                    total_samples += usable
+                scale = 1.0 / (1 << (8 * sample_width - 1))
+                if sample_width == 1:
+                    samples = [(b - 128) * scale for b in raw]
                 elif sample_width == 3:
-                    count = usable // 3
-                    inv = 1.0 / 8388608.0
-                    mv = memoryview(raw)
-                    for offset in range(0, usable, 3):
-                        val = mv[offset] | (mv[offset + 1] << 8) | (mv[offset + 2] << 16)
-                        if val & 0x800000:
-                            val -= 0x1000000
-                        norm = val * inv
-                        av = -norm if norm < 0.0 else norm
-                        if av > peak_linear:
-                            peak_linear = av
-                        if av >= clip_linear:
-                            clipping_count += 1
-                        sum_sq += norm * norm
-                    total_samples += count
-                else:  # 32-bit signed PCM
-                    count = usable // 4
-                    samples = struct.unpack(f"<{count}i", raw)
-                    inv = 1.0 / 2147483648.0
-                    for s in samples:
-                        norm = s * inv
-                        av = -norm if norm < 0.0 else norm
-                        if av > peak_linear:
-                            peak_linear = av
-                        if av >= clip_linear:
-                            clipping_count += 1
-                        sum_sq += norm * norm
-                    total_samples += count
+                    samples = [int.from_bytes(raw[i:i + 3], "little", signed=True) * scale
+                               for i in range(0, usable, 3)]
+                else:
+                    fmt = "h" if sample_width == 2 else "i"
+                    samples = [s * scale for s in struct.unpack(f"<{usable // sample_width}{fmt}", raw)]
+                for norm in samples:
+                    av = abs(norm)
+                    if av > peak_linear:
+                        peak_linear = av
+                    if av >= clip_linear or (sample_width == 1 and clip_dbfs_arg is None and norm == 127 / 128):
+                        clipping_count += 1
+                    sum_sq += norm * norm
+                total_samples += len(samples)
+                meter.add(samples, total_samples == nframes * channels)
     except AudioMeterError:
         raise
     except (wave.Error, struct.error, OSError, EOFError, RuntimeError, ValueError, OverflowError) as exc:
@@ -330,6 +415,7 @@ def analyze_wav(
         raise AudioMeterError("audio_meter.invalid_wav", "Truncated PCM data")
 
     peak_linear = min(1.0, peak_linear)
+    true_peak = max(peak_linear, meter.peak)
     rms_linear = math.sqrt(sum_sq / total_samples)
     peak_dbfs = round(20.0 * math.log10(peak_linear), 2) if peak_linear > SILENCE_LINEAR else SILENCE_DBFS
     rms_dbfs = round(20.0 * math.log10(rms_linear), 2) if rms_linear > SILENCE_LINEAR else SILENCE_DBFS
@@ -360,6 +446,9 @@ def analyze_wav(
         "duration_s": duration_s,
         "peak_linear": round(peak_linear, 6),
         "peak_dbfs": peak_dbfs,
+        "true_peak_dbtp": round(20 * math.log10(max(SILENCE_LINEAR, true_peak)), 2),
+        "integrated_lufs": meter.integrated_lufs(),
+        "stereo_correlation": meter.correlation(),
         "rms_dbfs": rms_dbfs,
         "crest_factor_db": crest_factor_db,
         "headroom_db": headroom_db,
