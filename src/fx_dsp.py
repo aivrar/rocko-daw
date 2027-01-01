@@ -3,9 +3,14 @@ from __future__ import annotations
 
 from array import array
 import base64
+from itertools import repeat
 import math
 
 from fx import EFFECTS
+
+# Ducking for a keyed track that has no compressor. ui/audio_engine.js uses the same values.
+DEFAULT_DUCK = {"threshold": -24.0, "ratio": 4.0, "attack": 0.005, "release": 0.11}
+DEFAULT_DUCK_CAP_DB = -6.0
 
 
 def _biquad(kind, sr, hz, q=math.sqrt(0.5), gain=0.0):
@@ -53,24 +58,27 @@ def _pole(seconds, sr):
 class _Dynamics:
     """One peak detector and gain for both channels, with zero added latency."""
 
-    def __init__(self, kind, p, sr):
+    def __init__(self, kind, p, sr, cap_db=None):
         self.limiter = kind == "limiter"
         self.threshold = 10 ** (p["ceiling" if self.limiter else "threshold"] / 20)
         self.slope = 1 - 1 / p.get("ratio", 1)
         self.attack = _pole(p.get("attack", 0), sr)
         self.release = _pole(p["release"], sr)
+        self.floor = 0.0 if cap_db is None else 10 ** (cap_db / 20)
         self.envelope = 0.0
 
-    def process(self, left, right):
+    def process(self, left, right, key=None):
+        """Detect from key, an iterable of peaks, or from the audio itself when it is None."""
         level, threshold = self.envelope, self.threshold
-        for i, (xl, xr) in enumerate(zip(left, right)):
-            peak = max(abs(xl), abs(xr))
+        if key is None:
+            key = map(max, map(abs, left), map(abs, right))
+        for i, (xl, xr, peak) in enumerate(zip(left, right, key)):
             pole = self.attack if peak > level else self.release
             level = peak + pole * (level - peak)
             if level > threshold:
                 gain = threshold / level
                 if not self.limiter:
-                    gain **= self.slope
+                    gain = max(self.floor, gain ** self.slope)
                 left[i], right[i] = xl * gain, xr * gain
         self.envelope = level
 
@@ -211,15 +219,23 @@ class _Channel:
 
 
 class TrackFxChain:
-    """Process mutable stereo blocks in place. Restore into the same rack and rate."""
+    """Process mutable stereo blocks in place. Restore into the same rack and rate.
 
-    def __init__(self, chain, sr):
+    With keyed=True, another track drives the gain of the first active compressor.
+    A rack without any compressor ducks with DEFAULT_DUCK after its last insert, and a
+    rack whose compressors are all bypassed does not duck.
+    """
+
+    def __init__(self, chain, sr, keyed=False):
         self.slots = []
+        self.key_slot = None
+        has_compressor = False
         for item in chain or ():
-            if not isinstance(item, dict) or item.get("enabled", True) is False:
+            if not isinstance(item, dict):
                 continue
             kind = item.get("type")
-            if not isinstance(kind, str) or kind not in EFFECTS:
+            has_compressor = has_compressor or kind == "compressor"
+            if item.get("enabled", True) is False or not isinstance(kind, str) or kind not in EFFECTS:
                 continue
             params = item.get("params")
             p = {}
@@ -229,18 +245,26 @@ class TrackFxChain:
             if p.get("wet") == 0:
                 continue
             if kind in ("compressor", "limiter"):
+                if keyed and kind == "compressor" and self.key_slot is None:
+                    self.key_slot = len(self.slots)
                 self.slots.append((_Dynamics(kind, p, sr),))
             else:
                 self.slots.append(tuple(_Channel(kind, p, sr, ch) for ch in (0, 1)))
+        if keyed and not has_compressor:
+            self.key_slot = len(self.slots)
+            self.slots.append((_Dynamics("compressor", DEFAULT_DUCK, sr, DEFAULT_DUCK_CAP_DB),))
 
-    def process_block(self, left, right):
+    def process_block(self, left, right, key=None):
+        """Process one block. key holds the sidechain source's peaks, or None for silence."""
         if not self.slots:
             return left, right
         # Work on Python floats for identical arithmetic with ndarray and list inputs.
         xl = left if isinstance(left, list) else list(map(float, left))
         xr = right if isinstance(right, list) else list(map(float, right))
-        for slot in self.slots:
-            if len(slot) == 1:
+        for i, slot in enumerate(self.slots):
+            if i == self.key_slot:
+                slot[0].process(xl, xr, repeat(0.0) if key is None else map(float, key))
+            elif len(slot) == 1:
                 slot[0].process(xl, xr)
             else:
                 slot[0].process(xl)

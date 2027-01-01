@@ -1,219 +1,345 @@
 ---
 name: rocko-daw
-description: "Edit revisioned DAW projects, generate music-theory chord progressions, meter PCM WAV loudness and headroom, exchange MIDI, render WAVs, design arcade effects, configure playback racks, install audio engines (FluidSynth, Overtone, ACE-Step), master to 48 kHz, and run live ACE-Step renders."
+description: "Native Rocko DAW project editing, brief-driven music production, sample analysis, MIDI, mixing, arrangement and long audio rendering."
 ---
 
 # Rocko DAW
 
-## Tool Side-Effect Matrix
+Use the native tools throughout the session. The core requires only Python stdlib. Optional engines run via discovered local installations. Store app data, runtime caches and source media outside C: and /mnt/c. All tool calls use closed JSON objects. Tool replies are bounded to 36,000 UTF-8 bytes.
 
-| Tool | Read-Only | Disk Effect | SQLite / Project State | Bumps `revision` | Network |
-| --- | --- | --- | --- | --- | --- |
-| `project_list` | **Yes** | None | Reads projects | No | No |
-| `project_read` | **Yes** | None | Reads project sections | No | No |
-| `midi_export` | **Yes** | None | Reads MIDI data | No | No |
-| `pack_list` | **Yes** | None | Reads pack config | No | No |
-| `pack_update_plan` | **Yes** | None | Reads pack plan | No | No |
-| `ace_flash_plan` | **Yes** | None | Reads project BPM | No | No |
-| `backend_status` | **Yes** | None | Probes runtime paths | No | Loopback only |
-| `chord_progression_generate` | **Yes** | None | None | No | No |
-| `audio_meter` | **Yes** | Reads WAV under `data/` or workspace off `C:` | None | No | No |
-| `project_create` | No | None | Creates project | **Yes** | No |
-| `project_edit` | No | None | Edits tracks/clips/notes/refs/meta | **Yes** | No |
-| `midi_import` | No | None | Imports MIDI clip & notes | **Yes** | No |
-| `midi_render` | No | Writes `data/renders/*.wav` | None | No | No |
-| `sfx_generate` | No | Writes `data/outputs/sfx/*.wav` | None | No | No |
-| `fx_chain_set` | No | None | Updates track `fx_chain` | **Yes** | No |
-| `pack_set` | No | None | Updates pack status/toggle | **Yes** (watermark) | No |
-| `backend_install` | No | Installs under `data/runtime/` | Bumps watermark | No | **Yes** (explicit) |
-| `backend_remove` | No | Removes `data/runtime/<backend>` | Bumps watermark | No | No |
-| `overtone_enhance` | No | Writes 48 kHz WAV under `data/` | Registers `audio_refs` | **Yes** | Optional |
-| `ace_flash_render` | No | Writes WAV under `data/` | Creates track/clip/`audio_refs` | **Yes** | Loopback only |
+Read the project ID and revision before edits, and use a unique request_id for each logical revision-checked operation. Retry the identical request after an ambiguous timeout. On a revision conflict, reread the project and merge the change before issuing a new request_id. Some legacy write tools accept only expected_revision or implicitly use the current revision, as indicated in their signatures.
 
-## Generate chord progressions and meter WAV loudness
+## Autonomous Minimal Techno / Native Production Playbook
 
-- **Chord progressions (`chord_progression_generate`):** Pure-Python music-theory generator (read-only) supporting all 12 root keys (`C..B`, including sharp/flat spellings), 6 scales/modes (`major`, `minor`, `dorian`, `mixolydian`, `phrygian`, `lydian`), 5 presets (`pop_I_V_vi_IV`, `jazz_ii_V_I`, `cinematic_i_VI_III_VII`, `techno_i_bVII_bVI_V`, `ambient_I_iii_vi_IV`), or a custom `numerals` list (`1..16` Roman numerals such as `i`, `bVII`, `ii7`, `V7`, `Imaj7`, `iio`, `Isus4`). Returns chord labels, playable MIDI note numbers (`0..127`), and piano-roll-ready `events` (`pitch`, `start_beat`, `duration_beats`, `start_tick`, `length_ticks`, `velocity`) ready to drop directly into `project_edit`.
-- **Audio loudness & headroom meter (`audio_meter`):** Pure-Python stdlib `wave` + `struct` PCM analyzer (read-only) for 8/16/24/32-bit uncompressed WAV files inside `data/` (or an active off-`C:` workspace). Strictly blocks `C:` / `/mnt/c`, `..` traversal, and symlinks. Returns `sample_rate`, `channels`, `duration_s`, `peak_dbfs`, `rms_dbfs`, `crest_factor_db`, `headroom_db`, `clipping_sample_count`, and a mastering `verdict` (`silent`, `quiet`, `healthy_headroom`, `hot_master`, `clipping`) so you can verify headroom before calling `overtone_enhance`.
+1. Call project_create with a name and bpm=128. Keep the returned project_id and revision.
+2. Call producer_session with action="plan", project_id, style="dark_minimal_techno", root="F", scale="phrygian", bpm=128, bars=64, prompt="dark hypnotic intense driving minimal techno". Inspect musical_brief, tracks, section masks, chord markers, provenance.planned_clips and provenance.automation. Require density=minimal, harmonic_mode=pedal, voice budget=1, and kick entry within eight bars.
+3. Call producer_session with action="commit" and the same settings plus current expected_revision and a unique request_id. This generates original native sources, groups, returns, automation and a routed session. It stores creative provenance in project meta and track records. A 64-bar dark session uses a kick-locked sub, hats, selective percussion, one motif, filtered atmosphere and boundary transitions.
+4. Call producer_session with action="audition", project_id and max_foreground_melodies=1. Optionally set render_preview=true to measure a temporary four-bar mix (integrated LUFS, true peak, sub energy below 145 Hz and 145-400 Hz low-mid ratio). The receipt reports density, maximum foreground concurrency, violating bars, low-end competition, missing keyed compressors and actionable recommendations. Per-bar arrays cover the first 256 bars; aggregate figures cover the entire arrangement.
+5. If needed, call producer_session with action="revise", project_id, expected_revision, new request_id and prompt="less chaos, darker, more minimal, stronger kick drive". Revision mutes redundant competing clips, preserves the primary motif and kick/sub groove, tightens filters and sidechain compression, and records provenance in one transaction. Read the new revision and audition again. Aim for at least 90% of bars at or below the voice budget and no missing sidechain compressors.
+6. Call arrangement_render with project_id, format="wav", sample_rate=44100, bit_depth=24. For long renders specify max_wall_seconds and continue the returned job_id until done. Check file_size_bytes and peak results. Use audio_meter for final loudness if required. Retrieve exact data via audio_read with preview=false and successive offsets, or keep the app-relative render path for the next native tool.
 
-## Edit and exchange a session
+For 15-minute to 3-hour sessions, use sample_prep, media_analyze and producer_session generate_takes to prepare classified sources, then arrangement_plan and arrangement_apply with the same brief, voice budget, key and seed. Inspect all plan pages before applying. Follow with audition, revise and render. Do not stack unclassified full mixes over the classified groove.
 
-Select by ID after paging projects. For a new session supply name and the intended tempo. Read meta and target tracks at a consistent revision, then inspect dependent clips and notes. Preserve record IDs and unrelated fields. For put, serialize the complete updated record as a string using the structure read from that section. Group related edits atomically. Check references before deleting a clip or track. Reuse a request_id only for an identical retry. After a conflict reread, merge and issue a new request ID. Read back edited sections before rendering.
+## Producer actions
 
-For authorized MIDI input select the MIDI track and encode chunks within the base64 character limit. Start at offset zero. Follow acknowledged offsets and revisions, keep each chunk retry identical and set done only on the final chunk. On an ambiguous timeout check the clip before restarting. Verify note count, start position, duration and tempo. For export follow returned offsets until complete, reconstruct the MIDI bytes in order and reopen to check timing. Stop on a repeated offset or revision change.
-
-For a listening copy select fluidsynth with its SoundFont available or builtin for portable preview. Use auto if fallback is acceptable. Check stereo duration and clipping. Compare Canvas playback separately because the browser rack may differ from the MIDI render.
-
-## Manage audio engines and live mastering
-
-Call `backend_status` first to inspect live readiness for `fluidsynth` (LGPL-2.1 + open GM SoundFont `.sf2`), `overtone` (`fakerybakery/overtone`, Apache-2.0, auto-detects Core's `optional_ecosystem_packs/audio.overtone` or app-local `data/runtime/overtone/`), and `ace_step` (ACE-Step 1.5 local loopback Omni/ACE service or `acemusic` CLI).
-
-Install an engine explicitly with `backend_install` and `accept_license: true`. All downloads, git clones, isolated venvs, pip caches, and temp staging live strictly under `data/runtime/` off the `C:` drive; `C:` paths, symlinks, and `..` traversals are rejected. Call `backend_remove` to uninstall an app-managed `data/runtime/` installation without touching system PATH tools or Core packs.
-
-- **FluidSynth + SoundFont:** After `backend_install(backend="fluidsynth", accept_license=true)`, `midi_render(engine="fluidsynth")` automatically discovers `data/runtime/soundfonts/*.sf2` and renders real SoundFont stereo WAVs.
-- **Overtone 48 kHz Mastering:** Call `overtone_enhance` with `project_id` and a project-local `input_wav_path` (under `data/`) to run the installed Overtone CLI/venv and register the enhanced 48 kHz `.wav` as a project `audio_refs` record.
-- **ACE-Step 1.5 Live Rendering:** Call `ace_flash_render` with `project_id` and `prompt` (plus optional `lyrics`, `duration_seconds`, `bpm`, `seed`). It submits live generation to `ROCKO_ACE_URL` / local loopback ACE-Step / Omni service or an installed `acemusic` CLI and imports the resulting WAV straight into the project's `tracks`, `clips`, and `audio_refs`. If ACE-Step is not loaded, it returns a structured `runtime_unavailable` error and never fakes audio.
-
-## Prepare optional packs
-
-Read pack_list and use pack_update_plan to inspect side-by-side installation and rollback. Record only verified versions via pack_set. A toggle cannot establish installation. For an original ACE brief match the project BPM, meter and duration. Choose gguf with a supported quant for a lightweight plan or pytorch for studio score work. Review runtime gaps and return the plan separately from any rendered audio.
-
-## Canvas workflow
-
-Use `project_list` or `project_create` first. Use `project_read` for project metadata and the `tracks`, `clips`, `notes`, or `audio_refs` sections. Read more records by increasing `offset` by the actual number returned until it reaches `total`. When `project_list` returns `next_offset`, pass it as `offset` for the remainder.
-
-## Generate a game SFX WAV
-
-Call `sfx_generate` with `project_id`, a preset, and an optional 32-bit unsigned seed (default 0). Presets are `pickup`, `laser`, `explosion`, `powerup`, `hit`, `jump`, `blip`, `click`, and `custom`.
-
-```json
-{"project_id":"proj-example","preset":"jump","seed":24,"pitch_slide":8,"envelope":{"attack":0.004,"sustain":0.06,"decay":0.16}}
-```
-
-The offline synth implements jsfxr-style synthesis based on the Unlicense design. Overrides include `waveform` (`square`, `sawtooth`, `triangle`, `sine`, or `noise`), `frequency_hz` (20–12000), `pitch_slide` (−24 to 24 octaves per second), and `envelope` (attack, sustain, and decay each scale from 0.001 to 2 seconds). Identical settings render identical 44.1 kHz, 16-bit, mono WAVs on the same runtime. The receipt contains the app-relative path under `data/outputs/sfx/`, SHA-256, sample format, and byte count. Pass the local WAV and SHA-256 to the consuming app.
-
-## Set a track's FX rack
-
-Read the track and project revision with `project_read`, then call `fx_chain_set`.
-
-```json
-{"project_id":"proj-example","track_id":"t-synth","expected_revision":2,"chain":[{"type":"lowpass","params":{"frequency":1200,"q":0.8}},{"type":"delay","params":{"delay_time":0.25,"feedback":0.32,"wet":0.2}}]}
-```
-
-The chain can contain up to six effects. An empty list clears it. Defaults fill omitted parameters.
-
-| Effect | Parameters |
+| Action | Required fields and behavior |
 | --- | --- |
-| reverb | `decay` in seconds, `wet` mix |
-| delay | `delay_time` in seconds, `feedback`, `wet` mix |
-| chorus | `rate` in Hz, `depth` in seconds, `wet` mix |
-| bitcrusher | `bits`, `wet` mix |
-| lowpass | `frequency` in Hz, `q` |
-| compressor | `threshold` in dB, `ratio`, `attack` and `release` in seconds |
+| status | No project required. Reports available styles, engines and separators. |
+| plan | project_id and optional brief settings. Returns musical_brief, buses, aux returns, tracks, markers, chords and preserved tracks. Settings (style, bpm, root, scale, bars) are in musical_brief. Full placements and flattened automation points are in provenance. Preview rack parameters are shown directly on effect records; committed racks use params objects. |
+| commit | project_id, expected_revision, request_id and chosen brief settings. Atomic render/commit, gives creation counts and provenance. |
+| generate_takes | project_id, expected_revision, request_id; optional target_track_id, preset, engine, prompt, num_takes (2-4), bars (2-16 synth), duration_seconds (8-120 ACE), base_seed and start_tick. Ranks candidates in context, places the best take, retains alternate sources. The group ID is in provenance.take_group_id. |
+| promote_take | project_id, expected_revision, request_id, audio_ref_id and either active_clip_id or track_id. Chooses another ranked source without relocating the clip. |
+| audition | project_id; optional prompt, max_foreground_melodies and render_preview. Read-only project analysis. Optional preview uses a temporary render, then removes it. |
+| revise | project_id, expected_revision, request_id and new prompt. Returns changes, clips_muted, clips_removed, musical_brief, provenance and resulting audition_metrics. |
 
-The rack is stored as `fx_chain` in the track record. A stale revision returns `daw.revision_conflict` with `current_revision`. Reload the current track before retrying. The Tone.js-inspired graph uses native Web Audio and runs during Canvas playback.
+Brief settings include style, prompt, bpm, root, scale, bars and max_foreground_melodies. The dark minimal voice budget is capped at one. The native scorer combines technical, tempo, key, seam, optional offline CLAP similarity and contextual compatibility. Avoid low-end-heavy melodic scraps, weak bleed and redundant primary melodies.
 
-Use `project_edit` for other changes with a stable `request_id` and the latest revision. Use `midi_import`, `midi_export`, or `midi_render` for MIDI exchange or stereo WAV mixes. Use `ace_flash_plan` to prepare an ACE Music V1 Flash brief, and `pack_list`, `pack_set`, or `pack_update_plan` to manage local companion preferences.
+## Complete tool reference (34 tools)
 
-## Input reference
+Required fields are listed without a question mark. Optional fields have a question mark. Use actual JSON keys without question marks, strings for enum choices, and arrays for list fields. Bounds are inclusive.
 
-Send one closed JSON object per call. In the signatures below, a question mark marks an optional key. All other keys are required. Omit the question marks on the wire. Brackets denote arrays, ≤ limits item or character counts, two dots give inclusive bounds and vertical bars separate choices. Send enum labels as strings and numeric resolutions as integers. Empty braces mean no inputs.
 
 ### project_list
 
-List saved DAW projects.
+Read a page of project IDs, names and revisions. Follow next_offset.
 
-`{offset?:integer 0..200}`
+**Effect** Read-only.
+
+`{offset?:integer 0..inf}`
+
 
 ### project_create
 
-Create a new multi-track DAW project.
+Create an empty, revisioned project and return its ID and initial revision.
 
-`{name:text≤120, bpm?:integer 20..320}`
+**Effect** Project or app write.
+
+`{name:text<=120, bpm?:integer 20..320}`
+
 
 ### project_read
 
-Read a project section (meta, tracks, clips, notes, audio_refs) with bounded pagination.
+Read one section at a consistent revision. Each record is a JSON-encoded string. Advance offset by the number returned until total; repeated calls can paginate large sessions. Meta includes native producer brief and provenance when available.
 
-`{project_id:text≤64, section:meta|tracks|clips|notes|audio_refs, offset?:integer 0..∞, limit?:integer 1..500}`
+**Effect** Read-only.
+
+`{project_id:text<=64, section:meta|tracks|clips|notes|audio_refs|automation|markers, offset?:integer 0..inf, limit?:integer 1..500}`
+
 
 ### project_edit
 
-Apply atomic, idempotent, revision-checked edits to tracks, clips, notes, audio_refs, or meta.
+Atomically put or delete complete records. For put, record is a JSON string containing the full object including its ID. Preserve unrelated fields; validate referenced tracks, clips, notes, sources, buses and sends.
 
-`{project_id:text≤64, expected_revision:integer 1..∞, request_id:text≤128, edits:[{op:put|delete, section:meta|tracks|clips|notes|audio_refs, id:text≤64, record?:text≤4096}]≤250}`
+**Effect** Project or app write.
+
+`{project_id:text<=64, expected_revision:integer 1..inf, request_id:text<=128, edits:[{op:put|delete, section:meta|tracks|clips|notes|audio_refs|automation|markers, id:text<=120, record?:text<=16384}]<=250}`
+
+
+### clip_action
+
+Delete, duplicate or split one clip, or clear a MIDI track's notes. Supply clip_id for clip actions, split_tick for split, track_id for clear_track_notes. Splitting preserves source offset and loop phase.
+
+**Effect** Project or app write.
+
+`{project_id:text<=64, expected_revision:integer 1..inf, request_id:text<=128, action:delete|duplicate|split|clear_track_notes, clip_id?:text<=120, track_id?:text<=120, split_tick?:integer 0..48000000}`
+
+
+### track_action
+
+Rename, delete, reorder or duplicate tracks; create buses/aux/sampler tracks; set routing; freeze, unfreeze, bounce in place or export stems. Supply track_id except for creation and multi-track export. Supply action-specific fields. Freeze and bounce render audio and update the project; export_stems writes files.
+
+**Effect** Project or app write.
+
+`{project_id:text<=64, expected_revision:integer 1..inf, request_id:text<=128, track_id?:text<=120, action:rename|delete|reorder|duplicate|create_bus|set_routing|freeze|unfreeze|bounce_in_place|export_stems, name?:text<=80, order?:integer 0..inf, kind?:bus|aux|sampler, output_bus_id?:text<=120, sends?:[{bus_id:text<=120, level:number 0..1.5, pre_fader:boolean}]<=8, sidechain_source_track_id?:text<=120, bit_depth?:16|24, sample_rate?:44100|48000, track_ids?:[text<=120]<=24}`
+
+
+### midi_transform
+
+Quantize, humanize, transpose, scale-snap or apply a velocity curve to a selected track or clip. Specify exactly one target and revision/request ID.
+
+**Effect** Project or app write.
+
+`{project_id:text<=64, expected_revision:integer 1..inf, request_id:text<=128, track_id?:text<=120, action:quantize|humanize|transpose|scale_snap|velocity_curve, clip_id?:text<=120, grid_ticks?:integer 60..1920, strength?:number 0..1, swing?:number 0..0.75, seed?:integer, timing_ticks?:integer 0..120, velocity_range?:integer 0..64, duration_pct?:number 0..40, semitones?:integer -48..48, root?:text<=4, scale?:major|minor|dorian|phrygian|lydian|mixolydian|pentatonic_minor|pentatonic_major|harmonic_minor, min_velocity?:integer 1..127, max_velocity?:integer 1..127, curve?:number 0.1..10, downbeat_accent?:integer 0..127}`
+
 
 ### midi_import
 
-Import a Standard MIDI File in base64 chunks into a MIDI track clip.
+Import a Standard MIDI File into a track in base64 chunks. Start at offset zero; follow acknowledged offsets/revisions; mark done only on the final chunk.
 
-`{project_id:text≤64, expected_revision:integer 1..∞, request_id:text≤128, track_id:text≤64, offset:integer 0..∞, base64:text≤24000, done:boolean}`
+**Effect** Project or app write.
+
+`{project_id:text<=64, expected_revision:integer 1..inf, request_id:text<=128, track_id:text<=64, offset:integer 0..inf, base64:text<=24000, done:boolean}`
+
 
 ### midi_export
 
-Export a project's MIDI tracks as a Standard MIDI File in base64 chunks.
+Export MIDI as base64 pages. Assemble in offset order; verify done and revision consistency.
 
-`{project_id:text≤64, offset?:integer 0..∞}`
+**Effect** Read-only.
+
+`{project_id:text<=64, offset?:integer 0..inf}`
+
 
 ### midi_render
 
-Render project MIDI to stereo 44.1 kHz WAV via FluidSynth+SoundFont (default), built-in zero-dependency polyphonic synth ('builtin'), or automatic fallback ('auto').
+Write a stereo WAV of project MIDI. FluidSynth uses an available GM SoundFont, builtin uses native synthesis, auto can fall back. Return render receipt.
 
-`{project_id:text≤64, engine?:fluidsynth|builtin|auto}`
+**Effect** Render/file write.
+
+`{project_id:text<=64, engine?:fluidsynth|builtin|auto}`
+
 
 ### pack_list
 
-List optional companion DAW sub-packs (analysis, FX/pedalboard, synths, HeartMuLa, ACE Music V1 Flash GGUF/Studio, Deformer) and their statuses.
+Read optional companion pack configuration and recorded installation status.
+
+**Effect** Read-only.
 
 `{}`
 
+
 ### pack_set
 
-Update an optional companion sub-pack's enabled toggle or recorded installation/update status.
+Update pack enablement or verified installation/version status. Bumps the app state watermark.
 
-`{pack_id:text≤48, enabled?:boolean, status?:unknown|missing|installed|disabled|update_available|failed, installed_version?:text≤40, available_version?:text≤40, checked_at?:text≤64}`
+**Effect** Project or app write.
+
+`{pack_id:text<=48, enabled?:boolean, status?:unknown|missing|installed|disabled|update_available|failed, installed_version?:text<=40, available_version?:text<=40, checked_at?:text<=64}`
+
 
 ### pack_update_plan
 
-Return safe side-by-side upgrade & rollback instructions for an optional companion sub-pack.
+Read side-by-side upgrade and rollback steps for an optional pack.
 
-`{pack_id:text≤48}`
+**Effect** Read-only.
+
+`{pack_id:text<=48}`
+
 
 ### ace_flash_plan
 
-Build a ready-to-run ACE Music V1 Flash song plan (GGUF lightweight or PyTorch/vLLM studio) bound to a DAW project's BPM and check local acemusic runtime presence.
+Prepare a project-bound ACE Music V1 Flash brief and inspect runtime detection. Returns a plan, no audio.
 
-`{project_id:text≤64, description:text≤1000, lyrics?:text≤8000, language?:text≤24, key?:text≤32, meter?:text≤16, bpm?:integer 20..320, duration_seconds?:integer 10..360, backend?:gguf|pytorch, quant?:flash-q4|flash-q8|flash-f16, abc_score?:text≤8000}`
+**Effect** Read-only.
+
+`{project_id:text<=64, description:text<=1000, lyrics?:text<=8000, language?:text<=24, key?:text<=32, meter?:text<=16, bpm?:integer 20..320, duration_seconds?:integer 10..360, backend?:gguf|pytorch, quant?:flash-q4|flash-q8|flash-f16, abc_score?:text<=8000}`
+
 
 ### sfx_generate
 
-Synthesize a deterministic arcade effect and save a 44.1 kHz PCM WAV.
+Generate a deterministic 44.1 kHz mono PCM arcade sound from a preset and seed. Returns path, hash and bytes.
 
-`{project_id:text≤64, preset?:pickup|laser|explosion|powerup|hit|jump|blip|click|custom, seed?:integer 0..4294967295, waveform?:square|sawtooth|triangle|sine|noise, frequency_hz?:number 20..12000, pitch_slide?:number -24..24, envelope?:{attack?:number 0.001..2, sustain?:number 0.001..2, decay?:number 0.001..2}}`
+**Effect** Render/file write.
+
+`{project_id:text<=64, preset?:pickup|laser|explosion|powerup|hit|jump|blip|click|custom, seed?:integer 0..4294967295, waveform?:square|sawtooth|triangle|sine|noise, frequency_hz?:number 20..12000, pitch_slide?:number -24..24, envelope?:{attack?:number 0.001..2, sustain?:number 0.001..2, decay?:number 0.001..2}}`
+
 
 ### fx_chain_set
 
-Replace the ordered Web Audio effects on one track using the project revision.
+Replace a track's ordered rack at expected_revision. Up to six effects; use an empty chain to clear. Effects support enabled, typed parameters, and defaults. Track sends and sidechain source are set by track_action or project_edit.
 
-`{project_id:text≤64, track_id:text≤120, expected_revision:integer 1..∞, chain:[{type:reverb|delay|chorus|bitcrusher|lowpass|compressor, params?:{decay?:number 0.1..4, wet?:number 0..1, delay_time?:number 0.01..1, feedback?:number 0..0.85, rate?:number 0.1..8, depth?:number 0..0.01, bits?:integer 2..16, frequency?:number 20..20000, q?:number 0..24, threshold?:number -100..0, ratio?:number 1..20, attack?:number 0..1, release?:number 0..1}}]≤6}`
+**Effect** Project or app write.
+
+`{project_id:text<=64, track_id:text<=120, expected_revision:integer 1..inf, chain:[{type:eq3|compressor|lowpass|highpass|saturator|delay|reverb|chorus|bitcrusher|limiter, enabled?:boolean, params?:{low_gain?:number -18..18, low_freq?:number 30..500, mid_gain?:number -18..18, mid_freq?:number 200..6000, mid_q?:number 0.3..8, high_gain?:number -18..18, high_freq?:number 2000..16000, drive?:number 1..16, tone?:number 800..18000, ceiling?:number -12..0, decay?:number 0.1..4, wet?:number 0..1, delay_time?:number 0.01..1, feedback?:number 0..0.85, rate?:number 0.1..8, depth?:number 0..0.01, bits?:integer 2..16, frequency?:number 20..20000, q?:number 0..24, threshold?:number -100..0, ratio?:number 1..20, attack?:number 0..1, release?:number 0..1}}]<=6}`
+
 
 ### backend_status
 
-Inspect live readiness and local paths for FluidSynth+SoundFont, Overtone 48 kHz (Core pack or local), and ACE-Step 1.5 native bridge.
+Probe installed FluidSynth, Overtone, ACE-Step and Groova runtimes and readiness.
 
-`{backend?:fluidsynth|overtone|ace_step}`
+**Effect** Read-only.
+
+`{backend?:fluidsynth|overtone|ace_step|groova_music}`
+
 
 ### backend_install
 
-1-click install FluidSynth GM SoundFont, Overtone 48 kHz venv, or ACE-Step bridge off C: under `data/runtime/` with `accept_license=true`.
+Explicitly install an app-managed backend after accepting its license. Installs and stages media under app runtime storage off C:.
 
-`{backend:fluidsynth|overtone|ace_step, accept_license?:boolean, force?:boolean, soundfont_preset?:generaluser_gs|timgm6mb|musescore_general, timeout_seconds?:integer 10..600}`
+**Effect** Project or app write.
+
+`{backend:fluidsynth|overtone|ace_step|groova_music, accept_license?:boolean, force?:boolean, soundfont_preset?:generaluser_gs|timgm6mb|musescore_general, timeout_seconds?:integer 10..600}`
+
 
 ### backend_remove
 
-Remove an app-managed backend under `data/runtime/` without touching system PATH tools or Core packs.
+Uninstall only app-managed backend files, preserving shared and system installations.
 
-`{backend:fluidsynth|overtone|ace_step}`
+**Effect** Project or app write.
+
+`{backend:fluidsynth|overtone|ace_step|groova_music}`
+
 
 ### overtone_enhance
 
-Run installed Overtone 48 kHz mastering on a project WAV file and save the enhanced 48 kHz WAV into the DAW project.
+Use installed Overtone to master a project-local WAV to 48 kHz and register the resulting audio reference.
 
-`{project_id:text≤64, input_wav_path:text≤240, output_name?:text≤80, model?:base|small, steps?:integer 1..16, fp16?:boolean, timeout_seconds?:integer 10..600}`
+**Effect** Project or app write.
+
+`{project_id:text<=64, input_wav_path:text<=240, output_name?:text<=80, model?:base|small, steps?:integer 1..16, fp16?:boolean, timeout_seconds?:integer 10..600}`
+
 
 ### ace_flash_render
 
-Submit a live music render to Agent Rocko's local ACE-Step/Omni service or `acemusic` CLI and import the produced WAV into the DAW project.
+Submit the brief to a detected local ACE-Step/Omni service or CLI, then import audio, track and clip. Returns runtime_unavailable if unavailable.
 
-`{project_id:text≤64, prompt:text≤1000, lyrics?:text≤8000, duration_seconds?:integer 5..360, bpm?:integer 20..320, seed?:integer 0..4294967295, model?:text≤64, timeout_seconds?:integer 10..600}`
+**Effect** Project or app write.
+
+`{project_id:text<=64, prompt:text<=1000, lyrics?:text<=8000, duration_seconds?:integer 5..360, bpm?:integer 20..320, seed?:integer 0..4294967295, model?:text<=64, timeout_seconds?:integer 10..600, start_tick?:integer 0..48000000}`
+
+
+### groova_render
+
+Generate through the installed local Groova Music backend, with explicit non-commercial license acceptance where required. Imports the resulting audio, track and clip.
+
+**Effect** Project or app write.
+
+`{project_id:text<=64, prompt:text<=8192, lyrics?:text<=24000, cot?:boolean, accept_non_commercial_license?:boolean, timeout_seconds?:integer 10..600}`
+
 
 ### chord_progression_generate
 
-Generate playable MIDI chord progressions across 12 keys, 6 modes, classic presets, or custom Roman numerals.
+Generate voiced chord labels and playable MIDI events from the root/scale, a preset or custom Roman numerals. Read-only.
 
-`{root?:C|C#|Db|D|D#|Eb|E|F|F#|Gb|G|G#|Ab|A|A#|Bb|B, scale?:major|minor|dorian|mixolydian|phrygian|lydian, preset?:pop_I_V_vi_IV|jazz_ii_V_I|cinematic_i_VI_III_VII|techno_i_bVII_bVI_V|ambient_I_iii_vi_IV|custom, numerals?:[text≤12]≤16, octave?:integer 1..6, voicing?:close|open|seventh|bass_and_triad, beats_per_chord?:number 0.5..16, velocity?:integer 1..127, ppq?:integer 96..960}`
+**Effect** Read-only.
+
+`{root?:C|C#|Db|D|D#|Eb|E|F|F#|Gb|G|G#|Ab|A|A#|Bb|B, scale?:major|minor|dorian|mixolydian|phrygian|lydian, preset?:pop_I_V_vi_IV|jazz_ii_V_I|cinematic_i_VI_III_VII|techno_i_bVII_bVI_V|ambient_I_iii_vi_IV|custom, numerals?:[text<=12]<=16, octave?:integer 1..6, voicing?:close|open|seventh|bass_and_triad, beats_per_chord?:number 0.5..16, velocity?:integer 1..127, ppq?:integer 96..960}`
+
 
 ### audio_meter
 
-Analyze a PCM WAV file for peak dBFS, RMS dBFS, crest factor, clipping sample count, and mastering headroom verdict.
+Measure PCM WAV peak, true peak, integrated LUFS, RMS, crest, stereo correlation, clipping and headroom. Reads project data or an authorized off-C: workspace.
 
-`{wav_path:text≤260, clip_threshold_dbfs?:number -6..0}`
+**Effect** Read-only.
+
+`{wav_path:text<=260, clip_threshold_dbfs?:number -6..0}`
+
+
+### sample_prep
+
+Provide exactly one source (audio_ref_id, relative_path or synth_preset). Trim, pitch, reverse, filter, loop-crossfade, normalize and optionally place on a track. Registers a WAV source. For loopable stems use seamless_loop_ms=40 (or loop_crossfade_ms=40) with fade_in_ms=0 and fade_out_ms=0. trim_silence optionally removes trailing silence before loop extraction.
+
+**Effect** Project or app write.
+
+`{project_id:text<=64, audio_ref_id?:text<=120, relative_path?:text<=260, synth_preset?:techno_kick_4x4|sub_rumble|minimal_hats|industrial_perc|phrygian_stab|acid_ostinato|dark_drone|noise_riser|sub_impact|trap_808_sub|breakbeat_kit|house_clap_shaker|reese_bass|fm_pluck_arp|deep_sub_pulse|shimmer_pad|vinyl_foley_air|metallic_bell_hit|reverse_cymbal_swell|tape_stop_downer, name?:text<=80, role?:kick|rumble|hats|perc|bass|synth|pad|chord|riser|impact|fx|other, bpm?:integer 20..320, target_bars?:number 0.25..64, root?:text<=4, scale?:major|minor|dorian|mixolydian|phrygian|lydian, seed?:integer 0..4294967295, sample_rate?:44100|48000, trim_start_s?:number 0..inf, trim_end_s?:number 0.001..inf, pitch_semitones?:number -24..24, reverse?:boolean, highpass_hz?:number 20..12000, lowpass_hz?:number 20..20000, seamless_loop_ms?:number 0..500, fade_in_ms?:number 0..5000, fade_out_ms?:number 0..5000, normalize_peak_db?:number -24..0, place_on_track_id?:text<=120, loop_crossfade_ms?:number 0..500, trim_silence?:boolean}`
+
+
+### media_analyze
+
+Analyze a WAV by reference or relative path for estimated BPM/key, role, loudness, bands, loop seam and ranking. Pure DSP by default; local CLAP may run for a writable save if available. save_to_ref requires project_id, audio_ref_id, expected_revision and request_id.
+
+**Effect** Action-dependent.
+
+`{project_id?:text<=64, expected_revision?:integer 1..inf, request_id?:text<=128, audio_ref_id?:text<=120, relative_path?:text<=260, save_to_ref?:boolean, prompt?:text<=1000, target_bpm?:integer 20..320, target_key?:text<=24}`
+
+
+### producer_session
+
+Native brief-driven producer. See action reference below.
+
+**Effect** Action-dependent.
+
+`{project_id?:text<=64, expected_revision?:integer 1..inf, request_id?:text<=128, action:status|plan|commit|generate_takes|promote_take|audition|revise, style?:dark_minimal_techno|dub_techno|house|synthwave|ambient|cinematic|trap_808, prompt?:text<=1000, bpm?:integer 20..320, root?:text<=4, scale?:text<=16, bars?:integer 2..128, engine?:auto|ace_step|synth_kit, preset?:text<=64, num_takes?:integer 2..4, duration_seconds?:integer 8..120, base_seed?:integer 0..4294967295, target_track_id?:text<=120, start_tick?:integer 0..48000000, track_id?:text<=120, active_clip_id?:text<=120, audio_ref_id?:text<=120, max_foreground_melodies?:integer 1..3, render_preview?:boolean}`
+
+
+### stem_split
+
+Split a source reference or relative path. auto selects an available tier; instant_dsp is built in, studio_htdemucs and premium_roformer use optional local neural environments. Can place stems on tracks and mute an identified source clip.
+
+**Effect** Project or app write.
+
+`{project_id:text<=64, audio_ref_id?:text<=120, relative_path?:text<=260, bpm?:integer 20..320, start_tick?:integer 0..48000000, place_on_tracks?:boolean, mute_source_clip_id?:text<=120, quality_mode?:auto|instant_dsp|studio_htdemucs|premium_roformer}`
+
+
+### audio_import_chunk
+
+Upload authorized WAV/audio by successive base64 pages. Reuse upload_id, follow next_offset and revisions, set done on final chunk. Optionally register/place the result on a track.
+
+**Effect** Project or app write.
+
+`{project_id:text<=64, expected_revision:integer 1..inf, request_id:text<=128, upload_id:text<=64, offset:integer 0..inf, base64:text<=32000, done:boolean, name?:text<=80, role?:kick|rumble|hats|perc|bass|synth|pad|chord|riser|impact|fx|other, track_id?:text<=120, start_tick?:integer 0..48000000}`
+
+
+### automation_set
+
+Create or replace an automation lane on a track at expected_revision. Supply points (tick, value, curve) or delete=true; optional lane_id and enabled. Curves are step, linear or exp.
+
+**Effect** Project or app write.
+
+`{project_id:text<=64, track_id:text<=120, param:lowpass_hz|lowpass_q|highpass_hz|gain_db|pan|reverb_wet|delay_wet|sidechain_depth, lane_id?:text<=120, expected_revision:integer 1..inf, enabled?:boolean, delete?:boolean, points?:[{tick:integer 0..48000000, value:number, curve?:linear|exp|step}]<=500}`
+
+
+### arrangement_plan
+
+Read-only, paginated long-form plan (0.5 to 240 minutes). Provide a sample_bank or use project audio references. Pass the producer musical_brief directly, or provide a prompt and voice-budget override. These affect roles, tension, filter curves and deterministic choices. The project brief supplies default root and scale. Follow next_section_offset; unknown full mixes occupy only an isolated source lane when no classified bank exists.
+
+**Effect** Read-only.
+
+`{project_id:text<=64, genre?:dark_minimal_techno|hypnotic_techno|dub_techno|industrial_techno|ambient_electronic|house, duration_minutes?:number 0.5..240, bpm?:integer 20..320, root?:text<=4, scale?:major|minor|dorian|mixolydian|phrygian|lydian, seed?:integer 0..4294967295, section_offset?:integer 0..inf, section_limit?:integer 1..40, sample_bank?:[{audio_ref_id:text<=120, role?:text<=32, bars?:number 0.001..inf, name?:text<=80}]<=128, prompt?:text<=1000, brief?:{density?:minimal|balanced|dense, darkness?:number, drive?:number, harmonic_mode?:pedal|modal|progressive, max_foreground_melodies?:integer, root?:text, scale?:text, style?:text, bpm?:integer, bars?:integer, kick_entry_bar?:integer, avoid?:[text]}, max_foreground_melodies?:integer 1..3}`
+
+
+### arrangement_apply
+
+Apply the complete deterministic plan atomically in one revision-checked request. Use the same genre, duration, key, seed, prompt/brief and sample bank as the preview. replace_generated replaces planner clips/lanes; manual edits are preserved.
+
+**Effect** Project or app write.
+
+`{project_id:text<=64, expected_revision:integer 1..inf, request_id:text<=128, genre?:dark_minimal_techno|hypnotic_techno|dub_techno|industrial_techno|ambient_electronic|house, duration_minutes?:number 0.5..240, bpm?:integer 20..320, root?:text<=4, scale?:major|minor|dorian|mixolydian|phrygian|lydian, seed?:integer 0..4294967295, replace_generated?:boolean, sample_bank?:[{audio_ref_id:text<=120, role?:text<=32, bars?:number 0.001..inf, name?:text<=80}]<=128, prompt?:text<=1000, brief?:{density?:minimal|balanced|dense, darkness?:number, drive?:number, harmonic_mode?:pedal|modal|progressive, max_foreground_melodies?:integer, root?:text, scale?:text, style?:text, bpm?:integer, bars?:integer, kick_entry_bar?:integer, avoid?:[text]}, max_foreground_melodies?:integer 1..3}`
+
+
+### arrangement_render
+
+Render current arrangement/mix including routes, MIDI, loops, FX and automation to WAV or FLAC. Optionally render a time range or start a bounded resumable job with max_wall_seconds. Continue with job_id until done; cancel via job_id and cancel=true. Completed receipt includes relative_path, bytes, file_size_bytes, SHA-256, duration and peak.
+
+**Effect** Render/file write.
+
+`{project_id:text<=64, format?:wav|flac, bit_depth?:16|24, sample_rate?:44100|48000, start_seconds?:number 0..inf, end_seconds?:number 0.001..inf, master_gain?:number 0..1.5, output_name?:text<=80, max_wall_seconds?:number 0.2..540, job_id?:text<=64, cancel?:boolean, tail_seconds?:number 0..12}`
+
+
+### audio_read
+
+Read project audio in base64 chunks by audio_ref_id or app-relative path. Follow next_offset until done; never reread a completed offset. Ordinary media limited to 96 MiB; validated data/renders/ files can reach 4 GiB. Use preview=true for compact cached Ogg where available, false for exact download.
+
+**Effect** Read-only.
+
+`{project_id:text<=64, audio_ref_id?:text<=120, relative_path?:text<=260, offset?:integer 0..inf, limit?:integer 1..25500, preview?:boolean}`

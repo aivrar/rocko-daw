@@ -188,6 +188,9 @@ def project_read(con: sqlite3.Connection, a: dict) -> dict:
         row, rev = _proj(con, pid)
         if sec == "meta":
             meta = {"id": row["id"], "name": row["name"], "bpm": int(row["bpm"]), "revision": rev}
+            producer_meta = con.execute("SELECT record_json FROM daw_records WHERE project_id=? AND section='meta' AND id='producer'", (pid,)).fetchone()
+            if producer_meta:
+                meta.update({k:v for k,v in json.loads(producer_meta[0]).items() if k != "id"})
             return {
                 "project_id": pid,
                 "section": sec,
@@ -1275,7 +1278,7 @@ def arrangement_apply(con: sqlite3.Connection, a: dict) -> dict:
                     ex_lane = json.loads(ex_raw)
                 except Exception:
                     continue
-                if ex_lane.get("generated") is True:
+                if ex_lane.get("generated") is True and str(ex_lane.get("track_id", "")).startswith("t-arr-"):
                     con.execute(
                         "DELETE FROM daw_records WHERE project_id=? AND section='automation' AND id=?",
                         (pid, ex_id),
@@ -1360,6 +1363,15 @@ def arrangement_apply(con: sqlite3.Connection, a: dict) -> dict:
         now = time.time_ns()
         con.execute("UPDATE daw_projects SET revision=?, updated_at_ns=? WHERE id=?", (new_rev, now, pid))
         db.bump(con, "arrangement_apply", now)
+        import producer
+        old_meta = con.execute("SELECT record_json FROM daw_records WHERE project_id=? AND section='meta' AND id='producer'",(pid,)).fetchone()
+        old_provenance = json.loads(old_meta[0]).get("provenance",{}) if old_meta else {}
+        previous = old_provenance.get("revisions",[])
+        brief = plan["musical_brief"]
+        style = plan["genre"] if plan["genre"] in producer.STYLE_TEMPLATES else "dark_minimal_techno"
+        provenance = producer._provenance(a.get("prompt") or old_provenance.get("brief", ""),brief,previous)
+        provenance["decisions"].append(f"Long-form arrangement: {plan['total_bars']} bars")
+        _put_record(con,pid,"meta",{"id":"producer","style":style,"musical_brief":brief,"provenance":provenance})
         res = {
             "project_id": pid,
             "revision": new_rev,
@@ -1559,7 +1571,12 @@ def arrangement_render(con: sqlite3.Connection, a: dict, folder: Path) -> dict:
     pid = a.get("project_id")
     proj = _load(con, pid)
     try:
-        return arr_render.render_arrangement(folder, proj, a)
+        result = arr_render.render_arrangement(folder, proj, a)
+        if result.get("done") and result.get("relative_path"):
+            path = _render_read_path(folder, result["relative_path"])
+            result["file_size_bytes"] = path.stat().st_size
+            result["resolved_path"] = str(path.resolve())
+        return result
     except arr_render.ArrangementRenderError as exc:
         raise DawError(exc.code, str(exc)) from None
 
@@ -1655,6 +1672,29 @@ def _cached_preview(path: Path, folder: Path) -> Path | bytes | None:
         return encoded or None
 
 
+def _render_read_path(folder: Path, relative_path: str) -> Path:
+    rel = relative_path.replace("\\", "/")
+    if (not rel.startswith("data/renders/") or ":" in rel or "\x00" in rel
+            or ".." in rel.split("/")):
+        raise DawError("sample.unsafe_path", "Render path must stay inside data/renders/")
+    folder = folder.resolve()
+    renders = folder / "data/renders"
+    candidate = folder / rel
+    backends._assert_no_symlinks(folder, candidate, "render")
+    backends._assert_no_symlinks(renders, candidate, "render")
+    current = folder
+    for part in candidate.relative_to(folder).parts:
+        current /= part
+        if sp._is_symlink_or_junction(current):
+            raise DawError("sample.symlink_forbidden", "Render path must not traverse links")
+    path = candidate.resolve()
+    if not path.is_relative_to(renders) or not path.is_file():
+        raise DawError("sample.not_found", "Render file not found inside data/renders/")
+    if path.stat().st_size > 4 * 1024 * 1024 * 1024:
+        raise DawError("sample.too_large", "Render exceeds 4 GiB byte limit")
+    return path
+
+
 def audio_read(con: sqlite3.Connection, a: dict, folder: Path) -> dict:
     pid = a.get("project_id")
     _proj(con, pid)
@@ -1679,11 +1719,15 @@ def audio_read(con: sqlite3.Connection, a: dict, folder: Path) -> dict:
     if isinstance(lim, bool) or not isinstance(lim, int) or not (1 <= lim <= AUDIO_READ_MAX_CHUNK):
         raise DawError("daw.bad_field", f"limit must be an integer 1..{AUDIO_READ_MAX_CHUNK}")
     try:
-        path = sp._checked_data_file(folder, rel or "")
+        if (rel or "").replace("\\", "/").startswith("data/renders/"):
+            path = _render_read_path(folder, rel)
+        else:
+            path = sp._checked_data_file(folder, rel or "")
+        backends.assert_off_c_drive(path, "audio read")
     except sp.SamplePrepError as exc:
         raise DawError(exc.code, str(exc)) from None
 
-    cached = _cached_preview(path, folder) if preview else None
+    cached = _cached_preview(path, folder) if preview and path.stat().st_size <= sp.MAX_SAMPLE_BYTES else None
     media = cached or path
     encoding = "ogg-opus" if cached else "raw"
     total = len(media) if isinstance(media, bytes) else media.stat().st_size
@@ -1770,16 +1814,34 @@ def producer_session(con, a, folder):
     action = a.get("action")
     if action == "status":
         return producer.producer_status(folder)
-    if action not in ("plan", "commit", "generate_takes", "promote_take"):
+    if action not in ("plan", "commit", "generate_takes", "promote_take", "audition", "revise"):
         raise DawError("daw.bad_field", "Unknown producer action")
-    proj = _load(con, a.get("project_id"), sections=("tracks", "clips", "audio_refs", "markers"))
+    proj = _load(con, a.get("project_id"), sections=SECTIONS if action in ("audition", "revise") else ("tracks", "clips", "audio_refs", "markers", "meta"))
     if action == "plan":
-        return producer.build_session_plan(folder, proj, a)
-    if action == "commit":
-        return producer.commit_session_plan(folder, con, proj, a)
-    if action == "generate_takes":
-        return producer.generate_and_rank_takes(folder, con, proj, a)
-    return producer.promote_take(con, proj, a)
+        result = producer.build_session_plan(folder, proj, a)
+        points = [dict(point, track_id=lane["track_id"], param=lane["param"])
+                  for lane in result.pop("automation") for point in lane["points"]]
+        result["provenance"].update(planned_clips=result.pop("clips"), automation=points)
+        for track in result["tracks"]:
+            track["fx_chain"] = [{"type":effect["type"], **effect.get("params", {})} for effect in track["fx_chain"]]
+    elif action == "commit":
+        result = producer.commit_session_plan(folder, con, proj, a)
+    elif action == "generate_takes":
+        result = producer.generate_and_rank_takes(folder, con, proj, a)
+    elif action == "audition":
+        result = producer.audition_session(folder, proj, a)
+    elif action == "revise":
+        result = producer.revise_session(con, proj, a)
+    else:
+        result = producer.promote_take(con, proj, a)
+    # The host limits every closed object to 32 properties. Keep settings and
+    # take-group identity in their corresponding structured result objects.
+    for key in ("style", "bpm", "root", "scale", "bars"):
+        if key in result:
+            result.setdefault("musical_brief", {})[key] = result.pop(key)
+    if "take_group_id" in result:
+        result.setdefault("provenance", {})["take_group_id"] = result.pop("take_group_id")
+    return result
 
 
 def _packs(tool: str, a: dict, ctx: dict, con: sqlite3.Connection) -> dict:
@@ -1814,7 +1876,7 @@ def invoke(tool: str, arguments: dict, context: dict) -> dict:
         a = arguments if isinstance(arguments, dict) else {}
         ro = bool(context.get("read_only"))
         write = (tool in WRITES or (tool == "media_analyze" and a.get("save_to_ref") is True)
-                 or (tool == "producer_session" and a.get("action") in ("commit", "generate_takes", "promote_take")))
+                 or (tool == "producer_session" and a.get("action") in ("commit", "generate_takes", "promote_take", "revise")))
         if write and ro:
             raise DawError("daw.read_only", "this call is read-only")
         # Preserve the lexical data directory for link checks. Neither tool uses SQLite.
@@ -1826,7 +1888,8 @@ def invoke(tool: str, arguments: dict, context: dict) -> dict:
         if write and backends.is_c_drive_path(db_path):
             raise DawError("daw.output_failed", "Writes require an app workspace off the system drive")
         folder = db_path.parent.parent
-        con = db.connect(context["db_path"], not write, no_sidecars=tool in ("audio_read", "media_analyze"))
+        con = db.connect(context["db_path"], not write, no_sidecars=tool in ("audio_read", "media_analyze")
+                         or (tool == "producer_session" and a.get("action") == "audition"))
         try:
             if tool in ("pack_list", "pack_set", "pack_update_plan"):
                 res = _packs(tool, a, context, con)

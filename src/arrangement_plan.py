@@ -19,6 +19,7 @@ import sqlite3
 from typing import Any
 
 import automation as auto_mod
+import fx
 import music_theory as mt
 from sample_prep import SAMPLE_ROLES
 
@@ -75,6 +76,7 @@ LANE_DEFS: tuple[dict[str, Any], ...] = (
     {"role": "pad", "id": "t-arr-pad", "name": "Warehouse Air", "color": "#6366f1", "gain": 0.40, "pan": 0.0},
     {"role": "riser", "id": "t-arr-riser", "name": "Risers", "color": "#10b981", "gain": 0.86, "pan": 0.0},
     {"role": "impact", "id": "t-arr-impact", "name": "Impacts", "color": "#14b8a6", "gain": 0.84, "pan": 0.0},
+    {"role": "unclassified", "id": "t-arr-unclassified", "name": "Unclassified Source", "color": "#64748b", "gain": .68, "pan": 0.0},
 )
 
 _CYCLE_BLUEPRINT: tuple[dict[str, Any], ...] = (
@@ -188,6 +190,23 @@ def _pick_variant_deterministic(seed: int, sec_index: int, role: str, variants: 
     return variants[idx]
 
 
+def _sample_role(record):
+    role = str(record.get("role") or "unclassified").strip().lower()
+    if role in SAMPLE_ROLES and role != "other":
+        return role
+    # Map common neural stem_split labels cleanly so separated stems enter real lanes.
+    stem_aliases = {"drums": "perc", "vocals": "synth", "vocal": "synth", "instrumental": "synth"}
+    if role in stem_aliases:
+        return stem_aliases[role]
+    name_lc = str(record.get("name") or "").strip().lower()
+    for token, mapped in (("drums", "perc"), ("vocals", "synth"), ("bass", "bass"), ("kick", "kick")):
+        if f"({token})" in name_lc or name_lc.endswith(f"_{token}") or name_lc.endswith(f" {token}") or name_lc == token:
+            return mapped
+    inferred = str((record.get("analysis") or {}).get("predicted_role") or "").lower()
+    inferred = {"chords":"chord", "lead":"synth", "arp":"synth", "drums":"perc", "vocals":"synth"}.get(inferred, inferred)
+    return inferred if inferred in SAMPLE_ROLES - {"other"} else "unclassified"
+
+
 def _build_section_material(
     sec: dict[str, Any],
     *,
@@ -214,12 +233,16 @@ def _build_section_material(
         if role not in role_to_track or role not in by_role:
             continue
         tid = role_to_track[role]
-        chosen = _pick_variant_deterministic(seed, sec["index"], role, by_role[role])
+        # Preserve a recognizable tonal center and motif across minimal sections.
+        variant_index = 0 if profile.get("minimal") and role in ("synth","chord","bass","rumble") else sec["index"]
+        chosen = _pick_variant_deterministic(seed, variant_index, role, by_role[role])
         loop_ticks = max(480, int(round(chosen["bars"] * TICKS_PER_BAR)))
         short_name = chosen["name"][:40]
 
         if role == "riser":
             r_len = min(s_len, max(loop_ticks, 4 * TICKS_PER_BAR))
+            if profile.get("minimal"):
+                r_len = min(r_len, 2 * TICKS_PER_BAR)
             r_start = max(s_tick, s_end - r_len)
             clips.append({
                 "id": f"c-arr-s{sec['index']}-{role}",
@@ -360,26 +383,65 @@ def _prepare_core(
     args: dict[str, Any],
 ) -> dict[str, Any]:
     pid = str(project["id"])
-    bpm = args.get("bpm", int(project["bpm"]))
+    stored = con.execute("SELECT record_json FROM daw_records WHERE project_id=? AND section='meta' AND id='producer'", (pid,)).fetchone()
+    stored_brief = json.loads(stored[0]).get("musical_brief", {}) if stored else {}
+    supplied = args.get("brief") or {}
+    if not isinstance(supplied,dict):
+        raise ArrangementPlanError("arrangement.bad_field", "brief must be an object")
+    bpm = args.get("bpm", supplied.get("bpm", int(project["bpm"])))
     if isinstance(bpm, bool) or not isinstance(bpm, int) or not (20 <= bpm <= 320):
         raise ArrangementPlanError("arrangement.bad_field", "bpm must be an integer 20..320")
 
     genre = str(args.get("genre") or "dark_minimal_techno").strip().lower()
     if genre not in GENRES:
         raise ArrangementPlanError("arrangement.bad_field", f"genre must be one of {sorted(GENRES)}")
-    profile = _GENRE_PROFILES[genre]
+    profile = dict(_GENRE_PROFILES[genre])
 
     dur_min = args.get("duration_minutes", 8.0)
     if isinstance(dur_min, bool) or not isinstance(dur_min, (int, float)) or not (0.5 <= float(dur_min) <= 240.0):
         raise ArrangementPlanError("arrangement.bad_field", "duration_minutes must be between 0.5 and 240")
     duration_minutes = float(dur_min)
 
-    root = str(args.get("root") or "F").strip()
+    root = str(args.get("root") or supplied.get("root") or stored_brief.get("root") or "F").strip()
     if root not in mt.ROOT_TO_PC:
         raise ArrangementPlanError("arrangement.bad_field", f"root must be one of {sorted(mt.ROOT_TO_PC)}")
-    scale = str(args.get("scale") or ("phrygian" if "dark" in genre or "industrial" in genre else "minor")).strip().lower()
+    scale = str(args.get("scale") or supplied.get("scale") or stored_brief.get("scale") or
+                ("phrygian" if "dark" in genre or "industrial" in genre else "minor")).strip().lower()
     if scale not in mt.SCALES:
         raise ArrangementPlanError("arrangement.bad_field", f"scale must be one of {sorted(mt.SCALES)}")
+
+    # Import lazily because producer uses the entrypoint's record/transaction helpers.
+    from producer import _interpret_brief
+    prompt = args.get("prompt", "")
+    if not isinstance(prompt, str) or len(prompt) > 1000:
+        raise ArrangementPlanError("arrangement.bad_field", "prompt must be at most 1000 characters")
+    brief = _interpret_brief(prompt, genre, root, scale)
+    if stored and not prompt:
+        brief.update(stored_brief, root=root, scale=scale)
+    if supplied:
+        if supplied.get("density") in ("minimal","balanced","dense"):
+            brief["density"] = supplied["density"]
+            brief["max_foreground_melodies"] = {"minimal":1,"balanced":2,"dense":3}[brief["density"]]
+        for key in ("darkness","drive"):
+            if type(supplied.get(key)) in (int,float) and 0 <= supplied[key] <= 1:
+                brief[key] = supplied[key]
+        if supplied.get("harmonic_mode") in ("pedal","modal","progressive"):
+            brief["harmonic_mode"] = supplied["harmonic_mode"]
+        if isinstance(supplied.get("avoid"),list):
+            brief["avoid"] = [str(value)[:64] for value in supplied["avoid"][:16]]
+        if "max_foreground_melodies" in supplied:
+            args = {"max_foreground_melodies": supplied["max_foreground_melodies"], **args}
+    limit = args.get("max_foreground_melodies", brief["max_foreground_melodies"])
+    if type(limit) is not int or not 1 <= limit <= 3:
+        raise ArrangementPlanError("arrangement.bad_field", "max_foreground_melodies must be 1..3")
+    minimal = brief["density"] == "minimal"
+    brief["max_foreground_melodies"] = min(limit, 1 if minimal else brief["max_foreground_melodies"])
+    if minimal:
+        brief["harmonic_mode"] = "pedal"
+        profile.update(minimal=True, mute_pocket=False)
+    # Key and mode alter timbral tension and deterministic variant selection.
+    mode_factor = .83 if scale in ("minor","phrygian") else 1.15 if scale in ("major","lydian") else 1.0
+    profile["lp_scale"] *= (1.38 - .65 * brief["darkness"]) * mode_factor * (.94 + mt.ROOT_TO_PC[root] / 100)
 
     seed = args.get("seed", 0)
     if isinstance(seed, bool) or not isinstance(seed, int) or not (0 <= seed <= 2**32 - 1):
@@ -393,9 +455,9 @@ def _prepare_core(
         for item in raw_bank:
             if not isinstance(item, dict) or not str(item.get("audio_ref_id") or "").strip():
                 raise ArrangementPlanError("arrangement.bad_field", "Each sample_bank entry requires audio_ref_id")
-            r = str(item.get("role") or "other").strip().lower()
-            if r not in SAMPLE_ROLES and r != "stem":
-                r = "other"
+            saved = con.execute("SELECT record_json FROM daw_records WHERE project_id=? AND section='audio_refs' AND id=?", (pid,item["audio_ref_id"])).fetchone()
+            rec = json.loads(saved[0]) if saved else {}
+            r = _sample_role({**rec, **item})
             bars_val = item.get("bars", 2.0)
             bars_f = float(bars_val) if isinstance(bars_val, (int, float)) and not isinstance(bars_val, bool) and float(bars_val) > 0 else 2.0
             bank_entries.append({
@@ -403,6 +465,8 @@ def _prepare_core(
                 "role": r,
                 "bars": bars_f,
                 "name": str(item.get("name") or item["audio_ref_id"]).strip()[:80],
+                "key_root": rec.get("root") or (rec.get("analysis") or {}).get("key_root"),
+                "key_mode": rec.get("scale") or (rec.get("analysis") or {}).get("key_mode"),
             })
     else:
         rows = con.execute(
@@ -411,9 +475,7 @@ def _prepare_core(
         ).fetchall()
         for (raw_json,) in rows:
             rec = json.loads(raw_json)
-            r = str(rec.get("role") or "other").strip().lower()
-            if r not in SAMPLE_ROLES and r != "stem":
-                r = "other"
+            r = _sample_role(rec)
             bars_f = float(rec.get("bars") or 0.0)
             if bars_f <= 0 and rec.get("duration_s"):
                 bars_f = max(0.5, round(float(rec["duration_s"]) / (4.0 * 60.0 / bpm), 2))
@@ -422,13 +484,27 @@ def _prepare_core(
                 "role": r,
                 "bars": bars_f if bars_f > 0 else 2.0,
                 "name": str(rec.get("name") or rec["id"])[:80],
+                "key_root": rec.get("root") or (rec.get("analysis") or {}).get("key_root"),
+                "key_mode": rec.get("scale") or (rec.get("analysis") or {}).get("key_mode"),
             })
 
     by_role: dict[str, list[dict[str, Any]]] = {}
     for entry in bank_entries:
-        # Full mixes and unclassified AI stems can play on the harmonic bed.
-        role = "pad" if entry["role"] in ("other", "stem") else entry["role"]
-        by_role.setdefault(role, []).append(entry)
+        by_role.setdefault(entry["role"], []).append(entry)
+    target_pc = mt.ROOT_TO_PC[root]
+    target_mode = "minor" if mt.SCALES[scale][2] == 3 else "major"
+    for role in ("synth","chord","pad","bass"):
+        variants = by_role.get(role,[])
+        if not variants:
+            continue
+        same_key = [entry for entry in variants if isinstance(entry["key_root"],str) and mt.ROOT_TO_PC.get(entry["key_root"]) == target_pc and
+                    entry["key_mode"] in (scale,target_mode,None)]
+        unknown = [entry for entry in variants if not entry["key_root"]]
+        if same_key or unknown:
+            by_role[role] = same_key or unknown
+        elif len(by_role) > 1:
+            # Exclude explicitly incompatible-keyed melodic sources when other compatible lanes exist.
+            by_role.pop(role, None)
 
     bar_seconds = 4.0 * 60.0 / float(bpm)
     max_allowed_bars = max(4, int(math.floor(MAX_DURATION_SECONDS / bar_seconds)))
@@ -477,6 +553,23 @@ def _prepare_core(
                 sec_bars = _quantize_bars(cycle_target_bars * norm_w, phrase_unit)
                 if cur_bar + sec_bars > total_bars:
                     sec_bars = max(phrase_unit, total_bars - cur_bar)
+            energy = round(min(1.0, s_tpl["energy"] * macro_energy * (.8 + .25 * brief["drive"])), 3)
+            roles = list(s_tpl["roles"])
+            if minimal:
+                if "kick" in roles and "rumble" in by_role and "bass" in roles:
+                    roles.remove("bass")
+                if "rumble" not in by_role and "kick" in roles and "bass" in by_role and "bass" not in roles:
+                    roles.append("bass")
+                if energy < .55 and "perc" in roles and s_tpl["kind"] != "groove":
+                    roles.remove("perc")
+            melodic = [r for r in ("synth","chord","pad") if r in roles and r in by_role]
+            if brief["harmonic_mode"] == "pedal" and "synth" in by_role and melodic:
+                melodic = ["synth", *[r for r in melodic if r != "synth"]]
+                if "synth" not in roles:
+                    roles.append("synth")
+            kept = melodic[:brief["max_foreground_melodies"]]
+            roles = [r for r in roles if r not in ("synth","chord","pad") or r in kept]
+            tension = .7 + .55 * energy
             sections.append({
                 "index": len(sections),
                 "act": act_num,
@@ -486,10 +579,10 @@ def _prepare_core(
                 "bars": sec_bars,
                 "start_tick": cur_bar * TICKS_PER_BAR,
                 "length_ticks": sec_bars * TICKS_PER_BAR,
-                "energy": round(min(1.0, s_tpl["energy"] * macro_energy), 3),
-                "active_roles": list(s_tpl["roles"]),
-                "synth_lp": s_tpl["synth_lp"],
-                "chord_lp": s_tpl["chord_lp"],
+                "energy": energy,
+                "active_roles": roles,
+                "synth_lp": tuple(v*tension for v in s_tpl["synth_lp"]),
+                "chord_lp": tuple(v*tension for v in s_tpl["chord_lp"]),
                 "kick_hp": s_tpl["kick_hp"],
                 "delay_throw": s_tpl["delay_throw"],
             })
@@ -502,7 +595,14 @@ def _prepare_core(
         for section in sections:
             if "pad" not in section["active_roles"]:
                 section["active_roles"].append("pad")
-    active_lane_defs = [ld for ld in LANE_DEFS if ld["role"] in by_role]
+    groove_or_harmonic = {"kick", "rumble", "bass", "hats", "perc", "synth", "chord", "pad"}
+    if "unclassified" in by_role and not (set(by_role) & groove_or_harmonic):
+        # Allow unclassified audio to carry the track when no classified groove/harmonic role exists,
+        # without stacking full mixes over classified grooves.
+        for section in sections:
+            if "unclassified" not in section["active_roles"]:
+                section["active_roles"].append("unclassified")
+    active_lane_defs = [ld for ld in LANE_DEFS if ld["role"] in by_role and any(ld["role"] in s["active_roles"] for s in sections)]
     if not active_lane_defs:
         active_lane_defs = list(LANE_DEFS)
 
@@ -522,6 +622,15 @@ def _prepare_core(
         }
         for idx, ld in enumerate(active_lane_defs)
     ]
+    if minimal:
+        kick = next((track for track in tracks if track["role"] == "kick"),None)
+        for track in tracks:
+            if track["role"] in ("bass","rumble") and kick:
+                track["sidechain_source_track_id"] = kick["id"]
+                track["fx_chain"] = fx.normalize([{"type":"compressor","params":{"threshold":-23,"ratio":5,"attack":.003,"release":.13}}])
+            elif track["role"] == "pad":
+                track["gain"] = min(.30,track["gain"])
+                track["fx_chain"] = fx.normalize([{"type":"highpass","params":{"frequency":300}}])
 
     return {
         "pid": pid,
@@ -531,6 +640,8 @@ def _prepare_core(
         "root": root,
         "scale": scale,
         "seed": seed,
+        "variant_seed": (seed + mt.ROOT_TO_PC[root] * 17 + list(mt.SCALES).index(scale)*101) % 2**32,
+        "musical_brief": brief,
         "total_bars": cur_bar,
         "duration_s": round(cur_bar * bar_seconds, 2),
         "sections": sections,
@@ -579,7 +690,7 @@ def build_full_plan(
             sec,
             role_to_track=core["role_to_track"],
             by_role=core["by_role"],
-            seed=core["seed"],
+            seed=core["variant_seed"],
             profile=core["profile"],
             prev_sec=sections[idx - 1] if idx > 0 else None,
             next_sec=sections[idx + 1] if idx + 1 < len(sections) else None,
@@ -594,6 +705,7 @@ def build_full_plan(
         "root": core["root"],
         "scale": core["scale"],
         "seed": core["seed"],
+        "musical_brief": core["musical_brief"],
         "total_bars": core["total_bars"],
         "total_ticks": core["total_bars"] * TICKS_PER_BAR,
         "duration_s": core["duration_s"],
@@ -628,6 +740,7 @@ def build_plan(
             "root": core["root"],
             "scale": core["scale"],
             "seed": core["seed"],
+            "musical_brief": core["musical_brief"],
             "total_bars": core["total_bars"],
             "total_ticks": core["total_bars"] * TICKS_PER_BAR,
             "duration_s": core["duration_s"],
@@ -640,7 +753,8 @@ def build_plan(
                 {k: v for k, v in s.items() if k not in ("synth_lp", "chord_lp", "kick_hp", "delay_throw")}
                 for s in inc_secs
             ],
-            "tracks": core["tracks"],
+            "tracks": [dict(t, fx_chain=[{"type":e["type"], **e.get("params", {})} for e in t["fx_chain"]])
+                       if "fx_chain" in t else t for t in core["tracks"]],
             "clips": inc_clips,
             "automation": _pack_lanes(inc_pts),
         }
@@ -656,7 +770,7 @@ def build_plan(
             sec,
             role_to_track=core["role_to_track"],
             by_role=core["by_role"],
-            seed=core["seed"],
+            seed=core["variant_seed"],
             profile=core["profile"],
             prev_sec=sections[abs_i - 1] if abs_i > 0 else None,
             next_sec=sections[abs_i + 1] if abs_i + 1 < len(sections) else None,

@@ -1,10 +1,98 @@
 """Pure-Python Standard MIDI File (SMF Type 1, 480 PPQ) encoder and decoder."""
 from __future__ import annotations
 
+import re
 import struct
 from typing import Any
 
 PPQ = 480
+
+# Whole-word phrases mapped to (family, zero-based GM program, names a specific
+# instrument). The first match wins, so compound names precede their parts.
+_GM_VOICES = tuple((re.compile(rf"\b{phrase}s?\b"), family, program, specific)
+                   for phrase, family, program, specific in (
+    ("electric piano", "keys", 4, True),
+    ("e piano", "keys", 4, True),
+    ("epiano", "keys", 4, True),
+    ("rhodes", "keys", 4, True),
+    ("organ", "keys", 16, True),
+    ("marimba", "mallet", 12, True),
+    ("vibraphone", "mallet", 11, True),
+    ("bell", "mallet", 14, True),
+    ("pizzicato", "pluck", 45, True),
+    ("pizz", "pluck", 45, True),
+    ("pluck", "pluck", 45, True),
+    ("bass guitar", "bass", 33, True),
+    ("guitar", "guitar", 29, True),
+    ("cello", "strings", 42, True),
+    ("synth string", "strings", 50, True),
+    ("string", "strings", 48, True),
+    ("ensemble", "strings", 48, True),
+    ("brass", "brass", 62, True),
+    ("choir", "choir", 52, True),
+    ("piano", "keys", 0, True),
+    ("grand", "keys", 0, True),
+    ("keys", "keys", 0, False),
+    ("sub", "bass", 39, False),
+    ("subbass", "bass", 39, False),
+    ("bass", "bass", 38, False),
+    ("bassline", "bass", 38, False),
+    ("drone", "pad", 95, False),
+    ("atmos", "pad", 95, False),
+    ("atmosphere", "pad", 95, False),
+    ("pad", "pad", 89, False),
+    ("acid", "lead", 81, False),
+    ("saw", "lead", 81, False),
+    ("lead", "lead", 81, False),
+    ("arp", "arp", 80, False),
+    ("square", "arp", 80, False),
+))
+_DEFAULT_PROGRAM = 81  # The built-in "synth" voice is a saw lead.
+# Voices this broad may be narrowed within their family by the track name.
+_BROAD_PROGRAMS = frozenset({0, 38, 48, 89})
+
+
+def _gm_match(text: Any, family: str | None = None):
+    words = " ".join(re.findall(r"[a-z]+", str(text or "").lower()))
+    return next((row for row in _GM_VOICES
+                 if (family is None or row[1] == family) and row[0].search(words)), None)
+
+
+def _midi_byte(value: Any) -> int | None:
+    return value if type(value) is int and 0 <= value <= 127 else None
+
+
+def gm_program(track: dict[str, Any]) -> int:
+    """Return the zero-based General MIDI program for a melodic track.
+
+    An explicit integer `program` wins, then the voice, then the track name. The
+    editor offers only broad voices, so a "pad" named "Cello" plays a cello and a
+    "bass" named "Sub" a sub bass, while a "piano" named "Strings" stays a piano.
+    """
+    explicit = _midi_byte(track.get("program"))
+    if explicit is not None:
+        return explicit
+    voice, name = _gm_match(track.get("voice")), _gm_match(track.get("name"))
+    if voice is None:
+        return name[2] if name else _DEFAULT_PROGRAM
+    if name and name[3] and not voice[3]:
+        return name[2]
+    if voice[2] in _BROAD_PROGRAMS:
+        voice = _gm_match(track.get("name"), voice[1]) or voice
+    return voice[2]
+
+
+def program_events(track: dict[str, Any], chan: int) -> tuple[bytes, ...]:
+    """Bank Select (when specified) followed by Program Change for one channel.
+
+    Channel 10 already selects a drum kit, so it only changes on explicit request.
+    """
+    program = _midi_byte(track.get("program"))
+    if chan == 9 and program is None:
+        return ()
+    banks = ((cc, _midi_byte(track.get(key))) for cc, key in ((0, "bank_msb"), (32, "bank_lsb")))
+    return (*(bytes([0xB0 | chan, cc, value]) for cc, value in banks if value is not None),
+            bytes([0xC0 | chan, gm_program(track)]))
 
 
 def _vlq_encode(value: int) -> bytes:
@@ -31,17 +119,21 @@ def _vlq_decode(data: bytes, pos: int) -> tuple[int, int]:
     raise ValueError("MIDI variable-length quantity overflow")
 
 
-def _event_sort_key(item: tuple[int, bytes]) -> tuple[int, int]:
+def _event_sort_key(item: tuple[int, bytes]) -> tuple[int, float]:
+    """Order simultaneous events: note-off, meta, controllers, program, note-on."""
     tick, payload = item
-    if not payload:
-        return (int(tick), 2)
-    status = payload[0]
-    if (status & 0xF0) == 0x80 or ((status & 0xF0) == 0x90 and len(payload) >= 3 and payload[2] == 0):
+    status = payload[0] if payload else 0
+    kind = status & 0xF0
+    if kind == 0x80 or (kind == 0x90 and len(payload) >= 3 and payload[2] == 0):
         priority = 0
     elif status == 0xFF:
         priority = 1
-    else:
+    elif kind == 0xB0:
+        priority = 1.5  # Bank Select must precede the Program Change it qualifies.
+    elif kind == 0xC0:
         priority = 2
+    else:
+        priority = 3
     return (int(tick), priority)
 
 
@@ -113,8 +205,15 @@ def build(project: dict[str, Any]) -> bytes:
     smf_tracks.append(_make_track([(0, tempo_ev)]))
 
     melodic_chans = [c for c in range(16) if c != 9]
+    reserved_chans: set[int] = set()
+    for tr in tracks_in:
+        explicit_ch = tr.get("channel")
+        if isinstance(explicit_ch, int) and not isinstance(explicit_ch, bool) and 0 <= explicit_ch <= 15:
+            reserved_chans.add(explicit_ch)
+    auto_melodic_chans = [c for c in melodic_chans if c not in reserved_chans] or melodic_chans
     melodic_idx = 0
-    for idx, tr in enumerate(tracks_in):
+    channels: list[int] = []
+    for tr in tracks_in:
         explicit_ch = tr.get("channel")
         voice = str(tr.get("voice") or "").strip().lower()
         name_lc = str(tr.get("name") or "").strip().lower()
@@ -127,11 +226,32 @@ def build(project: dict[str, Any]) -> bytes:
         elif is_drum:
             chan = 9  # Standard General MIDI Channel 10 (0-indexed 9) for percussion.
         else:
-            chan = melodic_chans[melodic_idx % len(melodic_chans)]
+            chan = auto_melodic_chans[melodic_idx % len(auto_melodic_chans)]
             melodic_idx += 1
+        channels.append(chan)
+
+    patches = [program_events(tr, chan) for tr, chan in zip(tracks_in, channels)]
+    # If channel 10 is shared and any drum track explicitly overrides its kit,
+    # ensure sibling drum tracks explicitly reselect kit 0 so kit overrides never leak.
+    drum_has_override = any(chan == 9 and bool(patch) for chan, patch in zip(channels, patches))
+    if drum_has_override:
+        patches = [
+            (bytes([0xC9, 0]),) if (chan == 9 and not patch) else patch
+            for chan, patch in zip(channels, patches)
+        ]
+    by_channel: dict[int, set[tuple[bytes, ...]]] = {}
+    for chan, patch in zip(channels, patches):
+        by_channel.setdefault(chan, set()).add(patch)
+
+    for idx, (tr, chan, patch) in enumerate(zip(tracks_in, channels, patches)):
+        # Tracks forced onto one channel (explicitly, or past 15 melodic tracks) reselect
+        # their own instrument before every onset. Sounding notes keep their old one.
+        shared = bool(patch) and len(by_channel[chan]) > 1
         evs: list[tuple[int, bytes]] = []
         name_bytes = str(tr.get("name") or f"Track {idx + 1}").encode("utf-8")[:64]
         evs.append((0, b"\xff\x03" + _vlq_encode(len(name_bytes)) + name_bytes))
+        evs.extend((0, event) for event in patch)
+        patched_ticks = {0}
         # Group notes by clip so looped MIDI clips expand consistently with arrangement_render
         notes_by_clip: dict[str, list[dict[str, Any]]] = {}
         clip_objs: dict[str, dict[str, Any]] = {}
@@ -147,6 +267,9 @@ def build(project: dict[str, Any]) -> bytes:
                     raise ValueError(f"MIDI loop expansion exceeds {max_export_notes} note export limit")
                 pitch = max(0, min(127, int(n.get("pitch", 60))))
                 vel = max(1, min(127, int(n.get("velocity", 90))))
+                if shared and start not in patched_ticks:
+                    patched_ticks.add(start)
+                    evs.extend((start, event) for event in patch)
                 evs.append((start, bytes([0x90 | chan, pitch, vel])))
                 evs.append((start + length, bytes([0x80 | chan, pitch, 0])))
                 emitted_notes += 1

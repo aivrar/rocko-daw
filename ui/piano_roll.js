@@ -1,5 +1,7 @@
 // High-DPI Canvas2D Tactile Piano Keyboard, Pro Multi-Color Piano Roll & Interactive Velocity Stem Lane.
 
+import { studioRule } from './scope.js';
+
 const NOTE_NAMES = ['C', 'C#', 'D', 'D#', 'E', 'F', 'F#', 'G', 'G#', 'A', 'A#', 'B'];
 const BLACK_SEMITONES = new Set([1, 3, 6, 8, 10]);
 const D_MINOR_SCALE = new Set([2, 4, 5, 7, 9, 10, 0]); // D E F G A Bb C
@@ -78,6 +80,7 @@ export class ProPianoRoll {
     this.rulerCanvas = rulerCanvas;
     this.rulerScroll = rulerScroll;
     this.bodyScroll = bodyScroll;
+    this.panel = bodyScroll?.closest?.('#dock-panel-roll');
     this.keysCanvas = keysCanvas;
     this.gridCanvas = gridCanvas;
     this.velocityCanvas = velocityCanvas;
@@ -204,9 +207,12 @@ export class ProPianoRoll {
     }
   }
 
-  setPlayhead(fractionalStep) {
+  setPlayhead(fractionalStep, animated = false) {
     this.playheadStep = fractionalStep < 0 ? -1 : fractionalStep - (this.originTick || 0) / STEP_TICKS;
-    if (this.bodyScroll?.hidden || this.gridCanvas?.offsetParent === null) return;
+    if (this._hidden()) return;
+    const now = performance.now();
+    if (animated && now - this._lastHeadFrame < 32) return;
+    this._lastHeadFrame = now;
     this.draw();
   }
 
@@ -236,7 +242,12 @@ export class ProPianoRoll {
     return { active, ghost };
   }
 
+  _hidden() {
+    return this.panel?.hidden || this.bodyScroll?.hidden || this.gridCanvas?.hidden || globalThis.document?.hidden;
+  }
+
   _syncSizes() {
+    if (this._hidden()) return;
     const dpr = Math.min(2, window.devicePixelRatio || 1);
     const numRows = this.maxPitch - this.minPitch + 1;
     const availH = this.bodyScroll?.clientHeight || 480;
@@ -251,8 +262,11 @@ export class ProPianoRoll {
 
     const sizeCanvas = (canvas, w, h) => {
       if (!canvas) return;
-      canvas.style.width = `${w}px`;
-      canvas.style.height = `${h}px`;
+      const rule = studioRule('#' + canvas.id);
+      if (rule) {
+        rule.width = w + 'px';
+        rule.height = h + 'px';
+      }
       const bw = Math.round(w * dpr);
       const bh = Math.round(h * dpr);
       if (canvas.width !== bw || canvas.height !== bh) {
@@ -281,6 +295,7 @@ export class ProPianoRoll {
   }
 
   draw() {
+    if (this._hidden()) return;
     this._drawRuler();
     this._drawKeys();
     this._drawGrid();
@@ -907,7 +922,7 @@ export class ProPianoRoll {
       const pitch = this.maxPitch - Math.floor(y / this.rowH);
       const step = this._gridStep(x);
       const hit = this._hitTestActiveNote(x, y);
-      this.gridCanvas.style.cursor = hit?.nearRightEdge ? 'ew-resize' : hit ? 'move' : 'crosshair';
+      if (this.gridCanvas.dataset) this.gridCanvas.dataset.cursor = hit?.nearRightEdge ? 'ew-resize' : hit ? 'move' : 'crosshair';
       this.hoverCell = { pitch, step };
       if (this.statusReadoutEl && pitch >= this.minPitch && pitch <= this.maxPitch) {
         const bar = Math.floor(step / 16) + 1;

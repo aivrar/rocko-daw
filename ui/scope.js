@@ -1,5 +1,55 @@
 // High-DPI Canvas2D Stereo Oscilloscope + FFT Frequency Spectrum + LED VU Peak Meters.
 
+// Keep variable geometry and track colours in the linked, same-origin sheet.
+// Selectors are fixed UI IDs or numeric row indices, never project text.
+const studioRules = new Map();
+export function studioRule(selector) {
+  let rule = studioRules.get(selector);
+  if (rule) return rule;
+  const sheet = globalThis.document?.getElementById?.('daw-styles')?.sheet;
+  if (!sheet) return null;
+  try {
+    const i = sheet.insertRule(selector + ' {}', sheet.cssRules.length);
+    rule = sheet.cssRules[i].style;
+    studioRules.set(selector, rule);
+    return rule;
+  } catch {
+    return null;
+  }
+}
+
+const sizes = new WeakMap();
+let sizeRevision = 0;
+export function canvasSizeRevision() { return sizeRevision; }
+
+// Observe each new canvas once. Weak keys and per-element observers let a
+// replaced mixer strip and its observer be collected together.
+export function canvasSize(canvas) {
+  if (!sizes.has(canvas)) {
+    const measure = rect => {
+      const w = Math.round(rect.width);
+      const h = Math.round(rect.height);
+      sizes.set(canvas, w && h ? { w, h } : null);
+      sizeRevision++;
+    };
+    if (typeof ResizeObserver === 'function') {
+      sizes.set(canvas, null);
+      new ResizeObserver(([entry]) => measure(entry.contentRect)).observe(canvas);
+    } else {
+      measure(canvas.getBoundingClientRect());
+    }
+  }
+  const size = sizes.get(canvas);
+  if (!size || canvas.hidden) return null;
+  const dpr = Math.min(2, globalThis.window?.devicePixelRatio || 1);
+  if (size.dpr !== dpr) {
+    size.dpr = dpr;
+    canvas.width = Math.round(size.w * dpr);
+    canvas.height = Math.round(size.h * dpr);
+  }
+  return size;
+}
+
 export class MasterScopeVisualizer {
   constructor(canvas, modeTagEl) {
     this.canvas = canvas;
@@ -13,18 +63,13 @@ export class MasterScopeVisualizer {
     this.barSmooth = new Float32Array(this.barCount);
   }
 
-  render(engine) {
-    const canvas = this.canvas;
-    if (!canvas) return;
-    const dpr = Math.min(2, window.devicePixelRatio || 1);
-    const rect = canvas.getBoundingClientRect();
-    const w = Math.max(120, Math.round(rect.width));
-    const h = Math.max(36, Math.round(rect.height));
-    if (canvas.width !== Math.round(w * dpr) || canvas.height !== Math.round(h * dpr)) {
-      canvas.width = Math.round(w * dpr);
-      canvas.height = Math.round(h * dpr);
-    }
-
+  render(engine, now = performance.now()) {
+    if (!this.canvas || !this.ctx || globalThis.document?.hidden) return;
+    const size = canvasSize(this.canvas);
+    if (!size || (this._size === size && now - this._lastFrame < 32)) return;
+    this._size = size;
+    this._lastFrame = now;
+    const { w, h, dpr } = size;
     const ctx = this.ctx;
     ctx.save();
     ctx.scale(dpr, dpr);
@@ -48,7 +93,8 @@ export class MasterScopeVisualizer {
     const hasAudio = engine.getScopeBuffers(this.timeBuf, this.freqBuf, this.rightBuf);
     const isLive = hasAudio && (this.timeBuf.some(hasSignal) || this.rightBuf.some(hasSignal));
 
-    if (this.modeTagEl) {
+    if (this.modeTagEl && this._live !== isLive) {
+      this._live = isLive;
       this.modeTagEl.textContent = isLive ? 'LIVE DSP' : 'STANDBY';
       this.modeTagEl.classList.toggle('live', isLive);
     }
@@ -154,6 +200,10 @@ export class LedMeterState {
     this.holdR = 0;
   }
 
+  get settled() {
+    return !(this.l || this.r || this.peakL || this.peakR);
+  }
+
   update(inL, inR) {
     // Fast attack, smooth analog ballistic release
     this.l = inL > this.l ? this.l + (inL - this.l) * 0.65 : this.l * 0.86;
@@ -182,16 +232,11 @@ export class LedMeterState {
 }
 
 export function drawStereoLedMeter(canvas, state, segments = 22) {
-  if (!canvas) return;
-  const dpr = Math.min(2, window.devicePixelRatio || 1);
-  const rect = canvas.getBoundingClientRect();
-  const w = Math.max(60, Math.round(rect.width));
-  const h = Math.max(10, Math.round(rect.height));
-  if (canvas.width !== Math.round(w * dpr) || canvas.height !== Math.round(h * dpr)) {
-    canvas.width = Math.round(w * dpr);
-    canvas.height = Math.round(h * dpr);
-  }
+  const size = canvas && canvasSize(canvas);
+  if (!size) return;
+  const { w, h, dpr } = size;
   const ctx = canvas.getContext('2d');
+  if (!ctx) return;
   ctx.save();
   ctx.scale(dpr, dpr);
 
@@ -233,15 +278,9 @@ export function drawStereoLedMeter(canvas, state, segments = 22) {
 
 // Pro Tools-style Vertical Stereo Segmented LED VU Meter (used in Track Headers & Mix Console)
 export function drawVerticalStereoLedMeter(canvas, state, segments = 18) {
-  if (!canvas) return;
-  const dpr = Math.min(2, window.devicePixelRatio || 1);
-  const rect = canvas.getBoundingClientRect();
-  const w = Math.max(10, Math.round(rect.width));
-  const h = Math.max(44, Math.round(rect.height));
-  if (canvas.width !== Math.round(w * dpr) || canvas.height !== Math.round(h * dpr)) {
-    canvas.width = Math.round(w * dpr);
-    canvas.height = Math.round(h * dpr);
-  }
+  const size = canvas && canvasSize(canvas);
+  if (!size) return;
+  const { w, h, dpr } = size;
   const ctx = canvas.getContext('2d');
   if (!ctx) return;
   ctx.save();

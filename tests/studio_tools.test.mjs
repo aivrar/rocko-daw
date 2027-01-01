@@ -4,8 +4,8 @@ import { fileURLToPath } from 'node:url';
 import { spawnSync } from 'node:child_process';
 import { DawAudioEngine } from '../ui/audio_engine.js';
 import { ProPianoRoll, patternTick, STEP_TICKS } from '../ui/piano_roll.js';
-import { ArrangementTimeline, formatRulerTime, formatTimecode, formatDurationCompact } from '../ui/arrangement.js';
-import { MasterScopeVisualizer, drawEqSpectrumOverlay } from '../ui/scope.js';
+import { ArrangementTimeline, formatBarBeatTick, formatRulerTime, formatTimecode, formatDurationCompact } from '../ui/arrangement.js';
+import { MasterScopeVisualizer, LedMeterState, drawEqSpectrumOverlay, canvasSize, canvasSizeRevision, studioRule } from '../ui/scope.js';
 import { buildRack, defaultParamsFor } from '../ui/fx_rack.js';
 import * as showcase from '../ui/showcase.js';
 import test from 'node:test';
@@ -123,11 +123,12 @@ function appHarness(invoke) {
   const stub = class {};
   const app = source('app.js');
   const context = {
-    ...showcase, DawAudioEngine, defaultParamsFor, drawEqSpectrumOverlay, formatRulerTime, formatTimecode, formatDurationCompact,
+    ...showcase, canvasSize, canvasSizeRevision, studioRule, DawAudioEngine, defaultParamsFor, drawEqSpectrumOverlay, formatRulerTime, formatTimecode, formatDurationCompact,
     Option: class { constructor(text, value) { this.text = text; this.value = value; } },
-    patternTick, STEP_TICKS, TICKS_PER_BAR: 1920,
-    document, window, requestAnimationFrame() {}, connect: () => ({ invoke }),
-    MasterScopeVisualizer: stub, LedMeterState: stub, ArrangementTimeline: stub, ProPianoRoll: stub,
+    patternTick, formatBarBeatTick, STEP_TICKS, TICKS_PER_BAR: 1920,
+    document, window, requestAnimationFrame(fn) { window.frame = fn; }, connect: () => ({ invoke }),
+    MasterScopeVisualizer: stub, LedMeterState, ProPianoRoll: stub,
+    ArrangementTimeline: class { constructor(canvas, scroll, callbacks) { Object.assign(this, callbacks); } },
     wireLabs: () => ({ setLastWav() {}, clearLastWav() {}, updateRack() {} }), Blob, atob, setTimeout, clearTimeout,
   };
   const run = code => runInNewContext(code, context);
@@ -831,6 +832,159 @@ test('primary mix export polls the job and downloads raw FLAC pages in order', a
   assert.equal(await run('saved.blob.text()'), 'fLaC');
 });
 
+test('large renders offer the resolved path without reading or decoding pages', async () => {
+  const calls = [];
+  const path = 'E:\\Studio Projects\\data\\renders\\Full Act.wav';
+  const { run, get } = appHarness(tool => {
+    calls.push(tool);
+    return { done: true, relative_path: 'data/renders/Full Act.wav', resolved_path: path, file_size_bytes: 3110400044 };
+  });
+  await get('btn-render').click();
+  assert.ok(get('banner').textContent.includes(path));
+  await get('btn-download-mix').click();
+  assert.deepEqual(calls, ['arrangement_render']);
+  assert.match(get('banner').textContent, /3110400044 bytes.*shorter range.*96 MiB/);
+  assert.equal(get('btn-download-mix').disabled, false);
+  run('let copied; const navigator = { clipboard: { writeText(path) { copied = path; } } };');
+  const copy = get('banner').lastChild;
+  assert.equal(copy.textContent, 'Copy path');
+  await copy.click();
+  assert.equal(run('copied'), path);
+});
+
+test('older render hosts need at most one page to reject an oversized browser transfer', async () => {
+  const calls = [];
+  const { run, get } = appHarness((tool, args) => {
+    calls.push([tool, args.offset]);
+    return { total_bytes: 96 * 1024 * 1024 + 1, get base64() { assert.fail('decoded an oversized file'); } };
+  });
+  run("lastMix = { pid: 'p', path: 'data/renders/three.wav' }");
+  await get('btn-download-mix').click();
+  await get('btn-download-mix').click();
+  assert.deepEqual(calls, [['audio_read', 0]]);
+  assert.match(get('banner').textContent, /data\/renders\/three.wav.*100663297 bytes/);
+  assert.equal(get('btn-render').disabled, false);
+});
+
+test('track actions, visual rack and drawer saves each add one undo entry and failed saves preserve history', async () => {
+  const writes = [];
+  const { run } = appHarness((tool, args) => {
+    if (args.fail) throw new Error('write failed');
+    if (tool === 'project_edit') writes.push(args.edits);
+    return { revision: 2 };
+  });
+  run("tracks[0].name = 'Before'; pushUndoSnapshot(cloneSnapshot())");
+  for (const action of ['rename', 'reorder', 'set_routing', 'color']) {
+    await run("trackAction('" + action + "', { track_id: 't' })");
+  }
+  assert.equal(run('undoStack.length'), 5);
+  await run("editRack('t', chain => chain.push({ type: 'eq3' }))");
+  await run("api('fx_chain_set', {project_id:'p', track_id:'t', chain:[]})");
+  assert.equal(run('undoStack.length'), 7);
+  run("tracks[0].fx_chain = [{type:'eq3'}]");
+  await run("applySnapshot('undo')");
+  assert.deepEqual(JSON.parse(writes[0][0].record).fx_chain, []);
+  await assert.rejects(run("api('fx_chain_set', {project_id:'p', track_id:'t', chain:[], fail:true})"));
+  await run("trackAction('rename', {track_id:'t', fail:true})");
+  assert.equal(run('undoStack.length'), 6);
+  assert.equal(run('redoStack.length'), 1);
+});
+
+test('playing seeks dispatch immediately with exact MIDI, even with a cold background sample', async () => {
+  const { run } = appHarness(() => assert.fail('unexpected host call'));
+  run(`
+    const calls = [];
+    engine.playing = true;
+    engine.stop = () => calls.push('stop');
+    engine.start = (schedule, step, provider, options) => calls.push(['start', step, options.exactMidi]);
+    engine.seekWarm = (step, schedule, provider, options) => calls.push([
+      'warm', step, schedule === scheduleForStep, provider().tracks === tracks, options.exactMidi,
+    ]);
+    clips = [{ audio_ref_id:'ready', track_id:'t' }, { audio_ref_id:'cold', track_id:'t' }];
+    audioRefs = [{ id:'ready', sha256:'a' }, { id:'cold' }];
+    engine.audioBuffers.set('ready', { sha256:'a', buffer:{} });
+    engine.loadAudioBuffer = ref => { calls.push(ref.id); return new Promise(() => {}); };
+    arrangement.onSeekTick(1515);
+  `);
+  assert.deepEqual(JSON.parse(run('JSON.stringify(calls)')), [['warm', 12.625, true, true, true], 'cold']);
+  run("engine.seekWarm = undefined; engine.audioBuffers.set('cold', {sha256:''})");
+  await run('startTransport(8.75)');
+  assert.deepEqual(JSON.parse(run('JSON.stringify(calls.slice(2))')), [['start', 8.75, true]]);
+});
+
+test('preload skips warm buffers, repaints one shared decode once and honors monitoring quality', async () => {
+  const requests = [];
+  const { run, get } = appHarness((tool, args) => { requests.push([tool, args.preview]); return {}; });
+  run(`
+    clips = [{ audio_ref_id:'a', track_id:'t' }];
+    audioRefs = [{ id:'a', sha256:'new' }];
+    engine.audioBuffers.set('a', { sha256:'old' });
+    let invalidations = 0, shared, quality = 'preview';
+    arrangement.invalidateStatic = () => invalidations++;
+    engine.getMonitorQuality = () => quality;
+    engine.setMonitorQuality = value => { quality = value; shared = null; };
+    engine.loadAudioBuffer = (ref, read) => shared ??= read(ref.id, 0).then(() => {
+      engine.audioBuffers.set(ref.id, {sha256:ref.sha256, buffer:{}});
+    });
+  `);
+  await run("Promise.all([preloadProjectAudioBuffers('p', null), preloadProjectAudioBuffers('p', null)])");
+  await run("preloadProjectAudioBuffers('p', null)");
+  assert.equal(run('invalidations'), 1);
+  assert.deepEqual(requests, [['audio_read', true]]);
+  const toggle = get('btn-monitor-quality');
+  await toggle.click();
+  assert.equal(toggle.textContent, 'Source WAV');
+  assert.equal(run('quality'), 'source');
+  await run('shared');
+  assert.deepEqual(requests.at(-1), ['audio_read', false]);
+  await toggle.click();
+  assert.equal(toggle.textContent, 'Preview');
+  assert.deepEqual(requests.at(-1), ['audio_read', true]);
+});
+
+test('the app frame loop leaves settled meters idle and uses the scrub tick for the LCD', () => {
+  const { run, get, window } = appHarness(() => {});
+  run(`
+    let trackReads = 0, masterReads = 0, scopeReads = 0;
+    trackMeterStates.set('t', new LedMeterState());
+    trackMeterEls.set('t', {});
+    scopeViz.render = () => scopeReads++;
+    engine.getMasterMeter = () => { masterReads++; return {l:0,r:0}; };
+    engine.getTrackMeter = () => { trackReads++; return {l:0,r:0}; };
+    arrangement.flushFrame = () => {};
+    arrangement.setPlayhead = () => {};
+    globalThis.drawStereoLedMeter = () => {};
+  `);
+  for (let i = 0; i < 100; i++) window.frame(i * 17);
+  assert.equal(run('trackReads + masterReads + scopeReads'), 3);
+  run('engine.playing = true; engine.getFractionalStep = () => 100; arrangement.visualTick = 36655; arrangement.onScrubTick(36655)');
+  for (let i = 100; i < 160; i++) window.frame(i * 17);
+  assert.equal(get('lcd-pos').textContent, formatBarBeatTick(36655));
+  assert.equal(run('trackReads'), 31);
+});
+
+test('changing monitor quality during a cold start resumes once at the newly committed scrub position', async () => {
+  const { run, get } = appHarness(() => {});
+  run(`
+    const starts = [], pending = [];
+    engine.ensureCtx = () => (engine.ctx = { currentTime: 0 });
+    engine.start = (schedule, step) => { starts.push(step); engine.playing = true; };
+    engine.loadAudioBuffer = ref => new Promise(resolve => pending.push(resolve));
+    arrangement.setPlayhead = arrangement.invalidateStatic = () => {};
+    audioRefs = [{ id: 'a' }];
+    clips = [{ id: 'clip', track_id:'t', audio_ref_id: 'a', start_tick: 0, length_ticks: 8000 }];
+    const initial = startTransport(1);
+    arrangement.onSeekTick(2700);
+  `);
+  const switching = get('btn-monitor-quality').click();
+  assert.equal(run('pending.length'), 3);
+  run("engine.audioBuffers.set('a', {buffer:{}}); pending[2]();");
+  await switching;
+  await run('pending[1](); pending[0](); initial');
+  assert.equal(run('starts.join()'), '22.5');
+  assert.equal(run('pendingStartStep'), null);
+});
+
 test('the selected pattern alone is editable, with clip-relative offsets', () => {
   const roll = Object.create(ProPianoRoll.prototype);
   roll._syncSizes = roll.draw = () => {};
@@ -1336,7 +1490,7 @@ test('rolling keyed gain follows compressor attack and release, silence, clearin
     assert.deepEqual(changes.at(-1), { value: 1, at: 0.04, tau: 0.4 });
     level = 1;
     engine.setTrackRacks([key, target]);
-    assert.ok(Math.abs(gain.value - 10 ** (-13.5 / 20)) < 1e-6);
+    assert.ok(Math.abs(gain.value - 10 ** (-6 / 20)) < 1e-6);
     engine.setTrackRacks([key, { id: 'pad' }]);
     assert.equal(gain.value, 1);
     engine.setTrackRacks([{ ...key, sidechain_source_track_id: 'pad' }, target]);

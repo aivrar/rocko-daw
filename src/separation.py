@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
 import shutil
@@ -23,6 +24,8 @@ class SeparationError(Exception):
 
 
 QUALITY_MODES = ("auto", "instant_dsp", "studio_htdemucs", "premium_roformer")
+# Production needs isolated drums and bass, which the two-stem RoFormer cannot give.
+_AUTO_ORDER = ("studio_htdemucs", "premium_roformer", "instant_dsp")
 _ENGINES = {
     "studio_htdemucs": ("demucs", "HTDemucs", ("vocals", "drums", "bass", "other")),
     "premium_roformer": ("audio-separator", "BS-RoFormer", ("vocals", "instrumental")),
@@ -31,6 +34,7 @@ _COLORS = {"vocals": "#a78bfa", "drums": "#f59e0b", "bass": "#f43f5e",
            "other": "#22d3ee", "instrumental": "#22d3ee"}
 _ROFORMER = "model_bs_roformer_ep_317_sdr_12.9755.ckpt"
 _SHARED_STATE = Path("/var/lib/agent-rocko")
+_HTDEMUCS_CHECKPOINT = "955717e8-*.th"
 
 
 def _environments(app_dir):
@@ -117,10 +121,62 @@ def _remaining(deadline):
     return remaining
 
 
+def _torch_home(app: Path, env: dict[str, str]) -> Path:
+    """Choose a portable Torch cache, preferring one that already holds HTDemucs."""
+    local = app / "data/runtime/.tmp/torch"
+    # runtime_tmp_env replaces TORCH_HOME, so read the caller's setting directly.
+    models = os.getenv("AR_MODEL_ROOT", "").strip()
+    candidates = [os.getenv("TORCH_HOME", "").strip(), models and Path(models) / "torch",
+                  _SHARED_STATE / "models/torch", local, env.get("TORCH_HOME")]
+    usable = []
+    for raw in filter(None, candidates):
+        path = Path(raw)
+        try:
+            if (path.is_absolute() and ".." not in path.parts and not path.is_symlink()
+                    and not backends.is_c_drive_path(path) and path.is_dir()):
+                usable.append(path)
+        except OSError:
+            continue
+    for path in usable:
+        if next((path / "hub/checkpoints").glob(_HTDEMUCS_CHECKPOINT), None):
+            return path
+    if usable:
+        return usable[0]
+    backends._assert_no_symlinks(app, local, "torch cache")
+    local.mkdir(parents=True, exist_ok=True)
+    return local
+
+
+def _hf_home_for_demucs(app: Path, env: dict[str, str]) -> Path | None:
+    """Prefer a portable Hugging Face root that already holds cached HTDemucs weights."""
+    models = os.getenv("AR_MODEL_ROOT", "").strip()
+    candidates = [os.getenv("HF_HOME", "").strip(), models and Path(models),
+                  _SHARED_STATE / "models", env.get("HF_HOME")]
+    for raw in filter(None, candidates):
+        path = Path(raw)
+        try:
+            if (path.is_absolute() and ".." not in path.parts and not path.is_symlink()
+                    and not backends.is_c_drive_path(path) and path.is_dir()):
+                if next((path / "hub").glob("models--adefossez--*"), None):
+                    return path
+        except OSError:
+            continue
+    return None
+
+
 def _run_cli(app, mode, cli, source, work, env, deadline, *, auto):
     out = work / "output"
     out.mkdir()
     if mode == "studio_htdemucs":
+        # XDG_CACHE_HOME is already portable (backends.runtime_tmp_env).
+        env["TORCH_HOME"] = str(_torch_home(app, env))
+        hf_root = _hf_home_for_demucs(app, env)
+        if hf_root is not None:
+            env["HF_HOME"] = str(hf_root)
+            env["HF_HUB_CACHE"] = str(hf_root / "hub")
+            env["HUGGINGFACE_HUB_CACHE"] = str(hf_root / "hub")
+        # Demucs picks CUDA itself when its own Torch build supports it, else the CPU.
+        # Forcing "-d cuda" would crash CPU-only installs.
         cmd = [cli, "-n", "htdemucs", "-o", str(out), str(source)]
     else:
         models = app / "data/runtime/audio-separator/models"
@@ -276,7 +332,7 @@ def separate_audio(app_dir: Path, con: sqlite3.Connection, proj: dict, args: dic
     app = Path(app_dir).resolve()
     try:
         backends.assert_off_c_drive(app, "app_dir")
-        modes = reversed(QUALITY_MODES[1:]) if requested == "auto" else (requested,)
+        modes = _AUTO_ORDER if requested == "auto" else (requested,)
         for mode in modes:
             _remaining(deadline)
             if mode == "instant_dsp":

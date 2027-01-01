@@ -529,8 +529,8 @@ class _WarehouseReverb:
 
 
 class _TrackDspState:
-    def __init__(self, sr: int, bpm: int, track: dict) -> None:
-        self.inserts = fx_dsp.TrackFxChain(track.get("fx_chain"), sr)
+    def __init__(self, sr: int, bpm: int, track: dict, keyed: bool = False) -> None:
+        self.inserts = fx_dsp.TrackFxChain(track.get("fx_chain"), sr, keyed)
         self.hp = _StereoTptSvf("highpass")
         self.lp = _StereoTptSvf("lowpass")
         self.delay = _StereoDubDelay(sr, bpm)
@@ -789,7 +789,14 @@ def _eval_track_param(
     entry = track_lanes.get(param)
     if entry is None:
         return static_default
-    return auto_mod.evaluate_lane_fast(entry[0], entry[1], entry[2], tick, param)
+    ticks, values, curves = entry
+    i = bisect.bisect_right(ticks, tick) - 1
+    if auto_mod.AUTOMATION_PARAMS[param][3] and 0 <= i < len(ticks) - 1 and curves[i] == "exp":
+        # On frequency lanes "linear" already sweeps evenly in pitch. "exp" holds back and
+        # then rushes to the target, as it does on other lanes and in the live engine.
+        frac = (tick - ticks[i]) / (ticks[i + 1] - ticks[i])
+        return values[i] + (values[i + 1] - values[i]) * math.expm1(3 * frac) / math.expm1(3)
+    return auto_mod.evaluate_lane_fast(ticks, values, curves, tick, param)
 
 
 def _sidechain_envelope_scalar(beat_phase: float, depth: float) -> float:
@@ -854,6 +861,8 @@ def _mix_audio_clip_into(
         else:
             src_f = rel + c_off_f
         src_idx = src_f.astype(_np.int64)
+        if c_loop and loop_period_f - blen <= c["hold"]:
+            _np.minimum(src_idx, blen - 1, out=src_idx)
         valid = (src_idx >= 0) & (src_idx < blen)
         if not _np.any(valid):
             return False
@@ -887,11 +896,14 @@ def _mix_audio_clip_into(
 
     # Resolve the LRU only when crossing a page boundary.
     crossfades = c.get("crossfades", ())
+    hold = c_loop and loop_period_f - blen <= c["hold"]
     base = limit = -1
     for af in range(ov0, ov1):
         rel_f = af - c_start
         if c_loop:
             src_idx = int((rel_f + c_off_f) % loop_period_f)
+            if hold:
+                src_idx = min(src_idx, blen - 1)
         else:
             src_idx = int(rel_f + c_off_f)
         if src_idx < 0 or src_idx >= blen:
@@ -1270,51 +1282,39 @@ class _Routing:
         self.key_sources = {key for k, key in self.keys.items() if k in active and k not in frozen}
 
 
-def _keyed_inserts(chain, left, right, peaks):
-    """Replace only compressor detection, retaining rack order and checkpoint state."""
-    if _np is not None:
-        # Match TrackFxChain's Python-float arithmetic and serializable state.
-        xl, xr = left.tolist(), right.tolist()
-    else:
-        xl, xr = left, right
-    for slot in chain.slots:
-        if len(slot) == 2:
-            slot[0].process(xl)
-            slot[1].process(xr)
-            continue
-        processor = slot[0]
-        if processor.limiter:
-            processor.process(xl, xr)
-            continue
-        level = processor.envelope
-        for i in range(len(xl)):
-            peak = float(peaks[i]) if peaks is not None else 0.0
-            pole = processor.attack if peak > level else processor.release
-            level = peak + pole * (level - peak)
-            if level > processor.threshold:
-                gain = (processor.threshold / level) ** processor.slope
-                xl[i] *= gain
-                xr[i] *= gain
-        processor.envelope = level
-    if _np is not None:
-        left[:], right[:] = xl, xr
-
-
 def _stereo_buffer(size):
     if _np is not None:
         return _np.zeros(size), _np.zeros(size)
     return [0.0] * size, [0.0] * size
 
 
-def _accumulate(dest, left, right, start, end, gl, gr):
+def _pan_matrix(pan: float) -> tuple[float, float, float, float]:
+    """Return the left>left, right>left, left>right and right>right gains of a StereoPannerNode.
+
+    The center is exactly unity. Panning folds the far channel into the near one with a
+    constant-power cosine and sine pair.
+    """
+    pan = max(-1.0, min(1.0, pan))
+    if pan == 0:
+        return 1.0, 0.0, 0.0, 1.0
+    angle = (pan + 1 if pan < 0 else pan) * math.pi / 2
+    if pan < 0:
+        return 1.0, math.cos(angle), 0.0, math.sin(angle)
+    return math.cos(angle), 0.0, math.sin(angle), 1.0
+
+
+def _accumulate(dest, left, right, start, end, gain, matrix=(1.0, 0.0, 0.0, 1.0)):
     dl, dr = dest
+    ll, rl, lr, rr = (gain * m for m in matrix)
     if _np is not None:
-        dl[start:end] += left[start:end] * gl
-        dr[start:end] += right[start:end] * gr
+        xl, xr = left[start:end], right[start:end]
+        dl[start:end] += xl * ll + xr * rl if rl else xl * ll
+        dr[start:end] += xl * lr + xr * rr if lr else xr * rr
     else:
         for i in range(start, end):
-            dl[i] += left[i] * gl
-            dr[i] += right[i] * gr
+            xl, xr = left[i], right[i]
+            dl[i] += xl * ll + xr * rl if rl else xl * ll
+            dr[i] += xl * lr + xr * rr if lr else xr * rr
 
 
 def render_arrangement(
@@ -1626,8 +1626,10 @@ def _render(app_dir: Path, project: dict, args: dict, jobs_dir: Path, jid: str |
             else:
                 loop_period_f = float(buf_len)
             offset_f = (int(c.get("offset_ticks") or 0) / ticks_per_sec) * sr
-            fade_in_f = int(round((int(c.get("fade_in_ticks") or 0) / ticks_per_sec) * sr))
-            fade_out_f = int(round((int(c.get("fade_out_ticks") or 0) / ticks_per_sec) * sr))
+            # The editor and live playback also limit each fade to half the clip.
+            fade_in_f, fade_out_f = (
+                min(c_len_f // 2, int(round((int(c.get(name) or 0) / ticks_per_sec) * sr)))
+                for name in ("fade_in_ticks", "fade_out_ticks"))
             gain_lin = 10.0 ** (_safe_level(c.get("gain_db"), -60, 24, 0.0) / 20.0)
             cc_list.append({
                 "start": c_start_f,
@@ -1635,6 +1637,9 @@ def _render(app_dir: Path, project: dict, args: dict, jobs_dir: Path, jid: str |
                 "len": c_len_f,
                 "loop": loop_enabled,
                 "loop_period_f": loop_period_f,
+                # A bar is rarely a whole number of samples or ticks. Hold the last sample
+                # over that rounding gap instead of dropping to silence on every repeat.
+                "hold": max(2e-4, 0.5 / ticks_per_sec) * sr,
                 "offset_f": offset_f,
                 "fade_in": fade_in_f,
                 "fade_out": fade_out_f,
@@ -1642,6 +1647,8 @@ def _render(app_dir: Path, project: dict, args: dict, jobs_dir: Path, jid: str |
                 "window": partial(read_window, source),
                 "buf_len": buf_len,
             })
+        # Overlapping edges always crossfade at equal power. An explicit edge fade there
+        # would stack on top of it or dip by 3 dB, so the crossfade replaces that fade.
         cc_list.sort(key=lambda clip: (clip["start"], -clip["end"]))
         for i, earlier in enumerate(cc_list):
             for j in range(i + 1, len(cc_list)):
@@ -1653,14 +1660,15 @@ def _render(app_dir: Path, project: dict, args: dict, jobs_dir: Path, jid: str |
                 contained = later["end"] < earlier["end"]
                 span = overlap // 2 if contained else overlap
                 offset = later["start"] - earlier["start"]
-                if contained or not earlier["fade_out"]:
-                    earlier.setdefault("crossfades", []).append((offset, offset + span, False))
-                if not later["fade_in"]:
-                    later.setdefault("crossfades", []).append((0, span, True))
+                earlier.setdefault("crossfades", []).append((offset, offset + span, False))
+                later.setdefault("crossfades", []).append((0, span, True))
+                later["fade_in"] = 0
                 if contained:
-                    earlier.setdefault("crossfades", []).append((offset + span, offset + overlap, True))
-                    if not later["fade_out"]:
-                        later.setdefault("crossfades", []).append((span, overlap, False))
+                    earlier["crossfades"].append((offset + span, offset + overlap, True))
+                    later["crossfades"].append((span, overlap, False))
+                    later["fade_out"] = 0
+                else:
+                    earlier["fade_out"] = 0
         compiled_clips[tid] = cc_list
 
     # Build track metadata + continuous DSP state
@@ -1675,7 +1683,9 @@ def _render(app_dir: Path, project: dict, args: dict, jobs_dir: Path, jid: str |
             "base_gain": _safe_level(t.get("gain"), 0, 4, 1.0 if t.get("kind") in ("bus", "aux") else 0.8),
             "base_pan": _safe_level(t.get("pan"), -1, 1, 0.0),
         }
-        dsp_states[tid] = _TrackDspState(sr, bpm, {} if tid in frozen else t)
+        # A frozen print already contains its inserts and ducking.
+        dsp_states[tid] = _TrackDspState(sr, bpm, {} if tid in frozen else t,
+                                         tid in routing.keys and tid not in frozen)
 
     chunk_frames_cap = max(SUBBLOCK_FRAMES, int(round(CHUNK_SECONDS * sr)) // SUBBLOCK_FRAMES * SUBBLOCK_FRAMES)
     beat_frames = (60.0 / float(bpm)) * sr
@@ -1707,10 +1717,7 @@ def _render(app_dir: Path, project: dict, args: dict, jobs_dir: Path, jid: str |
                 continue
 
             # Feed silent chunks too, preserving echoes, release and LFO phase.
-            if tid in routing.keys:
-                _keyed_inserts(state.inserts, tr_l, tr_r, detectors.get(routing.keys[tid]))
-            else:
-                state.inserts.process_block(tr_l, tr_r)
+            state.inserts.process_block(tr_l, tr_r, detectors.get(routing.keys.get(tid)))
             destinations = []
             for dest, level, pre in routing.routes[tid]:
                 if dest is not None and dest not in pending:
@@ -1796,12 +1803,12 @@ def _render(app_dir: Path, project: dict, args: dict, jobs_dir: Path, jid: str |
                         for i in range(sb0, sb1):
                             detector[i] = trim * max(abs(tr_l[i]), abs(tr_r[i]))
                 lin_gain = meta["base_gain"] * trim
-                ang = (max(-1.0, min(1.0, pan)) + 1.0) * 0.25 * math.pi
-                gl = lin_gain * math.cos(ang) * 1.41421356
-                gr = lin_gain * math.sin(ang) * 1.41421356
+                matrix = _pan_matrix(pan)
                 for dest, level, pre in destinations:
-                    _accumulate(dest, tr_l, tr_r, sb0, sb1,
-                                (trim if pre else gl) * level, (trim if pre else gr) * level)
+                    if pre:
+                        _accumulate(dest, tr_l, tr_r, sb0, sb1, trim * level)
+                    else:
+                        _accumulate(dest, tr_l, tr_r, sb0, sb1, lin_gain * level, matrix)
                 sb0 = sb1
 
         return master

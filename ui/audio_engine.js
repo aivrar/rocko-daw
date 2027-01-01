@@ -4,10 +4,109 @@ import { buildRack, sidechainParams } from './fx_rack.js';
 
 const LOOKAHEAD_SEC = 0.25;
 const SCHEDULER_INTERVAL_MS = 40;
+const DUCK_INTERVAL_MS = 10; // Only used where AudioWorklet is unavailable.
+const STOP_FADE_SEC = 0.004;
+const SEEK_FADE_SEC = 0.005;
+const MAX_TRACK_GAIN = 4; // +12 dB, like the offline renderer.
 const isFrozen = track => Boolean(track?.frozen && track.frozen_audio_ref_id);
 
+// Ducking for a keyed track that has no compressor. src/fx_dsp.py uses the same values.
+export const DEFAULT_DUCK = Object.freeze({ threshold: -24, ratio: 4, attack: 0.005, release: 0.11, cap: -6 });
+
+// The first active compressor shapes the ducking of a keyed track. If every compressor
+// is bypassed the track does not duck at all.
+export function sidechainDuck(chain) {
+  const compressors = (chain || []).filter(fx => fx?.type === 'compressor');
+  if (!compressors.length) return DEFAULT_DUCK;
+  const active = compressors.find(fx => fx.enabled !== false);
+  return active ? sidechainParams(active) : null;
+}
+
+// Sample-by-sample peak follower and gain curve, identical to _Dynamics in src/fx_dsp.py.
+export class DuckFollower {
+  constructor(sampleRate, duck) {
+    this.sampleRate = sampleRate;
+    this.level = 0;
+    this.configure(duck);
+  }
+
+  configure({ threshold, ratio, attack, release, cap = -Infinity }) {
+    const pole = seconds => seconds > 0 ? Math.exp(-1 / (seconds * this.sampleRate)) : 0;
+    this.threshold = 10 ** (threshold / 20);
+    this.slope = 1 - 1 / ratio;
+    this.attack = pole(attack);
+    this.release = pole(release);
+    this.floor = 10 ** (cap / 20);
+  }
+
+  next(peak) {
+    const pole = peak > this.level ? this.attack : this.release;
+    this.level = peak + pole * (this.level - peak);
+    if (this.level > this.threshold) return Math.max(this.floor, (this.threshold / this.level) ** this.slope);
+    if (this.level < 1e-9) this.level = 0; // Skip slow denormal arithmetic in long silences.
+    return 1;
+  }
+}
+
+// This file is also loaded as an AudioWorklet module. The strict CSP blocks blob scripts.
+// The output is gain - 1, added to a GainNode resting at 1, so a stopped node never mutes.
+if (typeof registerProcessor === 'function') {
+  registerProcessor('rocko-duck', class extends AudioWorkletProcessor {
+    constructor({ processorOptions }) {
+      super();
+      this.follower = new DuckFollower(sampleRate, processorOptions);
+      this.frames = 0;
+      this.low = 1;
+      this.sent = 1;
+      this.port.onmessage = ({ data }) => {
+        if (data) this.follower.configure(data);
+        else this.closed = true;
+      };
+    }
+
+    process([[left, right = left]], [[out]]) {
+      for (let i = 0; i < out.length; i++) {
+        const gain = this.follower.next(left ? Math.max(Math.abs(left[i]), Math.abs(right[i])) : 0);
+        out[i] = gain - 1;
+        if (gain < this.low) this.low = gain;
+      }
+      this.frames += out.length;
+      if (this.frames >= 1024) {
+        if (this.low !== this.sent) this.port.postMessage(this.low);
+        this.sent = this.low;
+        this.frames = 0;
+        this.low = 1;
+      }
+      return !this.closed;
+    }
+  });
+}
+
+// Transparent below -1.5 dBFS and never above -0.3 dBFS, like the offline master.
+const MASTER_KNEE = 10 ** (-1.5 / 20);
+const MASTER_WIDTH = 10 ** (-0.3 / 20) - MASTER_KNEE;
+const MASTER_RANGE = 8; // A WaveShaper clamps its input to +-1, so leave 18 dB of headroom.
+
+export function masterLimit(x) {
+  const excess = Math.abs(x) - MASTER_KNEE;
+  if (excess <= 0) return x;
+  return Math.sign(x) * (MASTER_KNEE + excess / Math.sqrt(1 + (excess / MASTER_WIDTH) ** 2));
+}
+
+// Beat-locked ducking for the sidechain_depth lane, like the offline renderer.
+function beatDuck(phase, depth) {
+  let gain = 1;
+  if (phase < 0.015) gain = 1 - phase / 0.015 * depth;
+  else if (phase < 0.45) {
+    const recovered = (1 - Math.exp(-4.5 * (phase - 0.015) / 0.435)) / (1 - Math.exp(-4.5));
+    gain = 1 - depth + depth * recovered;
+  }
+  return Math.max(0.05, Math.min(1, gain));
+}
+
 // Match the offline pair ordering, including multiple takes inside a bed.
-// Each pair has its own gain stage so simultaneous envelopes multiply.
+// Each pair has its own gain stage so simultaneous envelopes multiply. An explicit fade on
+// an overlapping edge is replaced, since it would stack on the crossfade or dip by 3 dB.
 function overlapPlan(clips, rate, ticksPerSec) {
   const lanes = new Map(), windows = new Map();
   const frames = ticks => Math.round((ticks || 0) / ticksPerSec * rate);
@@ -16,7 +115,7 @@ function overlapPlan(clips, rate, ticksPerSec) {
     if (!lanes.has(clip.track_id)) lanes.set(clip.track_id, []);
     const start = frames(clip.start_tick);
     lanes.get(clip.track_id).push({ clip, start, end: start + frames(clip.length_ticks) });
-    windows.set(clip, []);
+    windows.set(clip, { list: [], fadeIn: true, fadeOut: true });
   }
   for (const lane of lanes.values()) {
     lane.sort((a, b) => a.start - b.start || b.end - a.end);
@@ -28,11 +127,16 @@ function overlapPlan(clips, rate, ticksPerSec) {
         const contained = b.end < a.end;
         const end = Math.min(a.end, b.end);
         const mid = contained ? Math.floor((b.start + end) / 2) : end;
-        if (contained || !a.clip.fade_out_ticks) windows.get(a.clip).push([b.start, mid, false]);
-        if (!b.clip.fade_in_ticks) windows.get(b.clip).push([b.start, mid, true]);
+        const earlier = windows.get(a.clip), later = windows.get(b.clip);
+        earlier.list.push([b.start, mid, false]);
+        later.list.push([b.start, mid, true]);
+        later.fadeIn = false;
         if (contained) {
-          windows.get(a.clip).push([mid, end, true]);
-          if (!b.clip.fade_out_ticks) windows.get(b.clip).push([mid, end, false]);
+          earlier.list.push([mid, end, true]);
+          later.list.push([mid, end, false]);
+          later.fadeOut = false;
+        } else {
+          earlier.fadeOut = false;
         }
       }
     }
@@ -147,6 +251,7 @@ export class DawAudioEngine {
     this._scheduledAudioKeys = new Set();
     this._getSchedule = null;
     this._clipProvider = null;
+    this._monitorQuality = 'preview'; // 'preview' (fast Opus) or 'source' (WAV)
 
     this.masterVolume = 0.88;
     this.masterGain = null;
@@ -166,10 +271,15 @@ export class DawAudioEngine {
     this._transientRev = null;
     this._cacheGen = 0;
     this._protectedAudioIds = new Set();
+    this._latestAudioKey = new Map(); // audio_ref_id -> `${gen}:${sha}:${quality}`
     this._inFlightLoads = new Map(); // `${gen}:${id}:${sha256}` -> Promise<AudioBuffer>
     this.automationByTrack = new Map(); // trackId -> Map<param, lane>
     this.activeSources = new Set(); // currently scheduled/playing audio-clip nodes
     this.activeMidiNodes = new Set(); // currently scheduled/playing MIDI synth & metronome nodes
+    // Voices reach their strip through a gain that fades out the whole generation on a seek.
+    this._voiceBuses = { audio: new Map(), midi: new Map() };
+    this._duckerReady = false;
+    this._duckTimer = null;
 
     this._fftTap = null;
     this._meterBufL = new Float32Array(256);
@@ -186,6 +296,7 @@ export class DawAudioEngine {
         this.ctx = new AC();
       }
       this._initMasterBus(this.ctx);
+      this._loadDucker(this.ctx);
     }
     if (this.ctx.state === 'suspended') {
       this.ctx.resume().catch(() => {});
@@ -197,12 +308,21 @@ export class DawAudioEngine {
     this.masterGain = ctx.createGain();
     this.masterGain.gain.value = this.masterVolume;
 
-    this.masterLimiter = ctx.createDynamicsCompressor();
-    this.masterLimiter.threshold.value = -3;
-    this.masterLimiter.knee.value = 6;
-    this.masterLimiter.ratio.value = 8;
-    this.masterLimiter.attack.value = 0.003;
-    this.masterLimiter.release.value = 0.14;
+    let input;
+    if (ctx.createWaveShaper) {
+      input = ctx.createGain();
+      input.gain.value = 1 / MASTER_RANGE;
+      this.masterLimiter = ctx.createWaveShaper();
+      this.masterLimiter.curve = Float32Array.from({ length: 16385 }, (_, i) => masterLimit((i / 8192 - 1) * MASTER_RANGE));
+      input.connect(this.masterLimiter);
+    } else {
+      input = this.masterLimiter = ctx.createDynamicsCompressor();
+      this.masterLimiter.threshold.value = -1.5;
+      this.masterLimiter.knee.value = 0;
+      this.masterLimiter.ratio.value = 20;
+      this.masterLimiter.attack.value = 0.001;
+      this.masterLimiter.release.value = 0.14;
+    }
 
     this.masterAnalyser = ctx.createAnalyser();
     this.masterAnalyser.fftSize = 1024;
@@ -211,21 +331,21 @@ export class DawAudioEngine {
     const meters = this._stereoMeters(ctx, this.masterLimiter);
     Object.assign(this, meters);
 
-    this.masterGain.connect(this.masterLimiter);
+    this.masterGain.connect(input);
     this.masterLimiter.connect(this.masterAnalyser);
     this.masterAnalyser.connect(ctx.destination);
   }
 
-  _stereoMeters(ctx, source) {
+  _stereoMeters(ctx, source, fftSize = 256) {
     const analyserL = ctx.createAnalyser();
-    analyserL.fftSize = 256;
+    analyserL.fftSize = fftSize;
     const splitter = ctx.createChannelSplitter?.(2);
     if (!splitter?.connect || splitter.numberOfOutputs === 1) {
       source.connect(analyserL);
       return { analyserL, analyserR: analyserL };
     }
     const analyserR = ctx.createAnalyser();
-    analyserR.fftSize = 256;
+    analyserR.fftSize = fftSize;
     source.connect(splitter);
     splitter.connect(analyserL, 0);
     splitter.connect(analyserR, 1);
@@ -250,8 +370,8 @@ export class DawAudioEngine {
 
   _effectiveMixGain(meta, anySolo) {
     if (!meta || meta.mute) return 0;
-    if (anySolo && !meta.solo && !meta.soloPath) return 0;
-    return Math.max(0, Math.min(1.2, Number(meta.gain) || 0));
+    if (anySolo && !meta.solo && !meta.soloPath && !meta.detectorFeed) return 0;
+    return Math.max(0, Math.min(MAX_TRACK_GAIN, Number(meta.gain) || 0));
   }
 
   _syncAllStripMixers() {
@@ -270,7 +390,15 @@ export class DawAudioEngine {
       const g = this._effectiveMixGain(meta, anySolo);
       strip.mixGain.gain.setTargetAtTime(g, now, 0.012);
       for (const send of strip.sends) {
-        if (send.pre) send.node.gain.setTargetAtTime(meta.mute || (anySolo && !meta.soloPath) ? 0 : send.level, now, 0.012);
+        const targetMeta = this.trackMeta.get(send.target);
+        const allowDetectorSend = Boolean(anySolo && !meta.soloPath && meta.detectorFeed && targetMeta?.detectorKey);
+        if (send.pre) {
+          send.node.gain.setTargetAtTime(meta.mute || (anySolo && !meta.soloPath && !allowDetectorSend) ? 0 : send.level, now, 0.012);
+        } else if (anySolo && !meta.soloPath && meta.detectorFeed) {
+          send.node.gain.setTargetAtTime(meta.mute || !allowDetectorSend ? 0 : send.level, now, 0.012);
+        } else {
+          send.node.gain.setTargetAtTime(send.level, now, 0.012);
+        }
       }
       if (strip.panner) strip.panner.pan.setTargetAtTime(meta.pan, now, 0.015);
       if (strip.delayNodeL) strip.delayNodeL.delayTime.setTargetAtTime(Math.min(1.9, beatSec * 0.75), now, 0.03);
@@ -315,7 +443,8 @@ export class DawAudioEngine {
     for (const track of tracks || []) {
       keepIds.add(track.id);
       this.trackMeta.set(track.id, {
-        gain: Number.isFinite(track.gain) ? Math.max(0, Math.min(1.2, track.gain)) : 0.8,
+        gain: Number.isFinite(track.gain) ? Math.max(0, Math.min(MAX_TRACK_GAIN, track.gain))
+          : track.kind === 'bus' || track.kind === 'aux' ? 1 : 0.8,
         pan: Number.isFinite(track.pan) ? Math.max(-1, Math.min(1, track.pan)) : 0,
         mute: Boolean(track.mute),
         solo: Boolean(track.solo),
@@ -328,14 +457,21 @@ export class DawAudioEngine {
     for (const track of tracks || []) {
       const meta = this.trackMeta.get(track.id);
       let chain = Array.isArray(track.fx_chain) && !meta.frozen ? track.fx_chain : [];
+      let post = [];
       if (meta.keySource) {
         const index = chain.findIndex(f => f?.type === 'compressor' && f.enabled !== false);
-        meta.duck = sidechainParams(chain[index]);
-        // External detection replaces self-compression. Keep the other slot indices stable.
-        if (index >= 0) chain = chain.map((fx, i) => i === index ? null : fx);
+        meta.duck = sidechainDuck(chain);
+        // The sidechain gain takes the place of the keyed compressor, between the inserts
+        // before and after it. Empty entries keep the slot indices stable.
+        if (index >= 0) {
+          if (chain.some((fx, i) => i > index && fx && fx.enabled !== false)) {
+            post = chain.map((fx, i) => i > index ? fx : null);
+          }
+          chain = chain.map((fx, i) => i < index ? fx : null);
+        }
       }
       if (chain.length || meta.frozen) {
-        this.chains.set(track.id, { chain, key: meta.frozen ? 'frozen' : JSON.stringify(chain) });
+        this.chains.set(track.id, { chain, post, key: meta.frozen ? 'frozen' : JSON.stringify([chain, post]) });
       }
     }
     if (this._fftTap && !keepIds.has(this._fftTap.trackId)) this.releaseTrackFft();
@@ -361,7 +497,10 @@ export class DawAudioEngine {
     }
     for (const [id, strip] of rewire) this._connectRoutes(this.ctx, id, strip);
     this._syncAllStripMixers();
-    if (this.ctx) this._updateSidechains();
+    if (this.ctx) {
+      this._syncDuckers();
+      this._updateSidechains();
+    }
   }
 
   _planRoutes(tracks) {
@@ -407,6 +546,23 @@ export class DawAudioEngine {
       const meta = this.trackMeta.get(id);
       if (!meta.frozen && edges.has(src) && !reachable(edges, id).has(src)) meta.keySource = src;
     }
+    // Keep upstream bus feeders alive for sidechain detectors when a keyed track is soloed,
+    // without letting an un-soloed key bus or feeder leak to master.
+    for (const { id } of tracks) {
+      const meta = this.trackMeta.get(id);
+      if (!meta?.soloPath || !meta.keySource) continue;
+      const keyMeta = this.trackMeta.get(meta.keySource);
+      if (!keyMeta || keyMeta.solo || keyMeta.soloPath) continue;
+      keyMeta.detectorKey = true;
+      for (const upstream of reachable(incoming, meta.keySource)) {
+        if (upstream === meta.keySource) continue;
+        const uMeta = this.trackMeta.get(upstream);
+        const uRoute = routes.get(upstream);
+        if (uMeta && !uMeta.soloPath && uRoute?.output) {
+          uMeta.detectorFeed = true;
+        }
+      }
+    }
     return routes;
   }
 
@@ -441,7 +597,7 @@ export class DawAudioEngine {
   }
 
   setTrackGain(trackId, gain) {
-    const clamped = Math.max(0, Math.min(1.2, Number(gain) || 0));
+    const clamped = Math.max(0, Math.min(MAX_TRACK_GAIN, Number(gain) || 0));
     const meta = this.trackMeta.get(trackId) || { gain: 0.8, pan: 0, mute: false, solo: false };
     meta.gain = clamped;
     this.trackMeta.set(trackId, meta);
@@ -453,14 +609,15 @@ export class DawAudioEngine {
     let strip = this.trackStrips.get(trackId);
     if (!strip) {
       const input = ctx.createGain();
+      // At 0 Hz and Nyquist these filters pass audio through untouched.
       const autoHp = ctx.createBiquadFilter();
       autoHp.type = 'highpass';
-      autoHp.frequency.value = 20;
+      autoHp.frequency.value = 0;
       autoHp.Q.value = linearQToDb(0.707);
 
       const autoLp = ctx.createBiquadFilter();
       autoLp.type = 'lowpass';
-      autoLp.frequency.value = 20000;
+      autoLp.frequency.value = ctx.sampleRate / 2;
       autoLp.Q.value = linearQToDb(0.707);
 
       const dryBus = ctx.createGain();
@@ -493,6 +650,9 @@ export class DawAudioEngine {
 
       autoGain.connect(mixGain);
       if (panner) {
+        // A mono input would switch the panner to a law that is 3 dB quieter at center.
+        panner.channelCount = 2;
+        panner.channelCountMode = 'explicit';
         panner.pan.value = meta.pan;
         mixGain.connect(panner);
       }
@@ -520,6 +680,8 @@ export class DawAudioEngine {
         panner,
         output,
         ...meters,
+        keyMeters: null,
+        duck: null,
         sends: [],
         clearRoutes() {
           output.disconnect();
@@ -537,9 +699,11 @@ export class DawAudioEngine {
             this.delayFbL, this.delayFbR, this.delayDamp,
             this.reverbSend, this.reverbConv,
             autoGain, mixGain, panner, ...Object.values(meters),
+            ...Object.values(this.keyMeters || {}), this.duck?.node,
           ]) {
             try { node?.disconnect(); } catch { /* ignore */ }
           }
+          this.duck?.node.port.postMessage(null);
         },
       };
       this.trackStrips.set(trackId, strip);
@@ -622,12 +786,13 @@ export class DawAudioEngine {
     const p1 = pts[lo + 1];
     if (!p1 || p1.tick <= p0.tick || p0.curve === 'step') return p0.value;
     const frac = Math.max(0, Math.min(1, (tick - p0.tick) / (p1.tick - p0.tick)));
-    if (logScale && p0.value > 0 && p1.value > 0) {
-      return p0.value * Math.pow(p1.value / p0.value, frac);
-    }
+    // "linear" sweeps a frequency evenly in pitch. "exp" holds back, then rushes to the target.
     if (p0.curve === 'exp') {
       const shaped = (Math.exp(3 * frac) - 1) / (Math.exp(3) - 1);
       return p0.value + (p1.value - p0.value) * shaped;
+    }
+    if (logScale && p0.value > 0 && p1.value > 0) {
+      return p0.value * Math.pow(p1.value / p0.value, frac);
     }
     return p0.value + (p1.value - p0.value) * frac;
   }
@@ -637,6 +802,7 @@ export class DawAudioEngine {
     const at = Number.isFinite(when) ? Math.max(this.ctx.currentTime, when) : this.ctx.currentTime;
     const tick = step * 120;
     const beatPhase = (step % 4) / 4;
+    const beatSec = 60 / Math.max(20, this.bpm);
     const maxFreq = Math.min(20000, this.ctx.sampleRate * 0.45);
     const setParam = (param, value, tau) => {
       if (refresh) param.cancelScheduledValues?.(at);
@@ -662,16 +828,22 @@ export class DawAudioEngine {
       const delayWet = this._evalAutomation(byParam?.get('delay_wet'), tick, 0, false);
       const reverbWet = this._evalAutomation(byParam?.get('reverb_wet'), tick, 0, false);
 
-      let scMult = 1;
-      if (scDepth > 0.001) {
-        scMult = beatPhase < 0.05 ? Math.max(0.05, 1 - scDepth) : beatPhase < 0.5 ? 1 - scDepth * 0.45 : 1;
-      }
       // Match offline +12 dB cap (10^(12/20) ~= 3.981)
-      const linGain = Math.max(0, Math.min(4.0, Math.pow(10, gainDb / 20) * scMult));
-      setParam(strip.autoHp.frequency, Math.max(20, Math.min(maxFreq, hp)), 0.015);
-      setParam(strip.autoLp.frequency, Math.max(20, Math.min(maxFreq, lp)), 0.015);
+      const trim = Math.max(0, Math.min(4.0, Math.pow(10, gainDb / 20)));
+      setParam(strip.autoHp.frequency, hp > 22 ? Math.min(maxFreq, hp) : 0, 0.015);
+      setParam(strip.autoLp.frequency, lp < 19500 || lpq > 1 ? Math.max(20, Math.min(maxFreq, lp))
+        : this.ctx.sampleRate / 2, 0.015);
       setParam(strip.autoLp.Q, linearQToDb(lpq), 0.015);
-      setParam(strip.autoGain.gain, linGain, 0.012);
+      if (scDepth > 0.001 && !immediate && !refresh) {
+        // Draw this sixteenth of a beat, with the sharp attack as its own corner.
+        const gain = strip.autoGain.gain;
+        gain.setValueAtTime(trim * beatDuck(beatPhase, scDepth), at);
+        for (const phase of beatPhase < 0.015 ? [0.015, 1 / 32, 1 / 16] : [beatPhase + 1 / 32, beatPhase + 1 / 16]) {
+          gain.linearRampToValueAtTime(trim * beatDuck(phase % 1, scDepth), at + (phase - beatPhase) * beatSec);
+        }
+      } else {
+        setParam(strip.autoGain.gain, trim * beatDuck(beatPhase, scDepth), 0.012);
+      }
       if (delayWet > 0.001 || byParam?.has('delay_wet')) this._ensureStripDelay(strip);
       if (strip.delaySend) {
         setParam(strip.delaySend.gain, Math.max(0, Math.min(1, delayWet)), 0.018);
@@ -732,7 +904,28 @@ export class DawAudioEngine {
 
   getTrackReductionDb(trackId) {
     const rack = this.racks.get(trackId);
-    return rack && typeof rack.getReductionDb === 'function' ? rack.getReductionDb() : 0;
+    const inserts = rack && typeof rack.getReductionDb === 'function' ? rack.getReductionDb() : 0;
+    const gain = this._duckGain(this.trackStrips.get(trackId));
+    return inserts + (gain < 1 ? 20 * Math.log10(gain) : 0);
+  }
+
+  // The live gain of the sidechain stage, from the worklet or from our own last ramp.
+  _duckGain(strip) {
+    if (!strip) return 1;
+    if (strip.duck) return strip.duck.gain;
+    const ramp = strip.duckRamp;
+    if (!ramp) return 1;
+    return ramp.target + (ramp.from - ramp.target) * Math.exp(-Math.max(0, this.ctx.currentTime - ramp.at) / ramp.tau);
+  }
+
+  // 'preview' streams fast compressed audio, 'source' the original WAV. The caller reloads.
+  setMonitorQuality(quality) {
+    this._monitorQuality = quality === 'source' ? 'source' : 'preview';
+    return this._monitorQuality;
+  }
+
+  getMonitorQuality() {
+    return this._monitorQuality;
   }
 
   setLoopRegion(startStep, endStep) {
@@ -771,12 +964,15 @@ export class DawAudioEngine {
     }
     const myCacheGen = this._cacheGen;
     const sha = audioRef.sha256 || '';
+    const quality = this._monitorQuality;
+    const targetKey = `${myCacheGen}:${sha}:${quality}`;
+    this._latestAudioKey.set(audioRef.id, targetKey);
     const cached = this.audioBuffers.get(audioRef.id);
-    if (cached && cached.sha256 === sha) {
+    if (cached && cached.sha256 === sha && (cached.quality ?? quality) === quality) {
       cached.lastUsed = performance.now();
       return cached.buffer;
     }
-    const flightKey = `${myCacheGen}:${audioRef.id}:${sha}`;
+    const flightKey = `${myCacheGen}:${audioRef.id}:${sha}:${quality}`;
     if (this._inFlightLoads.has(flightKey)) {
       return this._inFlightLoads.get(flightKey);
     }
@@ -827,11 +1023,15 @@ export class DawAudioEngine {
       }
 
       const decoded = await ctx.decodeAudioData(merged.buffer);
-      // Do NOT repopulate cache if clearAudioBuffers() ran while decoding!
-      if (myCacheGen !== this._cacheGen) return decoded;
+      // Do NOT repopulate cache if clearAudioBuffers() ran or a newer ref version superseded this decode!
+      if (myCacheGen !== this._cacheGen || this._latestAudioKey.get(audioRef.id) !== targetKey) {
+        return decoded;
+      }
       const bytes = bufferByteSize(decoded);
-      if (cached) {
-        this._audioCacheBytes = Math.max(0, this._audioCacheBytes - cached.bytes);
+      const current = this.audioBuffers.get(audioRef.id);
+      if (current) {
+        this._audioCacheBytes = Math.max(0, this._audioCacheBytes - current.bytes);
+        this.audioBuffers.delete(audioRef.id);
       }
       const fits = this._evictAudioCacheIfNeeded(bytes, protectedIds);
       if (!fits) {
@@ -841,6 +1041,7 @@ export class DawAudioEngine {
       }
       this.audioBuffers.set(audioRef.id, {
         sha256: sha,
+        quality,
         buffer: decoded,
         playbackGain: Number.isFinite(audioRef.playback_gain) ? audioRef.playback_gain : 1,
         revBuffer: null,
@@ -900,16 +1101,39 @@ export class DawAudioEngine {
     }
   }
 
-  _stopMidiNodes() {
-    for (const entry of this.activeMidiNodes) {
-      for (const s of entry.sources) {
-        try { s.stop(); } catch { /* ignore */ }
-      }
-      for (const n of entry.nodes) {
-        try { n.disconnect(); } catch { /* ignore */ }
+  _voiceBus(kind, trackId) {
+    const output = this.trackOutput(this.ctx, trackId);
+    const buses = this._voiceBuses[kind];
+    if (!buses.has(output)) {
+      const bus = this.ctx.createGain();
+      bus.connect(output);
+      buses.set(output, bus);
+    }
+    return buses.get(output);
+  }
+
+  // Fade out everything scheduled so far. New voices get new buses, so they can start
+  // while the old ones are still fading.
+  _releaseVoices(kind, entries, fadeSec) {
+    const buses = [...this._voiceBuses[kind].values()];
+    this._voiceBuses[kind] = new Map();
+    const now = this.ctx?.currentTime ?? 0;
+    for (const { gain } of buses) {
+      gain.setValueAtTime(1, now);
+      gain.linearRampToValueAtTime(0, now + fadeSec);
+    }
+    for (const entry of entries) {
+      // The ended handler of each source disconnects its nodes.
+      for (const source of entry.sources) {
+        try { source.stop(now + fadeSec); } catch { /* ignore */ }
       }
     }
-    this.activeMidiNodes.clear();
+    entries.clear();
+    if (buses.length) setTimeout(() => { for (const bus of buses) bus.disconnect(); }, 200);
+  }
+
+  _stopMidiNodes(fadeSec = STOP_FADE_SEC) {
+    this._releaseVoices('midi', this.activeMidiNodes, fadeSec);
   }
 
   resyncPlayingClips() {
@@ -918,16 +1142,11 @@ export class DawAudioEngine {
     this._rescheduleFrom(curStep);
   }
 
-  _stopAudioClips() {
+  _stopAudioClips(fadeSec = STOP_FADE_SEC) {
     this._printEpochs.clear();
-    this._scheduledAudioKeys.clear();
-    for (const entry of this.activeSources) {
-      try { entry.src.stop(); } catch { /* ignore */ }
-      for (const n of entry.nodes) {
-        try { n.disconnect(); } catch { /* ignore */ }
-      }
-    }
-    this.activeSources.clear();
+    // Fading sources still end later. They must not clear keys of the next generation.
+    this._scheduledAudioKeys = new Set();
+    this._releaseVoices('audio', this.activeSources, fadeSec);
   }
 
   _scheduleAudioWindow(clips, tracks, windowStartSec, windowEndSec, timelineToAudioFn, { wholeClips = false } = {}) {
@@ -956,8 +1175,8 @@ export class DawAudioEngine {
       const trim = this.ctx.createGain();
       src.buffer = entry.buffer;
       trim.gain.value = entry.playbackGain ?? 1;
-      src.connect(trim).connect(this.trackOutput(this.ctx, tr.id));
-      const source = { src, nodes: [src, trim] };
+      src.connect(trim).connect(this._voiceBus('audio', tr.id));
+      const source = { sources: [src], nodes: [src, trim] };
       src.onended = () => {
         this.activeSources.delete(source);
         src.disconnect();
@@ -984,25 +1203,29 @@ export class DawAudioEngine {
       const loopEnabled = Boolean(clip.loop_enabled);
       const loopPeriodSec = clip.loop_length_ticks > 0 ? clip.loop_length_ticks / ticksPerSec : buf.duration;
       const clipOffsetSec = (Number(clip.offset_ticks) || 0) / ticksPerSec;
-      const fiSec = Math.min(cLenSec * 0.5, (Number(clip.fade_in_ticks) || 0) / ticksPerSec);
-      const foSec = Math.min(cLenSec * 0.5, (Number(clip.fade_out_ticks) || 0) / ticksPerSec);
+      const overlap = this._overlapPlan.windows.get(clip);
+      const fadeSec = (ticks, used) => used === false ? 0 : Math.min(cLenSec * 0.5, (Number(ticks) || 0) / ticksPerSec);
+      const fiSec = fadeSec(clip.fade_in_ticks, overlap?.fadeIn);
+      const foSec = fadeSec(clip.fade_out_ticks, overlap?.fadeOut);
       const clipLinGain = Math.pow(10, (Number(clip.gain_db) || 0) / 20)
         * (this.audioBuffers.get(clip.audio_ref_id)?.playbackGain ?? 1);
       const clipKey = clip.id || `idx:${clipIdx}`;
+      const scheduledKeys = this._scheduledAudioKeys;
 
-      const spawnSegment = (segStartSec, segEndSec, bufOffsetSec, { nativeLoopEnd = 0, key = null } = {}) => {
+      const spawnSegment = (segStartSec, segEndSec, bufOffsetSec, { nativeLoopEnd = 0, rate = 1, key = null } = {}) => {
         const span = segEndSec - segStartSec;
         const maxPlayable = nativeLoopEnd > 0 ? span : Math.min(span, buf.duration - bufOffsetSec);
         const when = timelineToAudioFn(segStartSec);
         if (maxPlayable < 1e-9 || when + maxPlayable <= this.ctx.currentTime) return false;
 
-        const outNode = this.trackOutput(this.ctx, tr.id);
+        const outNode = this._voiceBus('audio', tr.id);
         const src = this.ctx.createBufferSource();
         src.buffer = buf;
         if (nativeLoopEnd > 0) {
           src.loop = true;
           src.loopStart = 0;
           src.loopEnd = nativeLoopEnd;
+          if (rate !== 1) src.playbackRate.value = rate;
         }
 
         const nodes = [src];
@@ -1032,8 +1255,8 @@ export class DawAudioEngine {
         const relEnd = relStart + maxPlayable;
         const foStartRel = cLenSec - foSec;
         const fadeAt = (rel) => {
-          const fiM = fiSec > 0.004 ? Math.min(1, Math.max(0, rel / fiSec)) : 1;
-          const foM = foSec > 0.004 ? Math.min(1, Math.max(0, (cLenSec - rel) / foSec)) : 1;
+          const fiM = fiSec > 0 ? Math.min(1, Math.max(0, rel / fiSec)) : 1;
+          const foM = foSec > 0 ? Math.min(1, Math.max(0, (cLenSec - rel) / foSec)) : 1;
           return Math.max(0.0001, clipLinGain * fiM * foM);
         };
         const safeWhen = Math.max(this.ctx.currentTime, when);
@@ -1045,31 +1268,32 @@ export class DawAudioEngine {
         const effRelStart = relStart + late;
         clipGain.gain.setValueAtTime(fadeAt(effRelStart), safeWhen);
         const breakpoints = [];
-        if (fiSec > 0.004 && fiSec > effRelStart && fiSec < relEnd) breakpoints.push(fiSec);
-        if (foSec > 0.004 && foStartRel > effRelStart && foStartRel < relEnd) breakpoints.push(foStartRel);
+        if (fiSec > 0 && fiSec > effRelStart && fiSec < relEnd) breakpoints.push(fiSec);
+        if (foSec > 0 && foStartRel > effRelStart && foStartRel < relEnd) breakpoints.push(foStartRel);
         breakpoints.sort((a, b) => a - b);
         for (const bp of breakpoints) {
           clipGain.gain.linearRampToValueAtTime(fadeAt(bp), safeWhen + (bp - effRelStart));
         }
-        if ((fiSec > 0.004 && effRelStart < fiSec) || (foSec > 0.004 && relEnd > foStartRel)) {
+        if ((fiSec > 0 && effRelStart < fiSec) || (foSec > 0 && relEnd > foStartRel)) {
           clipGain.gain.linearRampToValueAtTime(fadeAt(relEnd), safeWhen + (maxPlayable - late));
         }
 
-        head = scheduleCrossfade(this.ctx, nodes, head, this._overlapPlan.windows.get(clip),
+        head = scheduleCrossfade(this.ctx, nodes, head, overlap?.list,
           segStartSec + late, maxPlayable - late, safeWhen);
         head.connect(clipGain).connect(outNode);
-        const entry = { src, nodes };
+        const entry = { sources: [src], nodes };
         src.onended = () => {
           this.activeSources.delete(entry);
-          if (key) this._scheduledAudioKeys.delete(key);
+          if (key) scheduledKeys.delete(key);
           for (const n of nodes) {
             try { n.disconnect(); } catch { /* ignore */ }
           }
         };
         const startOffset = nativeLoopEnd > 0
-          ? (((bufOffsetSec + late) % nativeLoopEnd) + nativeLoopEnd) % nativeLoopEnd
+          ? (((bufOffsetSec + late) * rate) % nativeLoopEnd + nativeLoopEnd) % nativeLoopEnd
           : (bufOffsetSec + late);
-        src.start(safeWhen, startOffset, maxPlayable - late);
+        // start() counts its duration in buffer time, before the playback rate.
+        src.start(safeWhen, startOffset, (maxPlayable - late) * rate);
         this.activeSources.add(entry);
         return true;
       };
@@ -1089,13 +1313,16 @@ export class DawAudioEngine {
         continue;
       }
 
-      const canNativeLoop = wholeClips && loopPeriodSec > 0.01 && loopPeriodSec <= buf.duration + 0.0002;
+      const canNativeLoop = wholeClips && loopPeriodSec > 0.01
+        && loopPeriodSec <= buf.duration + Math.max(0.0002, 0.5 / ticksPerSec);
       if (canNativeLoop) {
         const key = `${this._clipLoopEpoch}:${clipKey}:loop`;
         if (this._scheduledAudioKeys.has(key)) continue;
         const loopEnd = Math.min(buf.duration, loopPeriodSec);
         const phase = ((offset % loopPeriodSec) + loopPeriodSec) % loopPeriodSec;
-        if (spawnSegment(start, cEndFull, Math.min(phase, Math.max(0, loopEnd - 1e-6)), { nativeLoopEnd: loopEnd, key })) {
+        // A bar is rarely a whole number of samples. Play a buffer that is a fraction short
+        // that much slower, so a thousand repeats still land on the grid.
+        if (spawnSegment(start, cEndFull, phase, { nativeLoopEnd: loopEnd, rate: loopEnd / loopPeriodSec, key })) {
           this._scheduledAudioKeys.add(key);
         }
         continue;
@@ -1130,25 +1357,55 @@ export class DawAudioEngine {
     const previous = this.racks.get(trackId);
     if (previous && previous.key === config?.key) return;
     const ctx = this.ctx;
-    const fade = ctx.createGain();
-    const rack = buildRack(ctx, config?.chain || [], fade);
-    fade.gain.value = previous ? 0 : 1;
-    strip.input.connect(rack.input);
-    fade.connect(this.trackMeta.get(trackId)?.frozen ? strip.autoGain : strip.sidechainGain);
+    const stage = (chain, source, target, level) => {
+      const fade = ctx.createGain();
+      const rack = buildRack(ctx, chain, fade);
+      fade.gain.value = level;
+      source.connect(rack.input);
+      fade.connect(target);
+      return {
+        fade, rack,
+        dispose() {
+          try { source.disconnect(rack.input); } catch { /* strip already disposed */ }
+          rack.dispose();
+          fade.disconnect();
+        },
+      };
+    };
+    const level = previous ? 0 : 1;
+    const { sidechainGain, autoHp, autoGain } = strip;
+    const pre = stage(config?.chain || [], strip.input,
+      this.trackMeta.get(trackId)?.frozen ? autoGain : sidechainGain, level);
+    const stages = [pre];
+    if (config?.post?.length && !strip.split) {
+      // Hand the direct link over to a stage that can fade, without a gap.
+      sidechainGain.disconnect(autoHp);
+      strip.split = true;
+      previous?.stages.push(stage([], sidechainGain, autoHp, 1));
+    }
+    if (strip.split) stages.push(stage(config?.post || [], sidechainGain, autoHp, level));
+    const racks = stages.map(({ rack }) => rack);
+    const withEq = racks.filter(rack => rack.eqSlots.size);
     this.racks.set(trackId, {
-      key: config?.key, fade, getReductionDb: rack.getReductionDb,
-      eqSlots: rack.eqSlots, eqInput: rack.eqInput, eqOutput: rack.eqOutput,
-      getEqFrequencyResponse: rack.getEqFrequencyResponse,
+      key: config?.key, fade: pre.fade, stages,
+      getReductionDb: () => racks.reduce((db, rack) => db + rack.getReductionDb(), 0),
+      eqSlots: new Map(racks.flatMap(rack => [...rack.eqSlots])),
+      eqInput: (withEq[0] || pre.rack).eqInput,
+      eqOutput: (withEq.at(-1) || racks.at(-1)).eqOutput,
+      getEqFrequencyResponse(freqs, slot) {
+        const owner = racks.find(rack => rack.eqSlots.has(slot));
+        if (owner || withEq.length < 2) return (owner || withEq[0] || pre.rack).getEqFrequencyResponse(freqs, slot);
+        const [first, second] = withEq.map(rack => rack.getEqFrequencyResponse(freqs));
+        return first && second ? first.map((db, i) => db + second[i]) : null;
+      },
       dispose() {
-        try { strip.input.disconnect(rack.input); } catch { /* strip already disposed */ }
-        rack.dispose();
-        fade.disconnect();
+        for (const { dispose } of stages) dispose();
       },
     });
     if (previous) {
       const now = ctx.currentTime;
-      previous.fade.gain.setTargetAtTime(0, now, 0.008);
-      fade.gain.setTargetAtTime(1, now, 0.008);
+      for (const { fade } of previous.stages) fade.gain.setTargetAtTime(0, now, 0.008);
+      for (const { fade } of stages) fade.gain.setTargetAtTime(1, now, 0.008);
       setTimeout(() => previous.dispose(), 100);
     }
   }
@@ -1204,7 +1461,7 @@ export class DawAudioEngine {
     if (velocity <= 0) return;
     const ctx = this.ensureCtx();
     const now = Math.max(ctx.currentTime, when ?? 0);
-    const output = this.trackOutput(ctx, trackId);
+    const output = this._voiceBus('midi', trackId);
     const level = Math.min(127, velocity) / 127;
     const buffer = audioRefId && this._getBufferForClip(audioRefId);
     if (!buffer) return this._playDrum(ctx, now, padNote, level * 0.36, output, true);
@@ -1224,7 +1481,7 @@ export class DawAudioEngine {
     const meta = this.trackMeta.get(trackId);
     const liveGain = meta ? meta.gain : gainLevel;
     if ((!trackId && liveGain <= 0) || velocity <= 0) return;
-    const output = this.trackOutput(ctx, trackId);
+    const output = this._voiceBus('midi', trackId);
     // Track gain is applied by persistent strip.mixGain when trackId is present.
     const vol = Math.max(0.02, Math.min(0.95, (velocity / 127) * (trackId ? 0.36 : liveGain * 0.36)));
 
@@ -1469,7 +1726,7 @@ export class DawAudioEngine {
     osc.frequency.setValueAtTime(accent ? 1320 : 880, now);
     g.gain.setValueAtTime(0.09, now);
     g.gain.exponentialRampToValueAtTime(0.0001, now + 0.03);
-    osc.connect(g).connect(this.masterGain || ctx.destination);
+    osc.connect(g).connect(this._voiceBus('midi', null));
     this._trackMidiVoice([osc], [osc, g]);
     osc.start(now);
     osc.stop(now + 0.04);
@@ -1503,7 +1760,7 @@ export class DawAudioEngine {
     return Math.min(total - 0.001, raw);
   }
 
-  _rmsFromAnalyser(analyser, buf, raw = false) {
+  _rmsFromAnalyser(analyser, buf) {
     if (!analyser?.getFloatTimeDomainData) return 0;
     analyser.getFloatTimeDomainData(buf);
     let sum = 0;
@@ -1515,7 +1772,6 @@ export class DawAudioEngine {
       if (a > peak) peak = a;
     }
     const rms = Math.sqrt(sum / buf.length);
-    if (raw) return Math.min(1, rms * 1.4142);
     return Math.min(1, Math.max(rms * 2.4, peak * 1.15));
   }
 
@@ -1526,11 +1782,23 @@ export class DawAudioEngine {
     };
   }
 
+  // raw reads linear sample peaks before the fader, where a sidechain listens.
   getTrackMeter(trackId, raw = false) {
     const strip = this.trackStrips.get(trackId);
+    if (raw) {
+      if (!strip) return { l: 0, r: 0 };
+      strip.keyMeters ??= this._stereoMeters(this.ctx, strip.autoGain, 1024);
+      this._keyBuf ??= new Float32Array(1024);
+      const peak = analyser => {
+        if (!analyser.getFloatTimeDomainData) return 0;
+        analyser.getFloatTimeDomainData(this._keyBuf);
+        return this._keyBuf.reduce((max, v) => Math.max(max, Math.abs(v)), 0);
+      };
+      return { l: peak(strip.keyMeters.analyserL), r: peak(strip.keyMeters.analyserR) };
+    }
     return {
-      l: this._rmsFromAnalyser(strip?.analyserL, this._meterBufL, raw),
-      r: this._rmsFromAnalyser(strip?.analyserR, this._meterBufR, raw),
+      l: this._rmsFromAnalyser(strip?.analyserL, this._meterBufL),
+      r: this._rmsFromAnalyser(strip?.analyserR, this._meterBufR),
     };
   }
 
@@ -1546,10 +1814,10 @@ export class DawAudioEngine {
     return true;
   }
 
-  _rescheduleFrom(startStep) {
+  _rescheduleFrom(startStep, fadeSec = STOP_FADE_SEC) {
     if (!this.ctx) return;
-    this._stopAudioClips();
-    this._stopMidiNodes();
+    this._stopAudioClips(fadeSec);
+    this._stopMidiNodes(fadeSec);
     const total = Math.max(1, this.totalSteps);
     const stepSec = this.getStepDurationMs() / 1000;
     // Preserve exact fractional position so live reload/BPM changes NEVER rewind or retrigger notes!
@@ -1569,7 +1837,9 @@ export class DawAudioEngine {
       this._ensureTrackStrip(this.ctx, trackId);
     }
     this._syncAllStripMixers();
-    this.applyAutomationAtStep(clampedStep, this.ctx.currentTime, true);
+    this._syncDuckers();
+    // Jump to the new automation values between the old fade and the first new sample.
+    this.applyAutomationAtStep(clampedStep, this.ctx.currentTime + fadeSec, true);
     this._pumpScheduler();
   }
 
@@ -1577,14 +1847,15 @@ export class DawAudioEngine {
     // Use half-open windows, including on a fractional seek or a slip-mode wrap.
     const from = start / stepSec;
     const until = end / stepSec;
+    for (let quarter = Math.ceil(from * 4 - 1e-9); quarter < until * 4 - 1e-9; quarter++) {
+      const at = toAudio(quarter / 4 * stepSec);
+      if (at >= this.ctx.currentTime - 0.12) this.applyAutomationAtStep(quarter / 4, at);
+    }
     const first = this._exactMidi ? Math.floor(from) : Math.ceil(from - 1e-9);
     for (let step = first; step < until - 1e-9; step++) {
       const at = toAudio(step * stepSec);
       if (at + stepSec < this.ctx.currentTime - 0.12) continue;
-      if (step >= from - 1e-9) {
-        this.applyAutomationAtStep(step, at);
-        if (this.metronome && step % 4 === 0) this._click(step % 16 === 0, at);
-      }
+      if (step >= from - 1e-9 && this.metronome && step % 4 === 0) this._click(step % 16 === 0, at);
       for (const ev of this._getSchedule(step)) {
         const tick = ev.startTick ?? step * 120 + (ev.offsetTicks || 0);
         const pos = tick / 120;
@@ -1605,26 +1876,83 @@ export class DawAudioEngine {
     }
   }
 
+  // Run the offline follower on the audio thread, sample by sample. Until it has loaded, or
+  // where AudioWorklet is missing, _updateSidechains approximates it from the meters.
+  _loadDucker(ctx) {
+    if (!ctx.audioWorklet || typeof AudioWorkletNode !== 'function') return;
+    ctx.audioWorklet.addModule(import.meta.url).then(() => {
+      if (this.ctx !== ctx) return;
+      this._duckerReady = true;
+      this._syncDuckers();
+    }, err => console.warn('Sidechain worklet unavailable, using the metered fallback.', err));
+  }
+
+  _syncDuckers() {
+    if (this._duckerReady) {
+      for (const [id, strip] of this.trackStrips) {
+        const { keySource, duck: config } = this.trackMeta.get(id) || {};
+        const keyed = Boolean(keySource && config);
+        if (!keyed && !strip.duck) continue;
+        // A muted key is silent. Solo does not matter, because keys listen before the fader.
+        const source = keyed && !this.trackMeta.get(keySource)?.mute
+          ? this._ensureTrackStrip(this.ctx, keySource).autoGain : null;
+        if (!strip.duck) {
+          const node = new AudioWorkletNode(this.ctx, 'rocko-duck', {
+            numberOfInputs: 1, numberOfOutputs: 1, outputChannelCount: [1], processorOptions: config,
+          });
+          const duck = strip.duck = { node, config, source: null, gain: 1 };
+          node.port.onmessage = ({ data }) => { duck.gain = data; };
+          node.connect(strip.sidechainGain.gain);
+          if (strip.ducking) {
+            strip.sidechainGain.gain.setTargetAtTime(1, this.ctx.currentTime, 0.005);
+            strip.ducking = false;
+          }
+        }
+        const { duck } = strip;
+        if (config && config !== duck.config) {
+          duck.node.port.postMessage(config);
+          duck.config = config;
+        }
+        if (source !== duck.source) {
+          // Without a key the follower releases smoothly back to unity.
+          try { duck.source?.disconnect(duck.node); } catch { /* source strip already disposed */ }
+          source?.connect(duck.node);
+          duck.source = source;
+        }
+      }
+    }
+    const poll = this.playing && !this._duckerReady
+      && [...this.trackMeta.values()].some(meta => meta.keySource && meta.duck);
+    if (poll && !this._duckTimer) {
+      this._duckTimer = setInterval(() => this._updateSidechains(), DUCK_INTERVAL_MS);
+    } else if (!poll && this._duckTimer) {
+      clearInterval(this._duckTimer);
+      this._duckTimer = null;
+    }
+  }
+
   _updateSidechains() {
+    if (this._duckerReady) return;
     const levels = new Map();
+    const now = this.ctx.currentTime;
     for (const [id, strip] of this.trackStrips) {
-      const meta = this.trackMeta.get(id);
-      const src = meta?.keySource;
-      if (!src && !strip.ducking) continue;
+      const { keySource: src, duck } = this.trackMeta.get(id) || {};
+      const keyed = Boolean(src && duck);
+      if (!keyed && !strip.ducking) continue;
       let target = 1;
-      if (src) {
+      if (keyed) {
         if (!levels.has(src)) {
-          const { l, r } = this.getTrackMeter(src, true);
+          const { l, r } = this.trackMeta.get(src)?.mute ? { l: 0, r: 0 } : this.getTrackMeter(src, true);
           levels.set(src, Math.max(l, r, 1e-9));
         }
-        const { threshold, ratio, release } = meta.duck;
-        const over = Math.max(0, 20 * Math.log10(levels.get(src)) - threshold);
-        target = 10 ** (-over * (1 - 1 / ratio) / 20);
-        strip.release = release;
+        const over = Math.max(0, 20 * Math.log10(levels.get(src)) - duck.threshold);
+        target = 10 ** (Math.max(duck.cap ?? -Infinity, -over * (1 - 1 / duck.ratio)) / 20);
+        strip.release = duck.release;
       }
-      const gain = strip.sidechainGain.gain;
-      const tau = target < gain.value && src ? meta.duck.attack : strip.release;
-      gain.setTargetAtTime(target, this.ctx.currentTime, Math.max(0.008, tau));
+      const from = this._duckGain(strip);
+      const tau = Math.max(0.001, target < from && keyed ? duck.attack : strip.release);
+      strip.sidechainGain.gain.setTargetAtTime(target, now, tau);
+      strip.duckRamp = { from, target, at: now, tau };
       strip.ducking = target < 1;
     }
   }
@@ -1681,15 +2009,35 @@ export class DawAudioEngine {
     }
   }
 
-  start(getSchedule, startStep = 0, getAudioClips = null, { exactMidi = false } = {}) {
+  _setProviders(getSchedule, getAudioClips, exactMidi) {
     this._exactMidi = exactMidi;
+    this._getSchedule = typeof getSchedule === 'function' ? getSchedule : () => [];
+    this._clipProvider = typeof getAudioClips === 'function' ? getAudioClips : null;
+  }
+
+  start(getSchedule, startStep = 0, getAudioClips = null, { exactMidi = false } = {}) {
     this.ensureCtx();
     this.stop();
     this.playing = true;
-    this._getSchedule = typeof getSchedule === 'function' ? getSchedule : () => [];
-    this._clipProvider = typeof getAudioClips === 'function' ? getAudioClips : null;
+    this._setProviders(getSchedule, getAudioClips, exactMidi);
     this._rescheduleFrom(startStep);
     this.timer = setInterval(() => this._pumpScheduler(), SCHEDULER_INTERVAL_MS);
+  }
+
+  // Move a running transport. The context, decoded buffers, strips and timer all stay warm:
+  // old voices fade out within 5 ms and the new position sounds 15 ms after the call.
+  // While stopped, a schedule starts playback and its absence only moves the position.
+  // Returns whether the transport is playing.
+  seekWarm(startStep, getSchedule, getAudioClips, { exactMidi = false } = {}) {
+    if (this.playing && this.ctx) {
+      this._setProviders(getSchedule, getAudioClips, exactMidi);
+      this._rescheduleFrom(startStep, SEEK_FADE_SEC);
+    } else if (typeof getSchedule === 'function') {
+      this.start(getSchedule, startStep, getAudioClips, { exactMidi });
+    } else {
+      this.step = Math.max(0, Math.min(this.totalSteps - 1, Math.floor(Number(startStep) || 0)));
+    }
+    return this.playing;
   }
 
   stop() {
@@ -1698,8 +2046,14 @@ export class DawAudioEngine {
     this._stopMidiNodes();
     for (const strip of this.trackStrips.values()) {
       if (!strip.ducking) continue;
-      strip.sidechainGain.gain.setTargetAtTime(1, this.ctx.currentTime, Math.max(0.001, strip.release));
+      const ramp = { from: this._duckGain(strip), target: 1, at: this.ctx.currentTime, tau: Math.max(0.001, strip.release) };
+      strip.sidechainGain.gain.setTargetAtTime(1, ramp.at, ramp.tau);
+      strip.duckRamp = ramp;
       strip.ducking = false;
+    }
+    if (this._duckTimer) {
+      clearInterval(this._duckTimer);
+      this._duckTimer = null;
     }
     if (this.timer) {
       clearInterval(this.timer);

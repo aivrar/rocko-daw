@@ -57,6 +57,12 @@ SYNTH_PRESETS = frozenset({
     "tape_stop_downer",
 })
 
+# Hits that play once. Wrapping their loud end onto their quiet start would add a blip.
+ONE_SHOT_PRESETS = frozenset({
+    "noise_riser", "sub_impact", "metallic_bell_hit", "reverse_cymbal_swell", "tape_stop_downer",
+})
+ONE_SHOT_ROLES = frozenset({"riser", "impact"})
+
 MAX_SAMPLE_BYTES = 96 * 1024 * 1024
 MAX_SAMPLE_FRAMES = 18_000_000  # 375 seconds at 48 kHz
 DEFAULT_SAMPLE_RATE = 44_100
@@ -425,12 +431,23 @@ def _apply_seamless_loop_wrap(
     if extra_tail_l and extra_tail_r:
         ov = min(xf, len(extra_tail_l), len(extra_tail_r))
         if ov >= 2:
+            # A periodic loop's tail repeats its head, and plain equal-power weights would
+            # lift such matching audio by 3 dB. Normalize by how alike the two really are.
+            cross = energy = 0.0
+            for head, tail in ((left, extra_tail_l), (right, extra_tail_r)):
+                for i in range(ov):
+                    cross += head[i] * tail[i]
+                    energy += 0.5 * (head[i] * head[i] + tail[i] * tail[i])
+            alike = max(0.0, min(1.0, cross / energy)) if energy > 1e-12 else 0.0
             for i in range(ov):
                 t = i / float(ov)
-                # Equal-power crossfade: at i=0, 100% extra_tail[0] (exact continuation of sample[n-1]!),
+                # At i=0, 100% extra_tail[0] (exact continuation of sample[n-1]!),
                 # transitioning smoothly to 100% head[ov] by i=ov.
                 w_head = math.sin(0.5 * math.pi * t)
                 w_tail = math.cos(0.5 * math.pi * t)
+                norm = 1.0 / math.sqrt(1.0 + 2.0 * alike * w_head * w_tail)
+                w_head *= norm
+                w_tail *= norm
                 out_l[i] = left[i] * w_head + extra_tail_l[i] * w_tail
                 out_r[i] = right[i] * w_head + extra_tail_r[i] * w_tail
             return out_l, out_r
@@ -449,6 +466,112 @@ def _apply_seamless_loop_wrap(
         out_l[j] = mid_l * (1.0 - w) + left[j] * w
         out_r[j] = mid_r * (1.0 - w) + right[j] * w
     return out_l, out_r
+
+
+def trim_silence_tail(
+    left: list[float], right: list[float], sr: int, *, floor_db: float = -60.0, hold_ms: float = 5.0,
+) -> tuple[list[float], list[float]]:
+    """Drop trailing frames below floor_db, keeping hold_ms after the last audible one."""
+    floor = 10.0 ** (floor_db / 20.0)
+    end = min(len(left), len(right))
+    while end and abs(left[end - 1]) < floor and abs(right[end - 1]) < floor:
+        end -= 1
+    if not end:
+        return left, right  # All silent. There is no musical tail to keep.
+    end = min(len(left), len(right), end + int(round(hold_ms * sr / 1000.0)))
+    return left[:end], right[:end]
+
+
+def _bar_frames(bars: float, bpm: float, sr: int) -> int:
+    return max(64, int(round(bars * 4.0 * (60.0 / bpm) * sr)))
+
+
+def _fade_out_start(left: list[float], right: list[float], sr: int, bpm: float) -> int:
+    """Return the frame where a song-ending fade or silent tail begins, else the length.
+
+    Each sixteenth is compared with the median level of the same step in the other bars,
+    so rests that belong to the groove are not mistaken for an ending. The clip must end
+    in near silence lasting a beat and 0.6 s, which leaves ordinary dropouts alone.
+    """
+    n = min(len(left), len(right))
+    step = 15.0 / bpm * sr
+    count = int(n / step)
+    if count < 48:  # Three bars are needed to know what each step normally sounds like.
+        return n
+    edges = [int(round(i * step)) for i in range(count)] + [n]
+    levels = []
+    for a, b in zip(edges, edges[1:]):
+        picks = range(a, b, max(1, (b - a) // 512))
+        power = sum(left[i] * left[i] + right[i] * right[i] for i in picks) / (2.0 * len(picks))
+        levels.append(10.0 * math.log10(power + 1e-12))
+    usual = []
+    for pos in range(16):
+        same_step = sorted(levels[pos::16])
+        usual.append(same_step[len(same_step) // 2])
+    rest = max(usual) - 50.0
+    start = count
+    for i in range(count - 1, max(-1, count - 65), -1):
+        if usual[i % 16] < rest:
+            continue  # Always silent on this step, so it says nothing about a fade.
+        # Require near silence at the very end, then follow the fade back to its onset.
+        if levels[i] > usual[i % 16] - (24.0 if start == count else 3.0):
+            break
+        start = i
+    return edges[start] if n - edges[start] >= max(4 * step, 0.6 * sr) else n
+
+
+def extract_clean_loop_window(
+    left: list[float], right: list[float], sr: int, bpm: float, *,
+    target_bars: float | None = None, overlap_frames: int = 0, clean_frames: int | None = None,
+) -> tuple[list[float], list[float], list[float], list[float]]:
+    """Cut a loop on a strong bar line, before any song-ending fade or silence.
+
+    Returns (left, right, tail_left, tail_right). The tail continues the audio beyond the
+    loop end, ready for the seam crossfade. With target_bars the window has exactly that
+    many bars: missing ones repeat the same phrase position instead of padding silence.
+    Without target_bars, audio that has no fade keeps its own length.
+    """
+    n = min(len(left), len(right))
+    clean = _fade_out_start(left, right, sr, bpm) if clean_frames is None else min(n, clean_frames)
+    bar = 240.0 / bpm * sr
+    bars = int((clean + 1) / bar)
+    if target_bars is not None:
+        want = _bar_frames(target_bars, bpm, sr)
+    elif clean == n or not bars:
+        want = n
+    else:
+        phrase = 4 if bars >= 4 else 2 if bars >= 2 else 1
+        want = _bar_frames(bars // phrase * phrase, bpm, sr)
+    need = want + overlap_frames
+    # Loops shorter than a bar repeat by beats. Anything much shorter is a single hit.
+    unit = bar if bars else bar / 4.0
+    units = int((clean + 1) / unit)
+    if clean >= want or not units or (not bars and clean < 0.75 * want):
+        end = min(clean, need)
+        return left[:min(want, end)], right[:min(want, end)], left[want:end], right[want:end]
+
+    # Audio taken whole bars earlier stays on the grid, so it can take over at the clean
+    # end of a short take. After a fade, start from the last bar line to be safe.
+    join = clean if clean == n else min(clean, int(round(units * unit)))
+    span = next(k for k in (8, 4, 2, 1) if k <= units) * unit
+    source = max(0, join - int(round(span)))
+    fade = int(0.01 * sr)
+    segment = _apply_seamless_loop_wrap(left[source:join], right[source:join], fade,
+                                        extra_tail_l=left[join:join + fade], extra_tail_r=right[join:join + fade])
+    middle = (join - source) // 2
+    filled = []
+    for samples, seg in zip((left, right), segment):
+        out = samples[:source + middle] + seg[middle:]
+        cycle = 0
+        while len(out) < need:
+            # Place every repeat from the exact span so long fills never drift.
+            cycle += 1
+            end = min(need, join + int(round(cycle * span)))
+            out.extend(seg[:end - len(out)])
+            out.extend(out[-1:] * (end - len(out)))
+        filled.append(out)
+    out_l, out_r = filled
+    return out_l[:want], out_r[:want], out_l[want:], out_r[want:]
 
 
 def _polyblep(phase: float, dt: float) -> float:
@@ -680,12 +803,11 @@ def _synth_techno_loop(
         right = _apply_biquad(right, "lowpass", 4600.0, 0.8, sr)
 
     elif preset == "phrygian_stab":
-        # Authentic Basic Channel / Berlin dub-techno minor-9th chord stab (0, 3, 7, 10, 14)
+        # Authentic Berlin dub-techno chord stab honoring requested scale (major 9th vs minor 9th)
         # with snappy per-stab resonant lowpass envelope + darkening stereo ping-pong tape delay!
         step_sec = beat_sec / 4.0
         stab_steps = (3, 19)  # Sparse hypnotic syncopation across 2 bars
-        # Warm dark minor-9th voicing (NO harsh minor-2nd cluster!)
-        chord_semis = (0, 3, 7, 10, 14)
+        chord_semis = (0, 4, 7, 11, 14) if (4 in scale_ivs and 3 not in scale_ivs) else (0, 3, 7, 10, 14)
         chord_ratios = [2.0 ** (st / 12.0) for st in chord_semis]
         num_steps = int(math.ceil(total_beats * 4.0))
         for s in range(num_steps):
@@ -1049,8 +1171,9 @@ def _synth_techno_loop(
         right = _apply_biquad(right, "lowpass", 150.0, 0.707, sr)
 
     elif preset == "shimmer_pad":
-        # Wide lush minor-9th atmospheric shimmer pad (HP > 240 Hz, ZERO low hum!)
-        chord_ratios = (1.0, 2.0 ** (3 / 12.0), 2.0 ** (7 / 12.0), 2.0 ** (10 / 12.0), 2.0 ** (14 / 12.0))
+        # Wide lush 9th atmospheric shimmer pad honoring scale quality (HP > 240 Hz, ZERO low hum!)
+        chord_semis = (0, 4, 7, 11, 14) if (4 in scale_ivs and 3 not in scale_ivs) else (0, 3, 7, 10, 14)
+        chord_ratios = tuple(2.0 ** (st / 12.0) for st in chord_semis)
         dur_s = max(1.0, total_beats * beat_sec)
         for i in frame_indices(n):
             t = i / float(sr)
@@ -1220,10 +1343,23 @@ def prepare_sample(
             raise SamplePrepError("sample.bad_field", "target_bars must be between 0.25 and 64")
         target_bars = float(raw_bars)
 
-    loop_ms = args.get("seamless_loop_ms", 0.0)
+    loop_ms = args.get("seamless_loop_ms", args.get("loop_crossfade_ms", 0.0))
     if isinstance(loop_ms, bool) or not isinstance(loop_ms, (int, float)) or not (0.0 <= float(loop_ms) <= 500.0):
         raise SamplePrepError("sample.bad_field", "seamless_loop_ms must be between 0 and 500")
     loop_ms_f = float(loop_ms)
+
+    edge_ms = {}
+    for fname in ("fade_in_ms", "fade_out_ms"):
+        fval = args.get(fname, 0.0)
+        if isinstance(fval, bool) or not isinstance(fval, (int, float)) or not (0.0 <= float(fval) <= 5000.0):
+            raise SamplePrepError("sample.bad_field", f"{fname} must be between 0 and 5000")
+        edge_ms[fname] = float(fval)
+    # Unset follows the loop: true trims always, false keeps the source tail.
+    trim_silence = args.get("trim_silence")
+    if trim_silence is not None and not isinstance(trim_silence, bool):
+        raise SamplePrepError("sample.bad_field", "trim_silence must be boolean")
+    if synth_preset in ONE_SHOT_PRESETS or (role in ONE_SHOT_ROLES and any(edge_ms.values())):
+        loop_ms_f = 0.0  # A one-shot has no seam to wrap. Its edge fades apply instead.
 
     dsp_applied: list[str] = []
     extra_tail_l: list[float] | None = None
@@ -1314,9 +1450,30 @@ def prepare_sample(
         raise SamplePrepError("sample.bad_field", "pitch_semitones must be between -24 and 24")
     if abs(float(pitch_st)) > 1e-4:
         ratio = 2.0 ** (float(pitch_st) / 12.0)
-        left = _resample_linear(left, ratio, src_sr=sr)
-        right = _resample_linear(right, ratio, src_sr=sr)
+        if extra_tail_l and extra_tail_r:
+            n_main_res = max(1, int(round(len(left) / ratio)))
+            comb_l = _resample_linear(left + extra_tail_l, ratio, src_sr=sr)
+            comb_r = _resample_linear(right + extra_tail_r, ratio, src_sr=sr)
+            left, extra_tail_l = comb_l[:n_main_res], comb_l[n_main_res:]
+            right, extra_tail_r = comb_r[:n_main_res], comb_r[n_main_res:]
+        else:
+            left = _resample_linear(left, ratio, src_sr=sr)
+            right = _resample_linear(right, ratio, src_sr=sr)
         dsp_applied.append(f"pitch:{float(pitch_st):+.2f}st")
+
+    # Cut song-ending fades and silence, which would otherwise dip on every loop pass
+    if synth_preset is None and trim_silence is not False and (trim_silence or loop_ms_f > 0.0):
+        before = len(left)
+        if trim_silence:
+            left, right = trim_silence_tail(left, right, sr)
+        clean = len(left)
+        if loop_ms_f > 0.0:
+            clean = _fade_out_start(left, right, sr, bpm)
+            left, right, extra_tail_l, extra_tail_r = extract_clean_loop_window(
+                left, right, sr, bpm, target_bars=target_bars, clean_frames=clean,
+                overlap_frames=int(round(loop_ms_f / 1000.0 * sr)))
+        if clean < before:
+            dsp_applied.append("trim_silence")
 
     # 3. Optional reverse
     reverse = args.get("reverse", False)
@@ -1325,11 +1482,12 @@ def prepare_sample(
     if reverse:
         left.reverse()
         right.reverse()
+        extra_tail_l = extra_tail_r = None  # Audio after the end no longer follows the loop.
         dsp_applied.append("reverse")
 
     # 4. Exact bar alignment (reject exceeding MAX_SAMPLE_FRAMES; preserve tail overflow for seamless loop wrap!)
     if target_bars is not None:
-        exact_frames = max(64, int(round(target_bars * 4.0 * (60.0 / bpm) * sr)))
+        exact_frames = _bar_frames(target_bars, bpm, sr)
         if exact_frames > MAX_SAMPLE_FRAMES:
             raise SamplePrepError("sample.too_long", f"Requested {target_bars} bars at {bpm} BPM exceeds {MAX_SAMPLE_FRAMES} frame limit")
         if len(left) > exact_frames:
@@ -1383,13 +1541,14 @@ def prepare_sample(
         )
         dsp_applied.append(f"loop_xfade:{loop_ms_f:.1f}ms")
 
-    # 7. Optional fade_in_ms / fade_out_ms
-    for fname, is_in in (("fade_in_ms", True), ("fade_out_ms", False)):
-        fval = args.get(fname, 0.0)
-        if isinstance(fval, bool) or not isinstance(fval, (int, float)) or not (0.0 <= float(fval) <= 5000.0):
-            raise SamplePrepError("sample.bad_field", f"{fname} must be between 0 and 5000")
-        if float(fval) > 0.0:
-            ff = min(len(left), int(round((float(fval) / 1000.0) * sr)))
+    # 7. Optional fade_in_ms / fade_out_ms. Fading a wrapped loop would cut a hole in its seam.
+    if loop_ms_f > 0.0 and any(edge_ms.values()):
+        dsp_applied.append("edge_fades:skipped_for_loop")
+        edge_ms = {}
+    for fname, fval in edge_ms.items():
+        is_in = fname == "fade_in_ms"
+        if fval > 0.0:
+            ff = min(len(left), int(round((fval / 1000.0) * sr)))
             if ff > 1:
                 for i in range(ff):
                     w = i / float(ff - 1)
@@ -1400,7 +1559,7 @@ def prepare_sample(
                         idx = len(left) - ff + i
                         left[idx] *= (1.0 - w)
                         right[idx] *= (1.0 - w)
-                dsp_applied.append(f"{fname}:{float(fval):.1f}")
+                dsp_applied.append(f"{fname}:{fval:.1f}")
 
     # 8. Optional peak normalization (dBFS)
     norm_db = args.get("normalize_peak_db")

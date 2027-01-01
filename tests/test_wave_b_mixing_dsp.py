@@ -172,9 +172,9 @@ class MixingTests(unittest.TestCase):
                     self.assertAlmostEqual(rms(left[i * 2400:(i + 1) * 2400]), 0.1414, delta=0.002)
         self.proj["clips"][0]["fade_in_ticks"] = 480
         self.proj["clips"][1]["fade_out_ticks"] = 480
-        # The user's linear fades replace the automatic equal-power pair.
+        # Linear edge fades must not turn the equal-power overlap into a 3 dB dip.
         left, _ = self.mix()
-        self.assertAlmostEqual(rms(left[34800:37200]), 0.1, delta=0.002)
+        self.assertAlmostEqual(rms(left[34800:37200]), 0.1414, delta=0.002)
 
     def test_multiple_contained_takes_fade_out_and_back(self):
         self.source("bed", [8192] * SR)

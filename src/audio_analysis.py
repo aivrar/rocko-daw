@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import math
+import inspect
 import os
 from pathlib import Path
 import re
@@ -208,7 +209,7 @@ def _spectrum(left, right, rate):
         a, b = left[start:start + length], right[start:start + length]
         channel = max((a, b), key=lambda x: math.sumprod(x, x))
         crosses += sum((x < 0) != (y < 0) for x, y in zip(channel, channel[1:]))
-        for i, freq in enumerate((140, 500, 3500)):
+        for i, freq in enumerate((145, 400, 3500)):
             band = sample_prep._apply_biquad(channel, "lowpass", freq, math.sqrt(0.5), rate)
             powers[i] += math.sumprod(band, band)
         powers[3] += math.sumprod(channel, channel)
@@ -245,6 +246,8 @@ def _role(bands, crossings, rate, crest, chroma, energy):
 def _local_clap(app_dir):
     """Accept an explicit local model, app weights or a cached HF snapshot."""
     roots = [app_dir / "data" / folder / "clap" for folder in ("models", "runtime")]
+    roots.extend((backends.resolve_state_root(app_dir) / "models/clap",
+                  Path("/var/lib/agent-rocko/models/clap")))
     configured = os.getenv("ROCKO_CLAP_MODEL")
     if configured:
         roots.insert(0, Path(configured))
@@ -266,6 +269,46 @@ def _local_clap(app_dir):
     return None
 
 
+def _env_has_clap_deps(environment: Path) -> bool:
+    """Fast filesystem check for numpy/torch in candidate venv before selecting it over a working ML env."""
+    for pattern in ("lib/python*/site-packages", "Lib/site-packages"):
+        for sp_dir in environment.glob(pattern):
+            if (sp_dir / "torch").exists() and (
+                (sp_dir / "transformers").exists() or (sp_dir / "laion_clap").exists()
+            ):
+                return True
+    return False
+
+
+def _find_ml_python(app_dir):
+    runtime = Path(app_dir) / "data/runtime"
+    environments = [runtime / "clap/venv", runtime / "venv"]
+    shared_envs: list[Path] = []
+    for state in dict.fromkeys((backends.resolve_state_root(app_dir), Path("/var/lib/agent-rocko"))):
+        root = state / "components/runtime/.python-env"
+        if backends.is_c_drive_path(root):
+            continue
+        receipt = backends._read_json_receipt(root / "selected.json") or {}
+        name = receipt.get("environment")
+        if isinstance(name, str) and re.fullmatch(r"[\w.-]+", name) and name not in (".", ".."):
+            shared_envs.append(root / name)
+    candidates: list[tuple[Path, str, bool]] = []
+    for environment in [*environments, *shared_envs]:
+        for relative in ("bin/python", "Scripts/python.exe"):
+            candidate = environment / relative
+            if not backends.is_c_drive_path(candidate) and candidate.is_file():
+                is_dedicated_or_shared = (environment == runtime / "clap/venv") or (environment in shared_envs)
+                has_deps = is_dedicated_or_shared or _env_has_clap_deps(environment)
+                candidates.append((environment, str(candidate), has_deps))
+                break
+    for _, exe, has_deps in candidates:
+        if has_deps:
+            return exe
+    if candidates:
+        return candidates[0][1]
+    return sys.executable if not backends.is_c_drive_path(sys.executable) else None
+
+
 def _clap_inference(path, prompt, checkpoint):
     """Only executed in the offline child, never import ML packages in the host."""
     # LAION also loads a tokenizer. Fail closed even if an optional package
@@ -282,25 +325,34 @@ def _clap_inference(path, prompt, checkpoint):
     mono = (np.asarray(left) + np.asarray(right)) * 0.5
     audio = np.interp(np.arange(round(len(mono) * 48000 / rate)) * rate / 48000,
                       np.arange(len(mono)), mono).astype(np.float32)
-    with torch.inference_mode():
+    def infer(device):
         if checkpoint.is_dir():
             from transformers import ClapModel, ClapProcessor
 
             processor = ClapProcessor.from_pretrained(checkpoint, local_files_only=True)
-            model = ClapModel.from_pretrained(checkpoint, local_files_only=True).eval()
-            inputs = processor(text=[prompt], audio=audio, sampling_rate=48000,
-                               return_tensors="pt", padding=True, truncation=True)
-            result = model(**inputs)
+            model = ClapModel.from_pretrained(checkpoint, local_files_only=True).to(device).eval()
+            audio_arg = "audios" if "audios" in inspect.signature(processor.__call__).parameters else "audio"
+            inputs = processor(text=[prompt], **{audio_arg: audio}, sampling_rate=48000,
+                               return_tensors="pt", padding=True)
+            result = model(**{key: value.to(device) for key, value in inputs.items()})
             a, b = result.audio_embeds, result.text_embeds
         else:
             import laion_clap
 
-            model = laion_clap.CLAP_Module(enable_fusion="fusion" in checkpoint.name, device="cpu")
+            model = laion_clap.CLAP_Module(enable_fusion="fusion" in checkpoint.name, device=device)
             model.load_ckpt(ckpt=str(checkpoint))
             model.eval()
             a = model.get_audio_embedding_from_data(x=torch.from_numpy(audio[None, :]), use_tensor=True)
             b = model.get_text_embedding([prompt], use_tensor=True)
         return torch.nn.functional.cosine_similarity(a, b).item()
+
+    with torch.inference_mode():
+        if torch.cuda.is_available():
+            try:
+                return infer("cuda")
+            except RuntimeError:
+                torch.cuda.empty_cache()
+        return infer("cpu")
 
 
 def score_with_clap(wav_path, prompt, app_dir, *, deadline=None):
@@ -312,7 +364,8 @@ def score_with_clap(wav_path, prompt, app_dir, *, deadline=None):
         if backends.is_c_drive_path(app) or backends.is_c_drive_path(wav_path):
             return None
         checkpoint = _local_clap(app)
-        if not checkpoint:
+        python = _find_ml_python(app)
+        if not checkpoint or not python:
             return None
         env, tmp = backends.runtime_tmp_env(app)
         env.update(HF_HUB_OFFLINE="1", TRANSFORMERS_OFFLINE="1", HF_HUB_DISABLE_TELEMETRY="1",
@@ -322,7 +375,7 @@ def score_with_clap(wav_path, prompt, app_dir, *, deadline=None):
         if timeout <= 0:
             return None
         proc = subprocess.run(
-            [sys.executable, str(Path(__file__).resolve()), str(Path(wav_path).resolve()), str(checkpoint)],
+            [python, str(Path(__file__).resolve()), str(Path(wav_path).resolve()), str(checkpoint)],
             cwd=tmp, env=env, timeout=timeout, input=prompt, encoding="utf-8", capture_output=True, check=True,
         )
         similarity = float(proc.stdout.strip().splitlines()[-1])
@@ -344,7 +397,7 @@ def _parse_key(value):
     return _NOTES[pos], mode
 
 
-def score_candidate(analysis, target_bpm=None, target_key=None, clap_score=None) -> dict:
+def score_candidate(analysis, target_bpm=None, target_key=None, clap_score=None, *, context=None) -> dict:
     """Return additive point contributions. CLAP reserves 15% when available."""
     notes = []
     loudness = float(analysis.get("integrated_lufs", analysis.get("lufs", -20)))
@@ -379,18 +432,40 @@ def score_candidate(analysis, target_bpm=None, target_key=None, clap_score=None)
     if semantic:
         points = {key: value * 0.85 for key, value in points.items()}
     points["semantic"] = 15 * _unit(clap_score) if semantic else 0.0
+    if context is not None:
+        role = context.get("role") or analysis.get("predicted_role")
+        melodic = {"synth", "lead", "arp", "chord", "chords", "pad", "melodic", "motif"}
+        bands = analysis.get("band_energies") or {}
+        penalty = 0
+        if (role in melodic | {"hat", "hats", "perc", "percussion"}
+                and context.get("avoid_sub_mud", True) and bands.get("sub", 0) > .35):
+            penalty += 22
+            notes.append("Low-end clash (<145 Hz) for non-bass role")
+        if (analysis.get("rms_dbfs", 0) < -34 or
+                (role in {"synth", "lead", "arp"} and bands and bands.get("mid", 0) + bands.get("high", 0) < .08)):
+            penalty += 30
+            notes.append("Weak/bleed melodic energy")
+        if context.get("density") == "minimal":
+            existing = set(context.get("existing_roles") or ())
+            busy = (analysis.get("transient_density", 0) > (.65 if role in melodic else .9) or analysis.get("harmonic_clash", 0) > .5
+                    or (role in melodic and target and harmony < .5)
+                    or analysis.get("predicted_role") in ("full_mix", "drums") and role in melodic)
+            if busy or (role in melodic and existing & melodic) or (role == "full_mix" and existing):
+                penalty += 20
+                notes.append("Minimal voice-budget clash")
+        points["compatibility"] = -min(float(penalty),sum(points.values()))
     if analysis.get("is_silent") or analysis.get("rms_dbfs", 0) <= -100:
         points = dict.fromkeys(points, 0.0)
-        notes = ["Silent take"]
+        notes = ["Silent take"] if context is None else ["Silent take", *notes]
     breakdown = {key: round(value, 2) for key, value in points.items()}
-    return {"score": min(100.0, round(sum(breakdown.values()), 2)),
+    return {"score": max(0.0, min(100.0, round(sum(breakdown.values()), 2))),
             "scoring_mode": "clap+musical" if semantic else "musical_dsp",
             "breakdown": breakdown, "notes": notes}
 
 
 def analyze_audio_file(wav_path: Path, prompt: str = "", target_bpm: float | None = None,
                        target_key: str | None = None, app_dir: Path | None = None, *,
-                       read_only: bool = False, deadline: float | None = None) -> dict:
+                       read_only: bool = False, deadline: float | None = None, context=None) -> dict:
     """Analyze at most a minute. Duration and bar count describe the whole take."""
     path = Path(wav_path)
     if backends.is_c_drive_path(path):
@@ -427,7 +502,15 @@ def analyze_audio_file(wav_path: Path, prompt: str = "", target_bpm: float | Non
         "zero_crossing_density": round(zcr, 6), "predicted_role": role, "brightness": brightness,
         "loop_seam_score": round(seam, 4), "clap_score": clap,
     }
-    result.update(score_candidate(result, target_bpm, target_key, clap))
+    if context is not None:
+        # Count pronounced attacks per beat, ignoring adjacent bins of one onset.
+        rises = [max(0.0, level-before) for before,level in zip(energy,energy[1:])]
+        threshold = max(rises,default=0) * .22
+        onsets = sum(value > threshold and value >= before and value > after
+                     for before,value,after in zip([0.0]+rises,rises,rises[1:]+[0.0]))
+        beats = max(1.0, len(energy)/100 * (target_bpm or bpm or 120)/60)
+        result["transient_density"] = _unit(onsets/(beats*4))
+    result.update(score_candidate(result, target_bpm, target_key, clap, context=context))
     return result
 
 

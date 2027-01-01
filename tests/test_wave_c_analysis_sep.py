@@ -375,12 +375,12 @@ class SeparationTests(Sandbox):
         for stem in result["stems"]:
             self.assertEqual(clips[stem["clip_id"]]["start_tick"], 0)
 
-    def test_auto_prefers_roformer_and_recovers_from_failed_cli(self):
+    def test_auto_prefers_htdemucs_and_recovers_from_failed_cli(self):
         self.which.side_effect = lambda exe: str(self.app / exe)
         with patch.object(subprocess, "run", side_effect=self.fake_engine):
             result = self.split("auto")
-        self.assertEqual(result["separator_used"], "premium_roformer")
-        self.assertEqual([s["stem"] for s in result["stems"]], ["vocals", "instrumental"])
+        self.assertEqual(result["separator_used"], "studio_htdemucs")
+        self.assertEqual([s["stem"] for s in result["stems"]], ["vocals", "drums", "bass", "other"])
         with patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 1, stderr="failed")):
             with self.assertRaises(separation.SeparationError):
                 self.split("premium_roformer")

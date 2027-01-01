@@ -6,6 +6,7 @@ from copy import deepcopy
 import hashlib
 import json
 from pathlib import Path
+import re
 import sqlite3
 import time
 import uuid
@@ -43,7 +44,13 @@ PARTS = (
 PART_ROLES = {"Kick": "kick", "Tops": "hats", "Bass": "bass", "Motif": "synth",
               "Texture": "pad", "Lift": "riser", "Accent": "impact"}
 PRESET_ROLES = {"industrial_perc": "perc", "sub_rumble": "rumble", "vinyl_foley_air": "fx",
-                "phrygian_stab": "chord", "tape_stop_downer": "fx", "metallic_bell_hit": "fx"}
+                "phrygian_stab": "chord", "tape_stop_downer": "fx", "metallic_bell_hit": "fx",
+                "techno_kick_4x4":"kick", "minimal_hats":"hats", "acid_ostinato":"synth",
+                "dark_drone":"pad", "noise_riser":"riser", "sub_impact":"impact", "trap_808_sub":"bass",
+                "breakbeat_kit":"perc", "house_clap_shaker":"hats", "reese_bass":"bass", "fm_pluck_arp":"synth",
+                "deep_sub_pulse":"bass", "shimmer_pad":"pad", "reverse_cymbal_swell":"riser"}
+FOREGROUND_ROLES = frozenset({"synth", "lead", "arp", "chord", "chords", "pad", "motif", "melodic"})
+LOW_ROLES = frozenset({"bass", "rumble", "sub"})
 
 
 def _template(bpm, root, scale, progression, *presets):
@@ -119,24 +126,146 @@ def _settings(args, proj, *, takes=False):
             "bars": bars}
 
 
+def _interpret_brief(prompt, style, root, scale):
+    words = set(re.findall(r"[a-z]+", prompt.lower()))
+    sparse = words & {"minimal", "hypnotic", "sparse", "strip", "clean", "warehouse", "berlin", "driving"} or "less chaos" in prompt.lower()
+    rich = words & {"rich", "lush", "melodic", "layered", "orchestral", "dense", "euphoric"}
+    dark = words & {"dark", "darker", "brooding", "industrial", "warehouse", "sub", "deep", "hypnotic", "ominous"}
+    bright = words & {"bright", "euphoric", "uplifting", "sunny", "shimmer"}
+    driving = words & {"driving", "drive", "intense", "relentless", "pounding", "club", "hypnotic"}
+    defaults_minimal = style in {"dark_minimal_techno", "hypnotic_techno", "industrial_techno"}
+    density = "minimal" if sparse else "dense" if rich else "minimal" if defaults_minimal else "balanced"
+    darkness = .9 if dark else .18 if bright else .8 if defaults_minimal else .5
+    drive = .92 if driving else .78 if defaults_minimal and not bright else .55
+    mode = "pedal" if density == "minimal" or dark else "progressive" if density == "dense" else "modal"
+    return {"density": density, "darkness": darkness, "drive": drive, "harmonic_mode": mode,
+            "max_foreground_melodies": {"minimal": 1, "balanced": 2, "dense": 3}[density],
+            "kick_entry_bar": 5 if drive >= .75 else 1, "root": root, "scale": scale,
+            "avoid": ["competing_melodies", "euphoric_chords", "midrange_mud"] if mode == "pedal" else ["midrange_mud"]}
+
+
+def _brief(args, style, root, scale):
+    brief = _interpret_brief(args.get("prompt", ""), style, root, scale)
+    limit = _integer(args, "max_foreground_melodies", brief["max_foreground_melodies"], 1, 3)
+    brief["max_foreground_melodies"] = min(limit, brief["max_foreground_melodies"])
+    return brief
+
+
+def _provenance(prompt, brief, revisions=()):
+    history = [dict(entry,prompt=str(entry.get("prompt", ""))[:80]) for entry in list(revisions)[-12:]]
+    return {"generator": "rocko_native", "brief": prompt,
+            "voice_budget": brief["max_foreground_melodies"],
+            "decisions": [f"{brief['density']} density", f"{brief['harmonic_mode']} harmony",
+                          "Kick-locked low end", "Boundary-only transitions"], "revisions": history}
+
+
+def _part(id_, name, preset, role, gain, mask, rack, template):
+    part = deepcopy(template)
+    part.update(id=id_, name=f"{name} - {preset.replace('_', ' ').title()}", preset=preset, role=role,
+                gain=gain, section_mask=list(mask), fx_chain=fx.normalize(rack))
+    return part
+
+
+def _session_parts(spec, brief):
+    tracks = spec["tracks"]
+    for item, part in zip(tracks, PARTS):
+        item["section_mask"] = list(part[-1])
+        if item["role"] == "kick":
+            item["section_mask"] = sorted({0,*item["section_mask"]})
+        rack = {"highpass": {"frequency": 150}, "eq3": {"mid_gain": -1.5},
+                "compressor": {"threshold": -15, "ratio": 2.5}, "saturator": {"wet": .2}}
+        item["fx_chain"] = fx.normalize([dict(e, params=rack[e["type"]]) for e in item["fx_chain"]])
+    if brief["density"] == "minimal":
+        kick, tops, bass, motif, texture, lift, accent = tracks
+        tracks = [
+            _part("kick", "Kick", "techno_kick_4x4", "kick", 1.45, (0,1,2,4,5),
+                  [{"type":"eq3", "params":{"mid_gain":-2}}, {"type":"saturator", "params":{"wet":.18}},
+                   {"type":"compressor", "params":{"threshold":-14,"ratio":3.5,"attack":.004,"release":.09}}], kick),
+            _part("tops", "Tops", "minimal_hats", "hats", .88, (0,1,2,4,5),
+                  [{"type":"highpass", "params":{"frequency":420}}], tops),
+            _part("bass", "Bass", "sub_rumble", "rumble", 1.25, (0,1,2,4,5),
+                  [{"type":"saturator", "params":{"wet":.22}}, {"type":"compressor", "params":{"threshold":-22,"ratio":5.5,"attack":.003,"release":.12}}], bass),
+            _part("motif", "Motif", "acid_ostinato", "synth", 1.05, (1,2,3,4,5),
+                  [{"type":"highpass", "params":{"frequency":200}}, {"type":"eq3", "params":{"mid_gain":-1.5,"mid_freq":320}}], motif),
+            _part("texture", "Texture", "dark_drone", "fx", .29, (0,2,3,4,5),
+                  [{"type":"highpass", "params":{"frequency":240}}, {"type":"eq3", "params":{"mid_gain":-3,"mid_freq":380}}], texture),
+            _part("lift", "Lift", "noise_riser", "riser", .68, (3,), [{"type":"highpass", "params":{"frequency":320}}], lift),
+            _part("accent", "Accent", "sub_impact", "impact", .88, (4,), [{"type":"highpass", "params":{"frequency":130}}], accent),
+            _part("perc", "Perc", "industrial_perc", "perc", .85, (2,4), [{"type":"highpass", "params":{"frequency":260}}], tops),
+        ]
+        for item in tracks:
+            item["sends"] = [dict(send, level=round(send["level"] * .65, 3)) for send in item["sends"]]
+    elif brief["density"] == "dense":
+        tracks[0]["section_mask"] = [0,1,2,4,5]
+        tracks[1] = _part("tops", "Tops", "house_clap_shaker", "hats", .52, (0,1,2,4,5), tracks[1]["fx_chain"], tracks[1])
+        tracks[2] = _part("bass", "Bass", "deep_sub_pulse", "bass", .62, (0,1,2,4,5), tracks[2]["fx_chain"], tracks[2])
+        tracks[3] = _part("motif", "Motif", "fm_pluck_arp", "synth", .53, (0,1,2,3,4,5), tracks[3]["fx_chain"], tracks[3])
+        tracks[4] = _part("texture", "Texture", "shimmer_pad", "pad", .45, (0,1,2,3,4,5), tracks[4]["fx_chain"], tracks[4])
+        tracks.append(_part("chords", "Chords", "phrygian_stab", "chord", .38, (2,3,4),
+                            [{"type":"highpass", "params":{"frequency":170}}, {"type":"eq3"}], tracks[3]))
+    foreground = [item for item in tracks if item["role"] in FOREGROUND_ROLES]
+    excluded = {item["id"] for item in foreground[brief["max_foreground_melodies"]:]}
+    return [item for item in tracks if item["id"] not in excluded]
+
+
 def build_session_plan(app_dir: Path, proj: dict, args: dict) -> dict:
     plan = _settings(args, proj)
     spec = deepcopy(STYLE_TEMPLATES[plan["style"]])
     bars = plan["bars"]
-    chords = theory.generate_progression({
-        "root": plan["root"], "scale": plan["scale"], "preset": spec["progression"],
-    })["chords"]
+    brief = _brief(args, plan["style"], plan["root"], plan["scale"])
+    minimal = brief["density"] == "minimal"
+    chord_args = {"root": plan["root"], "scale": plan["scale"], "preset": spec["progression"]}
+    if brief["harmonic_mode"] == "pedal":
+        chord_args["numerals"] = ["i" if theory.SCALES[plan["scale"]][2] == 3 else "I"]
+    elif brief["harmonic_mode"] == "progressive":
+        chord_args["numerals"] = ["I", "vi", "IV", "V"] if theory.SCALES[plan["scale"]][2] == 4 else ["i", "VI", "III", "VII"]
+    chords = theory.generate_progression(chord_args)["chords"]
+    parts = _session_parts(spec, brief)
+    if minimal:
+        breakdown = min(8, max(4, bars // 8))
+        peak = bars - max(8, bars // 8)
+        boundaries = (0, bars // 8, bars // 4, peak - breakdown, peak, bars - max(2, bars // 16))
+    else:
+        boundaries = tuple(bars * part // 8 for part in (0,1,2,4,5,7))
+    if len(set(boundaries)) != 6 or tuple(sorted(boundaries)) != boundaries:
+        boundaries = tuple(bars * part // 8 for part in (0,1,2,4,5,7))
+    ticks = [bar * BAR for bar in (*boundaries, bars)]
+    planned_clips = []
+    for item in parts:
+        for section in item["section_mask"]:
+            start, end = ticks[section:section + 2]
+            if item["id"] == "kick" or minimal and item["id"] == "bass":
+                start = max(start, (brief["kick_entry_bar"] - 1) * BAR)
+            if item["id"] == "lift":
+                start = max(start, end - BAR)
+            if item["id"] == "accent":
+                end = min(end, start + BAR)
+            if end > start:
+                planned_clips.append({"track_id": item["id"], "start_tick": start, "length_ticks": end-start,
+                                      "section": section})
+    lanes = []
+    for key, param, values in (
+        ("texture", "lowpass_hz", (950, 1400, 1950, 2600, 2400, 1300, 750) if minimal else (1800, 3600, 11500, 2200, 17000, 7600, 800)),
+        ("motif", "lowpass_hz", (950, 1450, 2200, 1900, 3600, 2800, 950) if minimal else (1800, 4200, 9000, 3500, 15000, 8000, 1200)),
+        ("motif", "gain_db", (-4, -1.5, 0, -2, 1.5, 0, -5) if minimal else (-10, -6, -2, -10, 0, -3, -12)),
+        ("tops", "lowpass_hz", (7500, 9500, 12500, 6500, 14500, 10500, 5500) if minimal else (9000, 13000, 16000, 9000, 19000, 15000, 7000)),
+        ("bass", "sidechain_depth", (.72,.72,.78,0,.82,.75,.75) if minimal else (.3,.3,.6,.2,.65,.4,.2)),
+    ):
+        if key in {item["id"] for item in parts}:
+            lanes.append(automation.normalize_lane({"track_id":key, "param":param, "generated":True,
+                "points":[{"tick":tick,"value":value,"curve":"step" if param == "sidechain_depth" else "linear"} for tick,value in zip(ticks,values)]}))
     tracks = proj.get("tracks", [])
     counts = [len(proj.get(key, [])) for key in ("clips", "audio_refs", "markers")]
     plan.update(
         project_id=proj["id"], revision=proj["revision"],
-        buses=spec["buses"], aux_returns=spec["aux_returns"], tracks=spec["tracks"],
-        markers=[{"tick": (bars * part // 8) * BAR, "name": name, "kind": "section"}
-                 for part, name in zip((0, 1, 2, 4, 5, 7), spec["sections"])],
-        chords=[{"tick": bar * BAR, "name": chords[i % len(chords)]["label"], "kind": "chord"}
-                for i, bar in enumerate(range(0, bars, 2))],
+        buses=spec["buses"], aux_returns=spec["aux_returns"], tracks=parts,
+        markers=[{"tick": tick, "name": name, "kind": "section"} for tick, name in zip(ticks, spec["sections"])],
+        chords=[{"tick": bar * BAR, "name": chords[(sum(b <= bar for b in boundaries)-1) % len(chords)]["label"], "kind": "chord"}
+                for bar in range(0, bars, 2)],
+        musical_brief=brief, provenance=_provenance(args.get("prompt", ""), brief),
+        clips=planned_clips, automation=lanes,
         preserved_tracks=[],
-        summary=(f"Add 7 parts, 4 groups and 2 returns over {bars} bars at {plan['bpm']} BPM. "
+        summary=(f"Add {len(parts)} parts, 4 groups and 2 returns over {bars} bars at {plan['bpm']} BPM. "
                  f"Keep all {len(tracks)} tracks, {counts[0]} clips, {counts[1]} sources and {counts[2]} markers."),
     )
     remaining = 29800 - main._json_size(plan)
@@ -176,8 +305,9 @@ class _Renders:
         if preset:
             render = sp.prepare_sample
             render_kwargs = {"deadline": self.deadline} if self.deadline is not None else {}
-            options.update(synth_preset=preset, target_bars=bars, root=self.settings["root"],
-                           scale=self.settings["scale"], seamless_loop_ms=6, fade_in_ms=1, fade_out_ms=3)
+            options = {"root": self.settings["root"], "scale": self.settings["scale"],
+                       "seamless_loop_ms": 40, "loop_crossfade_ms": 40, "fade_in_ms": 0, "fade_out_ms": 0, **options,
+                       "synth_preset": preset, "target_bars": bars}
             if variation:
                 # Gentle tuning and brightness differences even on deterministic oscillators.
                 options.update(pitch_semitones=((seed % 7) - 3) * .018, lowpass_hz=11500 + (seed * 997 % 8200))
@@ -192,7 +322,7 @@ class _Renders:
         ref.update(id=_id("aref"), seed=seed)
         if preset:
             self.files.add(path)
-            ref.update(root=self.settings["root"], scale=self.settings["scale"])
+            ref.update(root=options["root"], scale=options["scale"])
         return ref
 
 
@@ -231,6 +361,9 @@ def _produce(folder, con, proj, args, builder):
                     for row in rows:
                         if section == "tracks":
                             main._validate_track_record(row)
+                        if section == "meta":
+                            main._put_record(con, pid, section, row)
+                            continue
                         con.execute("INSERT INTO daw_records (project_id, section, id, record_json) VALUES (?,?,?,?)",
                                     (pid, section, row["id"], main._record_json(row)))
                 main._validate_integrity(con, pid)
@@ -269,65 +402,371 @@ def _session(batch, proj, args):
     groups = plan["buses"] + plan["aux_returns"]
     ids = {item["id"]: _id("t") for item in groups + plan["tracks"]}
     tracks, clips, refs, lanes = [], [], [], []
+    bus_tracks = []
     order = len(proj["tracks"])
-    for item in groups:
-        key = item["id"]
-        aux = key not in GROUPS
-        track = _track(ids[key], item["name"], "#64748b" if not aux else "#0d9488",
-                       order + len(tracks), "aux" if aux else "bus", 1)
-        if aux:
-            params = {"wet": 1}
-            if key == "delay":
-                params["delay_time"] = min(1, 45 / plan["bpm"])
-            track["fx_chain"] = fx.normalize([{"type": key, "params": params}])
-        tracks.append(track)
     markers = [automation.validate_marker_record(m, marker_id=_id("mark"))
                for m in plan["markers"] + plan["chords"]]
-    ticks = [m["tick"] for m in plan["markers"]] + [plan["bars"] * BAR]
+    brief = plan["musical_brief"]
+    provenance = plan["provenance"]
     seed = int.from_bytes(hashlib.sha256(args.get("prompt", "").encode()).digest()[:4], "big")
     for i, item in enumerate(plan["tracks"]):
         key = item["id"]
         tid = ids[key]
         track = _track(tid, item["name"], item["color"], order + len(tracks), gain=item["gain"])
-        rack = {"highpass": {"frequency": 150}, "eq3": {"mid_gain": -1.5},
-                "compressor": {"threshold": -15, "ratio": 2.5}, "saturator": {"wet": .2}}
         track.update(output_bus_id=ids[item["output_bus_id"]],
                      sends=[dict(s, bus_id=ids[s["bus_id"]]) for s in item["sends"]],
-                     fx_chain=fx.normalize([dict(e, params=rack[e["type"]]) for e in item["fx_chain"]]))
+                     fx_chain=item["fx_chain"], preset=item["preset"], role=item["role"],
+                     provenance=provenance)
         if "sidechain_source_track_id" in item:
             track["sidechain_source_track_id"] = ids[item["sidechain_source_track_id"]]
-        bars = 2 if key in ("motif", "texture") else 1
-        ref = batch.render((seed + i) % 2**32, preset=item["preset"], role=item["role"], bars=bars)
-        track["role"] = ref["role"]
+        bars = 2 if key in ("motif", "texture", "chords", "tops") and brief["density"] != "balanced" else 2 if key in ("motif", "texture") else 1
         tracks.append(track)
-        refs.append(ref)
-        for section in PARTS[i][-1]:
-            start, end = ticks[section:section + 2]
-            if key == "lift":
-                start = end - BAR
-            if key == "accent":
-                end = start + BAR
-            clip = _clip(tid, ref, start, end - start)
-            clip.update(loop_enabled=end - start > bars * BAR, loop_length_ticks=bars * BAR,
-                        gain_db=(-3, -1, 0, -3, 0, -4)[section])
+        variants = {}
+        for placement in (p for p in plan["clips"] if p["track_id"] == key):
+            start, length, section = placement["start_tick"], placement["length_ticks"], placement["section"]
+            root = plan["root"]
+            if brief["harmonic_mode"] == "progressive" and item["role"] in FOREGROUND_ROLES | LOW_ROLES:
+                marker = next(m for m in reversed(plan["chords"]) if m["tick"] <= start)
+                root = re.match(r"[A-G][#b]?", marker["name"]).group()
+            if root not in variants:
+                options = {"root": root, "scale": plan["scale"], "prompt": args.get("prompt", ""), "darkness": brief["darkness"]}
+                if brief["density"] != "balanced":
+                    options.update(seamless_loop_ms=40, loop_crossfade_ms=40, fade_in_ms=0, fade_out_ms=0)
+                    if item["role"] in FOREGROUND_ROLES | {"fx"}:
+                        options["lowpass_hz"] = round(12000 - 7000 * brief["darkness"])
+                else:
+                    # Retain the historical balanced-session edge envelopes. New
+                    # brief-driven minimal/dense stems use continuous loop wraps.
+                    options.update(seamless_loop_ms=0, loop_crossfade_ms=0, fade_in_ms=1, fade_out_ms=3)
+                ref = batch.render((seed + i) % 2**32, preset=item["preset"], role=item["role"], bars=bars, **options)
+                ref["provenance"] = provenance
+                variants[root] = ref
+                refs.append(ref)
+            ref = variants[root]
+            clip = _clip(tid, ref, start, length)
+            sec_gains = (-1.0, 0.0, 1.0, -1.0, 2.0, -1.5) if brief["density"] == "minimal" else (-3, -1, 0, -3, 0, -4)
+            clip.update(loop_enabled=length > bars * BAR, loop_length_ticks=bars * BAR,
+                        gain_db=sec_gains[section])
+            if brief["density"] == "minimal" and key not in ("lift", "accent"):
+                clip.update(fade_in_ticks=0, fade_out_ticks=0)
             clips.append(clip)
-    for key, param, values in (
-        ("texture", "lowpass_hz", (600, 2000, 15000, 900, 17000, 4500, 400)),
-        ("motif", "gain_db", (-10, -6, 0, -5, 0, -8, -24)),
-        ("bass", "sidechain_depth", (.3, .3, .6, .2, .65, .4, .2)),
-    ):
+    for item in groups:
+        key = item["id"]
+        aux = key not in GROUPS
+        track = _track(ids[key], item["name"], "#64748b" if not aux else "#0d9488",
+                       order + len(tracks) + len(bus_tracks), "aux" if aux else "bus", 1)
+        if aux:
+            params = {"wet": 1}
+            if key == "delay":
+                params["delay_time"] = min(1, 45 / plan["bpm"])
+            track["fx_chain"] = fx.normalize([{"type": key, "params": params}])
+        bus_tracks.append(track)
+    tracks.extend(bus_tracks)
+    for lane in plan["automation"]:
         lanes.append(automation.normalize_lane({
-            "track_id": ids[key], "param": param, "generated": True,
-            "points": [{"tick": tick, "value": value} for tick, value in zip(ticks, values)],
+            "track_id": ids[lane["track_id"]], "param": lane["param"], "generated": True,
+            "points": lane["points"],
         }))
-    return (dict(tracks=tracks, clips=clips, audio_refs=refs, automation=lanes, markers=markers),
+    meta = {"id":"producer", "style":plan["style"], "musical_brief":brief, "provenance":provenance}
+    return (dict(tracks=tracks, clips=clips, audio_refs=refs, automation=lanes, markers=markers, meta=[meta]),
             dict(style=plan["style"], buses_created=len(plan["buses"]), aux_returns_created=len(plan["aux_returns"]),
                  tracks_created=len(plan["tracks"]), clips_created=len(clips),
-                 markers_created=len(markers), summary=plan["summary"]))
+                 markers_created=len(markers), summary=plan["summary"], musical_brief=brief, provenance=provenance))
 
 
 def commit_session_plan(app_dir: Path, con: sqlite3.Connection, proj: dict, args: dict) -> dict:
     return _produce(app_dir, con, proj, args, _session)
+
+
+def _stored_meta(proj):
+    return next((record for record in proj.get("meta", []) if record.get("id") == "producer"), {})
+
+
+def _track_role(track, ref=None):
+    ref = ref or {}
+    for role in (track.get("role"), ref.get("role"), (ref.get("analysis") or {}).get("predicted_role")):
+        if isinstance(role,str) and role and role not in ("other", "unknown", "stem", "unclassified"):
+            return role
+    words = set(re.findall(r"[a-z]+", str(track.get("name", "")).lower()))
+    for candidate in ("kick", "rumble", "bass", "sub", "hats", "perc", "pad", "chord", "arp", "lead", "motif", "synth"):
+        if candidate in words:
+            return candidate
+    return "synth" if track.get("kind") == "midi" else "unclassified"
+
+
+def _active_clips(proj):
+    tracks = {t["id"]: t for t in proj.get("tracks", [])}
+    refs = {r["id"]: r for r in proj.get("audio_refs", [])}
+    project_end = max(
+        ((int(c.get("start_tick") or 0) + int(c.get("length_ticks") or 0))
+         for c in proj.get("clips", []) if (c.get("length_ticks") or 0) > 0),
+        default=0,
+    )
+    frozen_ids: set[str] = set()
+    for track in proj.get("tracks", []):
+        if (track.get("frozen") and track.get("frozen_audio_ref_id")
+                and not track.get("mute") and not track.get("muted") and track.get("gain", 1) != 0):
+            fref = refs.get(track["frozen_audio_ref_id"])
+            frozen_ids.add(track["id"])
+            dur_s = float((fref or {}).get("duration_s") or 0.0)
+            bpm = max(20, int(proj.get("bpm") or 128))
+            ticks = int(round(dur_s * (bpm / 60.0) * automation.PPQ)) if dur_s > 0 else project_end
+            if ticks > 0:
+                virtual = {
+                    "id": f"frozen:{track['id']}",
+                    "track_id": track["id"],
+                    "audio_ref_id": track["frozen_audio_ref_id"],
+                    "start_tick": 0,
+                    "length_ticks": ticks,
+                    "_frozen_print": True,
+                }
+                yield virtual, track, _track_role(track, fref)
+    for clip in proj.get("clips", []):
+        track = tracks.get(clip.get("track_id"))
+        if (not track or track["id"] in frozen_ids or track.get("mute") or track.get("muted")
+                or track.get("gain", 1) == 0 or clip.get("muted") or not (clip.get("length_ticks") or 0) > 0):
+            continue
+        if clip.get("start_tick") is None:
+            clip["start_tick"] = 0
+        yield clip, track, _track_role(track, refs.get(clip.get("audio_ref_id")))
+
+
+def _current_brief(proj, args):
+    meta = _stored_meta(proj)
+    old = meta.get("musical_brief", {})
+    style = args.get("style", meta.get("style", "dark_minimal_techno"))
+    root = args.get("root", old.get("root", "F"))
+    scale = args.get("scale", old.get("scale", "phrygian"))
+    if style not in STYLE_TEMPLATES or root not in theory.ROOT_TO_PC or scale not in theory.SCALES:
+        raise ProducerError("producer.bad_field", "Unknown style, root or scale")
+    if not isinstance(args.get("prompt", ""), str) or len(args.get("prompt", "")) > 1000:
+        raise ProducerError("producer.bad_field", "prompt must be at most 1000 characters")
+    if not args.get("prompt") and old:
+        brief = dict(old)
+        brief["max_foreground_melodies"] = min(brief["max_foreground_melodies"], _integer(args, "max_foreground_melodies", 3, 1, 3))
+    else:
+        brief = _brief(args, style, root, scale)
+    return style, brief
+
+
+def _has_compressor(track):
+    return any(effect.get("type") == "compressor" and effect.get("enabled", True) for effect in track.get("fx_chain", []))
+
+
+def _audition_metrics(proj, brief):
+    bars = max(((int(c.get("start_tick") or 0) + c["length_ticks"] + BAR - 1) // BAR
+                for c in proj.get("clips", []) if (c.get("length_ticks") or 0) > 0),default=0)
+    totals, foreground, low = [0]*bars, [0]*bars, [0]*bars
+    events = {}
+    active_tracks, kicks, low_tracks = set(), set(), {}
+    active = list(_active_clips(proj))
+    for _,track,role in active:
+        if role == "kick":
+            kicks.add(track["id"])
+    clashes = [False]*bars
+    for clip, track, role in active:
+        active_tracks.add(track["id"])
+        if role == "kick":
+            kicks.add(track["id"])
+        elif role in LOW_ROLES:
+            low_tracks[track["id"]] = track
+        unkeyed = role in LOW_ROLES and (track.get("sidechain_source_track_id") not in kicks or not _has_compressor(track))
+        counts = (1, int(role in FOREGROUND_ROLES), int(role in LOW_ROLES), int(role == "kick"),int(unkeyed))
+        for tick, sign in ((clip["start_tick"],1), (clip["start_tick"]+clip["length_ticks"],-1)):
+            event = events.setdefault(tick,[0,0,0,0,0])
+            for i, count in enumerate(counts):
+                event[i] += sign * count
+    state = [0,0,0,0,0]
+    previous = 0
+    for tick, delta in sorted(events.items()):
+        if tick > previous:
+            for bar in range(previous // BAR, (tick-1)//BAR+1):
+                totals[bar] = max(totals[bar],state[0])
+                foreground[bar] = max(foreground[bar],state[1])
+                low[bar] = max(low[bar],state[2])
+                clashes[bar] = clashes[bar] or (state[3] > 0 and state[4] > 0)
+        state = [a+b for a,b in zip(state,delta)]
+        previous = tick
+    limit = brief["max_foreground_melodies"]
+    violations = sum(count > limit for count in foreground)
+    missing = [tid for tid,track in low_tracks.items() if kicks and (track.get("sidechain_source_track_id") not in kicks or not _has_compressor(track))]
+    competition = sum(count > 1 or clash for count,clash in zip(low,clashes))
+    recommendations = []
+    if violations:
+        recommendations.append("Subtract overlapping foreground clips with revise.")
+    if missing:
+        recommendations.append("Key low-end compressors from the kick.")
+    if competition:
+        recommendations.append("Reduce simultaneous bass and rumble layers.")
+    return {"total_bars":bars, "total_active_tracks":len(active_tracks), "max_simultaneous_clips":max(totals,default=0),
+            "max_foreground_concurrency":max(foreground,default=0), "max_foreground_melodies":limit,
+            "bars_exceeding_voice_budget":violations, "percent_bars_exceeding_voice_budget":round(100*violations/max(1,bars),3),
+            "low_end_competition_bars":competition, "missing_sidechain_compressors":len(missing),
+            "simultaneous_clips_per_bar":totals[:256], "foreground_concurrency_per_bar":foreground[:256],
+            "bar_metrics_truncated":bars>256, "recommendations":recommendations}
+
+
+def audition_session(app_dir, proj, args):
+    _, brief = _current_brief(proj, args)
+    metrics = _audition_metrics(proj, brief)
+    if args.get("render_preview") and metrics["total_bars"]:
+        import arrangement_render
+        import audio_analysis
+
+        bar_seconds = 240/proj["bpm"]
+        bars = metrics["total_bars"]
+        start_bar = min(max(0, bars-4), max(0, bars//2-2))
+        label = _id("audition")
+        try:
+            rendered = arrangement_render.render_arrangement(app_dir, proj, {"format":"wav", "sample_rate":44100,
+                "start_seconds":start_bar*bar_seconds, "end_seconds":min(bars,start_bar+4)*bar_seconds,
+                "output_name":label})
+            path = sp._checked_data_file(app_dir, rendered["relative_path"])
+            try:
+                analysis = audio_analysis.analyze_audio_file(path, read_only=True)
+                metrics.update(integrated_lufs=analysis["integrated_lufs"], true_peak_dbtp=analysis["true_peak_dbtp"],
+                               sub_energy_ratio=analysis["band_energies"]["sub"], low_mid_energy_ratio=analysis["band_energies"]["low_mid"],
+                               preview_start_bar=start_bar+1)
+                if metrics["low_mid_energy_ratio"] > .35:
+                    metrics["recommendations"].append("Reduce energy between 145 and 400 Hz on music layers.")
+            finally:
+                path.unlink(missing_ok=True)
+        except (arrangement_render.ArrangementRenderError, audio_analysis.AudioAnalysisError, sp.SamplePrepError, OSError) as exc:
+            metrics["recommendations"].append(f"Preview unavailable: {str(exc)[:160]}")
+    return {"project_id":proj["id"], "revision":proj["revision"], "action":"audition", "musical_brief":brief,
+            "audition_metrics":metrics}
+
+
+def _set_effect(track, kind, params):
+    rack = deepcopy(track.get("fx_chain", []))
+    effect = next((e for e in rack if e.get("type") == kind), None)
+    if effect is None:
+        if len(rack) >= 6:
+            rack.pop()  # Reserve an insert for the requested corrective effect.
+        effect = {"type":kind, "params":{}}
+        rack.append(effect)
+    effect.setdefault("params", {}).update(params)
+    effect.pop("enabled", None)
+    track["fx_chain"] = fx.normalize(rack)
+
+
+def _fit_clip(coverage, clip, limit):
+    """Reserve exact intersecting intervals within each bar of a voice budget."""
+    start = clip["start_tick"]
+    end = start + clip["length_ticks"]
+    spans = [(bar,max(start,bar*BAR),min(end,(bar+1)*BAR))
+             for bar in range(start//BAR,(end-1)//BAR+1)]
+    for bar,left,right in spans:
+        events = []
+        for old_left,old_right in coverage[bar]:
+            if old_left < right and old_right > left:
+                events.extend(((max(left,old_left),1),(min(right,old_right),-1)))
+        concurrent = 0
+        for _,delta in sorted(events):
+            concurrent += delta
+            if concurrent >= limit:
+                return False
+    for bar,left,right in spans:
+        coverage[bar].append((left,right))
+    return True
+
+
+def revise_session(con, proj, args):
+    style, brief = _current_brief(proj, args)
+    pid = proj["id"]
+
+    def revise(con, a):
+        if proj["revision"] != a["expected_revision"]:
+            raise ProducerError("daw.revision_conflict", "Project changed before revision")
+        before = _audition_metrics(proj, brief)
+        active = list(_active_clips(proj))
+        foreground = [(c,t) for c,t,r in active if r in FOREGROUND_ROLES]
+        durations = {}
+        for clip,track in foreground:
+            durations[track["id"]] = durations.get(track["id"],0)+clip["length_ticks"]
+        foreground.sort(key=lambda ct: (0 if ct[1].get("preset") in ("acid_ostinato","phrygian_stab") or "motif" in ct[1].get("name", "").lower() else 1,
+                                       -durations[ct[1]["id"]], ct[1]["id"], ct[0]["start_tick"], ct[0]["id"]))
+        coverage = [[] for _ in range(before["total_bars"])]
+        muted = 0
+        for clip,track in foreground:
+            if not _fit_clip(coverage,clip,brief["max_foreground_melodies"]):
+                if clip.get("_frozen_print"):
+                    track["mute"] = True
+                    main._put_record(con,pid,"tracks",track)
+                else:
+                    clip["muted"] = True
+                    main._put_record(con,pid,"clips",clip)
+                muted += 1
+        changes = [f"Muted {muted} competing foreground clips"]
+        if brief["density"] == "minimal":
+            low_coverage = [[] for _ in range(before["total_bars"])]
+            lows = [(c,t,r) for c,t,r in active if r in LOW_ROLES]
+            lows.sort(key=lambda ctr:(ctr[1].get("preset") not in ("sub_rumble","deep_sub_pulse"),
+                                      ctr[2]!="rumble",not bool(ctr[1].get("sidechain_source_track_id")),
+                                      -ctr[0]["length_ticks"],ctr[0]["id"]))
+            low_muted = 0
+            for clip,_,_ in lows:
+                if not _fit_clip(low_coverage,clip,1):
+                    clip["muted"] = True
+                    main._put_record(con,pid,"clips",clip)
+                    low_muted += 1
+            groove = [(c["start_tick"],c["start_tick"]+c["length_ticks"]) for c,_,r in active if r == "kick"]
+            mix_muted = 0
+            for clip,_,role in active:
+                if role in ("full_mix","unclassified") and any(start < clip["start_tick"]+clip["length_ticks"] and end > clip["start_tick"] for start,end in groove):
+                    clip["muted"] = True
+                    main._put_record(con,pid,"clips",clip)
+                    mix_muted += 1
+            muted += low_muted + mix_muted
+            if low_muted or mix_muted:
+                changes.append(f"Muted {low_muted} redundant low-end and {mix_muted} overlapping unclassified clips")
+        kick = next((t for _,t,r in active if r == "kick"),None)
+        roles = {t["id"]:r for _,t,r in active}
+        for track in proj["tracks"]:
+            role = roles.get(track["id"])
+            if role in LOW_ROLES and kick:
+                track["sidechain_source_track_id"] = kick["id"]
+                _set_effect(track,"compressor",{"threshold":-23,"ratio":5,"attack":.003,"release":.13})
+                lane = next((l for l in proj.get("automation",[]) if l["track_id"]==track["id"] and l["param"]=="sidechain_depth"),None)
+                if lane is None:
+                    lane = automation.normalize_lane({"track_id":track["id"],"param":"sidechain_depth","generated":True,"points":[{"tick":0,"value":.76,"curve":"step"}]})
+                else:
+                    lane["enabled"] = True
+                    for point in lane["points"]:
+                        point["value"] = max(.65,point["value"])
+                main._put_record(con,pid,"automation",automation.normalize_lane(lane))
+                track["gain"] = min(.7,max(.55,track.get("gain",.55)))
+            elif role == "kick" and brief["drive"] >= .75:
+                track["gain"] = min(.95,max(.85,track.get("gain",.85)))
+            elif brief["darkness"] >= .78 and role in FOREGROUND_ROLES | {"fx","perc","hats"}:
+                _set_effect(track,"highpass",{"frequency":300 if role in {"pad","fx"} else 220})
+                if role in FOREGROUND_ROLES | {"fx"}:
+                    _set_effect(track,"lowpass",{"frequency":1800 if role != "pad" else 1400})
+                    if role in {"pad","fx"}:
+                        track["gain"] = min(.30,track.get("gain",.30))
+            else:
+                continue
+            main._validate_track_record(track)
+            main._put_record(con,pid,"tracks",track)
+        if kick:
+            changes.append("Tightened kick and keyed low-end compression")
+        if brief["darkness"] >= .78:
+            for lane in proj.get("automation",[]):
+                if roles.get(lane["track_id"]) not in FOREGROUND_ROLES | {"fx"} or lane["param"] not in {"lowpass_hz","highpass_hz"}:
+                    continue
+                for point in lane["points"]:
+                    point["value"] = min(1800,point["value"]) if lane["param"]=="lowpass_hz" else max(220,point["value"])
+                main._put_record(con,pid,"automation",automation.normalize_lane(lane))
+            changes.append("Darkened music filters and removed low-mid competition")
+        main._validate_integrity(con,pid)
+        previous = _stored_meta(proj).get("provenance",{}).get("revisions",[])
+        entry = {"prompt":a.get("prompt", "")[:80],"revision":proj["revision"]+1,"clips_muted":muted}
+        provenance = _provenance(a.get("prompt", ""),brief,[*previous,entry])
+        main._put_record(con,pid,"meta",{"id":"producer","style":style,"musical_brief":brief,"provenance":provenance})
+        return {"musical_brief":brief,"provenance":provenance,"audition_metrics":_audition_metrics(proj,brief),
+                "changes":changes,"clips_muted":muted,"clips_removed":0}
+
+    return main._project_action(con,args,"producer_session",revise)
 
 
 SUMMARY_FIELDS = ("bpm_estimate", "key_root", "key_mode", "predicted_role", "integrated_lufs", "true_peak_dbtp")
@@ -337,7 +776,7 @@ METRICS = SUMMARY_FIELDS + ("score", "scoring_mode", "peak_dbfs", "rms_dbfs", "d
                             "band_energies", "notes", "clap_score")
 
 
-def analyze(app_dir, ref, prompt="", target_bpm=None, target_key=None, *, read_only=False, deadline=None):
+def analyze(app_dir, ref, prompt="", target_bpm=None, target_key=None, *, read_only=False, deadline=None, context=None):
     path = sp._checked_data_file(app_dir, ref.get("relative_path"))
     try:
         import audio_analysis
@@ -355,9 +794,9 @@ def analyze(app_dir, ref, prompt="", target_bpm=None, target_key=None, *, read_o
         try:
             levels = audio_analysis.analyze_audio_file(path, prompt=prompt, target_bpm=target_bpm,
                                                        target_key=target_key, app_dir=app_dir,
-                                                       read_only=read_only, deadline=deadline)
+                                                       read_only=read_only, deadline=deadline, context=context)
             if "score" not in levels or "scoring_mode" not in levels:
-                levels.update(audio_analysis.score_candidate(levels, target_bpm, target_key))
+                levels.update(audio_analysis.score_candidate(levels, target_bpm, target_key, context=context))
         except audio_analysis.AudioAnalysisError as exc:
             raise ProducerError(exc.code, str(exc)) from exc
     return {k: levels[k] for k in METRICS if k in levels and levels[k] is not None}
@@ -379,7 +818,8 @@ def _takes(batch, proj, args):
         raise ProducerError("producer.bad_field", "Unknown engine")
     parts = STYLE_TEMPLATES[settings["style"]]["tracks"]
     tokens = prompt.lower().replace("_", " ").split()
-    suggested = next((t["preset"] for t in parts if t["id"] in tokens or t["role"] in tokens), parts[3]["preset"])
+    matching = next((t for t in parts if t["id"] in tokens or t["role"] in tokens), None)
+    suggested = (matching or parts[3])["preset"]
     preset = args.get("preset", suggested)
     if engine == "synth_kit" and (not isinstance(preset, str) or preset not in sp.SYNTH_PRESETS):
         raise ProducerError("producer.bad_field", "Unknown synth preset")
@@ -392,6 +832,23 @@ def _takes(batch, proj, args):
         target = next((t for t in proj["tracks"] if t["id"] == tid), None)
         if not target or target.get("kind") != "audio" or target.get("frozen"):
             raise ProducerError("producer.bad_target", "Choose an existing unfrozen audio track")
+    _, brief = _current_brief(proj, args)
+    if args.get("target_track_id"):
+        ref_ids = {c.get("audio_ref_id") for c in proj.get("clips",[]) if c.get("track_id") == tid}
+        target_ref = next((r for r in proj.get("audio_refs",[]) if r["id"] in ref_ids),None)
+        role = _track_role(target,target_ref)
+    elif engine == "synth_kit":
+        role = PRESET_ROLES.get(preset)
+    else:
+        role = matching["role"] if matching else None
+    if engine == "synth_kit" and (role is None or role == "unclassified" or not args.get("target_track_id")):
+        role = PRESET_ROLES.get(preset, role)
+    if tracks and role:
+        tracks[0]["role"] = role
+    take_ticks = settings["bars"]*BAR if engine == "synth_kit" else round(duration*settings["bpm"]*automation.PPQ/60)
+    context = {"role":role,"density":brief["density"],"avoid_sub_mud":True,
+               "existing_roles":sorted({r for c,t,r in _active_clips(proj) if t["id"] != tid
+                   and c["start_tick"] < start + take_ticks and c["start_tick"]+c["length_ticks"] > start})}
     group = _id("takes")
     ranked, errors = [], []
     # C1 scores major and minor. Match the mode's third for modal targets.
@@ -409,7 +866,9 @@ def _takes(batch, proj, args):
                 timeout = min(480 // count, int(remaining))
                 ref = batch.render(seed, prompt=prompt, duration_seconds=duration, timeout_seconds=timeout)
             _take_budget(deadline)
-            metrics = analyze(batch.folder, ref, prompt, settings["bpm"], target_key, deadline=deadline)
+            # Unknown ACE-Step full-track intents have no requested instrument role.
+            scoring_options = {"context":context} if role or _stored_meta(proj) else {}
+            metrics = analyze(batch.folder, ref, prompt, settings["bpm"], target_key, deadline=deadline, **scoring_options)
             _take_budget(deadline)
             ref.update(take_group_id=group, analysis=metrics)
             candidate = {k: metrics[k] for k in (*SUMMARY_FIELDS[:-1], "score", "scoring_mode")}

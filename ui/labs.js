@@ -279,10 +279,7 @@ export function wireLabs({ getProject, getTrack, api, reload, insertChordEvents,
 
       if (b.backend === 'fluidsynth') {
         const presetSel = document.createElement('select');
-        presetSel.className = 'field';
-        presetSel.style.minHeight = '24px';
-        presetSel.style.padding = '2px 6px';
-        presetSel.style.fontSize = '11px';
+        presetSel.className = 'field labs-sf-select';
         presetSel.setAttribute('aria-label', 'SoundFont preset');
         for (const [val, lbl] of SOUNDFONT_OPTIONS) {
           const opt = document.createElement('option');

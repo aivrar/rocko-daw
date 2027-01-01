@@ -464,8 +464,12 @@ def render(
         ):
             midi_bytes = midi_io.build({**project, "tracks": _audible_midi_tracks(project)})
         tmp_mid.write_bytes(midi_bytes)
+        # FluidSynth's default GS mode honours Bank Select MSB but drops the LSB.
+        uses_lsb = any(type(t.get("bank_lsb")) is int and t["bank_lsb"] > 0
+                       for t in (project or {}).get("tracks", []) if isinstance(t, dict))
+        bank_mode = ["-o", "synth.midi-bank-select=mma"] if uses_lsb else []
         proc = subprocess.run(
-            [fs, "-ni", "-F", str(tmp_wav), "-r", "44100", str(sf), str(tmp_mid)],
+            [fs, "-ni", *bank_mode, "-F", str(tmp_wav), "-r", "44100", str(sf), str(tmp_mid)],
             env=backends.runtime_tmp_env(app_dir)[0],
             capture_output=True,
             text=True,

@@ -13,6 +13,9 @@ import { FX_LABELS, defaultParamsFor } from './fx_rack.js';
 import { wireLabs } from './labs.js';
 import { ProPianoRoll, STEP_TICKS } from './piano_roll.js';
 import {
+  canvasSize,
+  canvasSizeRevision,
+  studioRule,
   drawEqSpectrumOverlay,
   MasterScopeVisualizer,
   LedMeterState,
@@ -44,6 +47,14 @@ let selectedClipId = null;
 let transportTotalSteps = 64;
 let rollTotalSteps = 64;
 let transportGen = 0;
+let pendingStartStep = null;
+let monitorQuality = engine.getMonitorQuality?.() || 'preview';
+let audioGeneration = 0;
+let backgroundLoad = 0;
+const paintedBuffers = new WeakSet();
+let pendingScrubTick = null;
+let metersChanged = true;
+let liveUntil = 0;
 let activeRenderJobId = null;
 let renderCancelRequested = false;
 let lastMix = null;
@@ -115,10 +126,14 @@ function reqId(prefix) {
 
 function cloneSnapshot() {
   return {
-    tracks: tracks.map(tr => ({ ...tr, fx_chain: tr.fx_chain ?? [] })),
+    tracks: tracks.map(tr => ({
+      ...tr,
+      fx_chain: (tr.fx_chain || []).map(fx => ({ ...fx, ...(fx.params && { params: { ...fx.params } }) })),
+    })),
     clips: clips.map((x) => ({ ...x })),
     notes: notes.map((x) => ({ ...x })),
     markers: markers.map((x) => ({ ...x })),
+    automation: automation.map(lane => ({ ...lane, points: (lane.points || []).map(p => ({ ...p })) })),
   };
 }
 
@@ -151,8 +166,8 @@ function syncUndoButtons() {
 
 function buildDiffEdits(curSnap, targetSnap) {
   const edits = [];
-  const sectionsPutOrder = ['tracks', 'clips', 'notes', 'markers'];
-  const sectionsDelOrder = ['notes', 'clips', 'markers', 'tracks'];
+  const sectionsPutOrder = ['tracks', 'clips', 'notes', 'markers', 'automation'];
+  const sectionsDelOrder = ['notes', 'clips', 'markers', 'automation', 'tracks'];
 
   // Restore parents and reassign surviving notes before deleting their old
   // clips. The backend validates references at every batch boundary.
@@ -268,8 +283,12 @@ function ticksToSeconds(tick) {
 
 function updateOledCounter(tick) {
   const t = Math.max(0, Math.round(Number(tick) || 0));
-  if ($('lcd-pos')) $('lcd-pos').textContent = formatBarBeatTick(t);
-  if ($('lcd-sub')) $('lcd-sub').textContent = formatTimecode(ticksToSeconds(t), true);
+  const main = $('lcd-pos');
+  const sub = $('lcd-sub');
+  const position = formatBarBeatTick(t);
+  const time = formatTimecode(ticksToSeconds(t), true);
+  if (main && main.textContent !== position) main.textContent = position;
+  if (sub && sub.textContent !== time) sub.textContent = time;
 }
 
 function updateSelectionOled(sel) {
@@ -289,13 +308,23 @@ function updateSelectionOled(sel) {
 }
 
 async function api(tool, args = {}, options = {}) {
+  // The rack drawer submits the full chain, including an empty one on reset.
+  if (tool === 'fx_chain_set' && args.track_id) {
+    return enqueueEdit(async () => {
+      const commit = captureUndo();
+      const saved = await invokeTool(tool, args, options);
+      commit();
+      return saved;
+    }, args.project_id);
+  }
   const res = await invokeTool(tool, args, options);
-  // These commits bypass the snapshot queue, including drawer saves and AI tools.
+  // External replacements with no restorable edit target invalidate snapshots.
   if (currentProject?.id === args.project_id && (
     (tool === 'audio_import_chunk' && args.done) ||
     (tool === 'sample_prep' && (res?.clip_id || args.place_on_track_id)) ||
     (tool === 'producer_session' && ['commit', 'generate_takes', 'promote_take'].includes(args.action)) ||
-    ['stem_split', 'ace_flash_render', 'overtone_enhance', 'arrangement_apply', 'fx_chain_set'].includes(tool)
+    (tool === 'fx_chain_set' && !args.track_id) ||
+    ['stem_split', 'ace_flash_render', 'overtone_enhance', 'arrangement_apply'].includes(tool)
   )) clearHistory();
   return res;
 }
@@ -473,11 +502,8 @@ function setDock(open, tab = null) {
   }
 
   requestAnimationFrame(() => {
-    arrangement.draw();
     if (dockOpen && dockTab === 'roll') {
       renderRoll();
-      pianoRoll._syncSizes();
-      pianoRoll.draw();
       pianoRoll.scrollToCenterNotes();
     } else if (dockOpen && dockTab === 'mix') {
       renderMixConsole();
@@ -493,11 +519,12 @@ function updateClipInspectorBar() {
   const swatch = $('roll-color-swatch');
   const col = activeTrack?.color || '#22d3ee';
   if (swatch) {
-    swatch.style.background = col;
-    swatch.style.color = col;
+    const rule = studioRule('#roll-color-swatch');
+    if (rule) rule.backgroundColor = rule.color = col;
   }
   if ($('active-track-label')) {
     $('active-track-label').textContent = activeTrack ? activeTrack.name : 'Edit Window';
+    $('active-track-label').title = $('active-track-label').textContent;
   }
   const readout = $('clip-inspector-readout');
   const ref = audioRefs.find(r => r.id === clip?.audio_ref_id);
@@ -643,14 +670,34 @@ function playbackAudio() {
   return { activeClips, priority, allNeeded: new Set([...priority, ...activeClips.map(c => c.audio_ref_id)]) };
 }
 
+function hasAudioBuffer(ref) {
+  const entry = engine.audioBuffers.get(ref.id);
+  return Boolean(entry && (entry.sha256 || '') === (ref.sha256 || ''));
+}
+
+function preloadMissingAudio(projectId, startStep = 0) {
+  const generation = ++backgroundLoad;
+  if (!audioRefs.some(ref => !hasAudioBuffer(ref))) return;
+  preloadProjectAudioBuffers(projectId, null, { silent: true, startStep, generation })
+    .then(result => {
+      if (!result.cancelled && result.failed.length) showBanner(result.failed[0], true);
+    }).catch(err => {
+      if (isCurrent(projectId) && generation === backgroundLoad) showBanner(err.message, true);
+    });
+}
+
 async function preloadProjectAudioBuffers(
   projectId,
   myGen,
-  { onProgress = null, silent = false, refIds = null, startStep = 0 } = {},
+  { onProgress = null, silent = false, refIds = null, startStep = 0, generation = null } = {},
 ) {
   if (!projectId || !audioRefs.length) return { ok: true, cancelled: false, failed: [] };
+  const audioVersion = audioGeneration;
   const { activeClips, allNeeded } = playbackAudio();
-  const targetSet = refIds ? new Set(refIds) : allNeeded;
+  const requested = refIds ? new Set(refIds) : allNeeded;
+  const refsToLoad = audioRefs.filter(ref => requested.has(ref.id) && !hasAudioBuffer(ref));
+  if (!refsToLoad.length) return { ok: true, cancelled: false, failed: [] };
+  const targetSet = new Set(refsToLoad.map(ref => ref.id));
   const startTick = Math.max(0, Number(startStep) || 0) * STEP_TICKS;
   const earliestDist = new Map();
   for (const c of activeClips) {
@@ -663,10 +710,7 @@ async function preloadProjectAudioBuffers(
     const prev = earliestDist.get(c.audio_ref_id);
     if (prev === undefined || dist < prev) earliestDist.set(c.audio_ref_id, dist);
   }
-  const refsToLoad = audioRefs
-    .filter((ref) => targetSet.has(ref.id))
-    .sort((a, b) => (earliestDist.get(a.id) ?? 1e13) - (earliestDist.get(b.id) ?? 1e13));
-  if (!refsToLoad.length) return { ok: true, cancelled: false, failed: [] };
+  refsToLoad.sort((a, b) => (earliestDist.get(a.id) ?? 1e13) - (earliestDist.get(b.id) ?? 1e13));
 
   const failed = [];
   let loadedCount = 0;
@@ -674,7 +718,8 @@ async function preloadProjectAudioBuffers(
   let nextIdx = 0;
 
   const isCancelled = () => (
-    (!silent && myGen !== null && myGen !== transportGen) || currentProject?.id !== projectId
+    (myGen !== null && myGen !== transportGen) || currentProject?.id !== projectId ||
+    audioVersion !== audioGeneration || (generation !== null && generation !== backgroundLoad)
   );
 
   const worker = async () => {
@@ -684,26 +729,33 @@ async function preloadProjectAudioBuffers(
       nextIdx += 1;
       if (idx >= refsToLoad.length) return;
       const ref = refsToLoad[idx];
+      if (hasAudioBuffer(ref)) continue;
       try {
+        const preview = monitorQuality === 'preview' && !ref.dsp_applied?.includes('freeze') && !ref.dsp_applied?.includes('bounce');
         await engine.loadAudioBuffer(
           ref,
-          (audioRefId, offset) => api('audio_read', {
-            project_id: projectId,
-            audio_ref_id: audioRefId,
-            offset,
-            limit: 25500,
-            preview: !ref.dsp_applied?.includes('freeze') && !ref.dsp_applied?.includes('bounce'),
-          }),
+          (audioRefId, offset, usePreview = preview) => {
+            if (audioVersion !== audioGeneration || currentProject?.id !== projectId) throw new Error('Audio load cancelled.');
+            return api('audio_read', {
+              project_id: projectId, audio_ref_id: audioRefId, offset, limit: 25500,
+              preview: preview && usePreview !== false,
+            });
+          },
           allNeeded,
         );
-        // Refresh waveform canvas as each full decoded AudioBuffer lands!
-        if (!isCancelled()) arrangement.draw();
+        // Concurrent preloads may share the same in-flight decode. Paint it once.
+        const entry = engine.audioBuffers.get(ref.id);
+        if (audioVersion === audioGeneration && isCurrent(projectId) && entry && !paintedBuffers.has(entry)) {
+          paintedBuffers.add(entry);
+          if (arrangement.invalidateStatic) arrangement.invalidateStatic();
+          else arrangement.draw();
+        }
       } catch (err) {
         failed.push(`${ref.name || ref.id}: ${err.message || 'load failed'}`);
       }
       loadedCount += 1;
       if (!isCancelled()) onProgress?.(loadedCount, totalCount);
-      if (silent && !isCancelled()) {
+      if (silent && !isCancelled() && nextIdx < refsToLoad.length) {
         await new Promise((r) => setTimeout(r, 60));
       }
     }
@@ -771,6 +823,7 @@ async function readProjectSnapshot(pid, load) {
     $('dock-ai-out').textContent = '';
     closeMarker(false);
     arrangement.resetViewState();
+    pendingScrubTick = null;
     eqDragBand = null;
     selectedEq = null;
     lastMix = null;
@@ -791,6 +844,7 @@ async function readProjectSnapshot(pid, load) {
     stopTransport();
     engine.setLoopRegion(0, 0);
     engine.setTrackRacks([]);
+    audioGeneration++;
     engine.clearAudioBuffers();
   }
 
@@ -850,10 +904,7 @@ async function readProjectSnapshot(pid, load) {
     });
   }
 
-  const missingPreview = [...playbackAudio().allNeeded].some(id => !engine.audioBuffers.has(id));
-  if (missingPreview) {
-    preloadProjectAudioBuffers(pid, null, { silent: true }).catch(() => {});
-  }
+  preloadMissingAudio(pid);
 }
 
 async function seedDefaultTrackIfEmpty(pid) {
@@ -936,16 +987,17 @@ function buildInsertsColumn(tr, extraClass = '') {
   const col = document.createElement('div');
   col.className = extraClass || 'pt-inserts-col';
   const chain = Array.isArray(tr.fx_chain) ? tr.fx_chain : [];
-  for (let slot = 0; slot < 6; slot += 1) {
+  for (let slot = 0; slot < Math.min(6, chain.length + 1); slot += 1) {
     const fx = chain[slot] || null;
     const btn = document.createElement('button');
     btn.type = 'button';
     const isBypassed = fx && fx.enabled === false;
     btn.className = 'pt-ins-slot' + (fx ? (isBypassed ? ' bypassed' : ' loaded') : '');
-    btn.textContent = `${String.fromCharCode(65 + slot)} ${fx ? FX_LABELS[fx.type] || fx.type : '·'}`;
+    btn.textContent = fx ? (FX_LABELS[fx.type] || fx.type) : '+ FX';
     btn.title = fx
       ? `${FX_LABELS[fx.type] || fx.type} (Click: Visual FX/EQ · Right-click: Bypass)`
       : `Empty Insert Slot ${String.fromCharCode(65 + slot)} (Click to add effect)`;
+    btn.setAttribute('aria-label', tr.name + ' · Insert ' + String.fromCharCode(65 + slot) + ' · ' + btn.title);
     btn.addEventListener('click', (e) => {
       e.stopPropagation();
       selectedTrackId = tr.id;
@@ -972,7 +1024,7 @@ function buildInsertsColumn(tr, extraClass = '') {
 function studioAction(tool, action, params) {
   return enqueueEdit(async pid => {
     const exporting = action === 'export_stems';
-    const commit = tool === 'midi_transform' ? captureUndo() : null;
+    const commit = exporting ? null : captureUndo();
     try {
       const result = await api(tool, {
         project_id: pid, expected_revision: currentProject.revision,
@@ -985,8 +1037,7 @@ function studioAction(tool, action, params) {
         return;
       }
       if (action === 'create_bus' && params.kind === 'sampler' && result?.track_id) selectedTrackId = result.track_id;
-      if (commit) commit();
-      else clearHistory(); // Track actions may also change routing, automation or frozen audio.
+      commit();
       await reloadProject(pid);
     } catch (err) {
       if (!isCurrent(pid)) return;
@@ -1138,13 +1189,15 @@ function renderTracks() {
   const savedScroll = list.scrollTop;
   list.replaceChildren();
   trackMeterEls.clear();
+  metersChanged = true;
 
   tracks.forEach((tr, index) => {
     const color = tr.color || TRACK_PALETTE[index % TRACK_PALETTE.length];
     const row = document.createElement('div');
     row.dataset.trackId = tr.id;
     row.className = 'pt-track-hdr' + (tr.id === selectedTrackId ? ' selected' : '') + (tr.mute ? ' muted' : '');
-    row.style.setProperty('--tr-color', color);
+    const rule = studioRule(`#tracks-list > :nth-child(${index + 1}), #mix-console-strips > :nth-child(${index + 1})`);
+    rule?.setProperty('--tr-color', color);
     row.addEventListener('click', () => {
       selectedTrackId = tr.id;
       renderTracks();
@@ -1234,8 +1287,8 @@ function renderTracks() {
     viewSel.title = 'Automation lanes · Alt-click a point to cycle linear, exponential and step';
     viewSel.setAttribute('aria-label', `${tr.name} lane display`);
     const viewOpts = [
-      ['waveform', canRecordMidi(tr) ? 'clips / midi' : 'waveform'],
-      ...Object.entries(AUTOMATION_META).map(([k, m]) => [k, `auto: ${m.short}`]),
+      ['waveform', canRecordMidi(tr) ? 'MIDI clips' : 'Waveform'],
+      ...Object.entries(AUTOMATION_META).map(([k, m]) => [k, m.short]),
     ];
     for (const [val, lbl] of viewOpts) {
       const o = document.createElement('option');
@@ -1252,7 +1305,7 @@ function renderTracks() {
         arrangement.setParam(viewSel.value);
         if ($('arrange-auto-param')) $('arrange-auto-param').value = viewSel.value;
       }
-      arrangement.draw();
+      arrangement.invalidateStatic();
     });
     viewRow.appendChild(viewSel);
     core.append(titleRow, rism, viewRow);
@@ -1276,7 +1329,9 @@ function renderTracks() {
     if (['audio', 'bus', 'aux', 'sampler'].includes(tr.kind)) {
       const ioBadge = document.createElement('div');
       ioBadge.className = 'pt-io-badge';
-      ioBadge.textContent = tr.kind === 'audio' ? 'A 1-2' : tr.kind;
+      const output = tracks.findIndex(t => t.id === tr.output_bus_id);
+      ioBadge.textContent = output >= 0 ? '→ ' + String(output + 1).padStart(2, '0') : tr.kind === 'audio' ? 'Master' : tr.kind;
+      ioBadge.title = 'Output · ' + (tracks[output]?.name || 'Master');
       ioCol.appendChild(ioBadge);
     } else {
       const voiceSel = document.createElement('select');
@@ -1378,6 +1433,7 @@ function buildRoutingControls(tr) {
     select.add(new Option(none, ''));
     for (const t of choices) select.add(new Option(t.name, t.id));
     select.value = value || '';
+    select.title = label + ' · ' + (select.selectedOptions?.[0]?.textContent || none);
     return select;
   }
   for (const [label, key, none, choices] of [
@@ -1387,13 +1443,13 @@ function buildRoutingControls(tr) {
     const field = document.createElement('label');
     const select = selector(label, none, choices, tr[key]);
     select.addEventListener('change', () => persist({ [key]: select.value || '' }));
-    field.append(label, select);
+    field.append(key === 'output_bus_id' ? 'Output' : 'Sidechain', select);
     box.append(field);
   }
   const sends = Array.isArray(tr.sends) ? tr.sends : [];
   const sendRow = document.createElement('div');
   sendRow.className = 'mix-send';
-  const target = selector('Send destination', 'Send…', buses, sends[0]?.bus_id);
+  const target = selector('Send destination', 'Send', buses, sends[0]?.bus_id);
   const tap = selector('Send tap', 'Post', [{ id: 'pre', name: 'Pre' }]);
   const amount = document.createElement('input');
   amount.type = 'number';
@@ -1427,15 +1483,14 @@ function buildRoutingControls(tr) {
 function renderMixConsole() {
   const board = $('mix-console-strips');
   if (!board) return;
+  metersChanged = true;
   const scrollLeft = board.scrollLeft;
   board.replaceChildren();
 
   tracks.forEach((tr, idx) => {
-    const color = tr.color || TRACK_PALETTE[idx % TRACK_PALETTE.length];
     const strip = document.createElement('div');
     strip.dataset.trackId = tr.id;
     strip.className = 'pt-mix-strip' + (tr.id === selectedTrackId ? ' selected' : '');
-    strip.style.setProperty('--tr-color', color);
     strip.addEventListener('click', () => {
       selectedTrackId = tr.id;
       renderTracks();
@@ -1574,17 +1629,11 @@ function eqYToDb(y, h) {
 }
 
 function drawVisualEqCurve() {
-  if (!dockOpen || dockTab !== 'fx') return;
+  if (!dockOpen || dockTab !== 'fx' || $('dock-panel-fx')?.hidden || document.hidden) return;
   const canvas = $('visual-eq-canvas');
-  if (!canvas) return;
-  const dpr = Math.min(2, window.devicePixelRatio || 1);
-  const rect = canvas.getBoundingClientRect();
-  const w = Math.max(280, Math.round(rect.width || 460));
-  const h = Math.max(120, Math.round(rect.height || 148));
-  if (canvas.width !== Math.round(w * dpr) || canvas.height !== Math.round(h * dpr)) {
-    canvas.width = Math.round(w * dpr);
-    canvas.height = Math.round(h * dpr);
-  }
+  const size = canvas && canvasSize(canvas);
+  if (!size) return;
+  const { w, h, dpr } = size;
   const ctx = canvas.getContext('2d');
   if (!ctx) return;
   ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
@@ -2199,6 +2248,7 @@ function hitPad(index, code = null, pressure = 0) {
   if (!tr) return;
   const pitch = 36 + index;
   const velocity = pressure > 0 ? Math.max(1, Math.round(127 * pressure)) : Number($('pad-velocity').value) || 104;
+  liveUntil = Date.now() + 1000;
   engine.triggerSamplerPad(tr.id, pitch, padRef(tr.id, pitch), velocity);
   if (canRecordMidi(tr)) recordMidiHit(tr, pitch, velocity, code, true);
   selectPad(index);
@@ -2288,6 +2338,7 @@ function triggerLiveMidiPitch(pitch, velocity = 104, code = null) {
     : (monitorTrackIds.size > 0 ? [...monitorTrackIds][0] : selectedTrackId);
   const tr = tracks.find((t) => t.id === armedId);
   if (!tr) return;
+  liveUntil = Date.now() + 1000;
   if (tr.kind === 'sampler') engine.triggerSamplerPad(tr.id, pitch, padRef(tr.id, pitch), velocity);
   else engine.playNote(tr.voice || 'synth', pitch, 0.34, velocity, tr.gain ?? 0.8, tr.id);
   if ($('lcd-sr')) $('lcd-sr').textContent = engine.getSampleRateKhz();
@@ -2326,17 +2377,7 @@ const pianoRoll = new ProPianoRoll({
   velocityScroll: $('velocity-scroll'),
   statusReadoutEl: $('roll-status-readout'),
   onAuditionPitch: (pitch) => triggerLiveMidiPitch(pitch, 104),
-  onSeekStep: (step) => {
-    const tick = Math.round(step * STEP_TICKS);
-    arrangement.cursorTick = tick;
-    updateOledCounter(tick);
-    if (engine.playing) {
-      startTransport(step).catch((err) => showBanner(err.message || 'Playback failed', true));
-    } else {
-      pianoRoll.setPlayhead(step);
-      arrangement.draw();
-    }
-  },
+  onSeekStep: step => commitSeek(Math.round(step * STEP_TICKS)),
   onToggleNote: (pitch, step, existing) => toggleCell(pitch, step, existing),
   onMoveNotes: moves => editSelectedNotes(moves),
   onDeleteNotes: ids => editSelectedNotes(ids.map(id => ({ id })), true),
@@ -2386,6 +2427,7 @@ async function toggleCell(pitch, step, existing) {
   const trackId = selectedTrackId;
   const activeTrack = tracks.find((t) => t.id === trackId);
   if (!existing) {
+    liveUntil = Date.now() + 1000;
     engine.playNote(activeTrack?.voice || 'synth', pitch, 0.24, 100, activeTrack?.gain ?? 0.8, trackId);
     if ($('lcd-sr')) $('lcd-sr').textContent = engine.getSampleRateKhz();
   }
@@ -2436,17 +2478,79 @@ function scheduleForStep(step) {
   return midiStepBuckets.get(step) || [];
 }
 
-async function startTransport(startStep = null) {
+function syncMonitorQuality() {
+  const button = $('btn-monitor-quality');
+  if (!button) return;
+  const source = monitorQuality === 'source';
+  button.textContent = source ? 'Source WAV' : 'Preview';
+  button.setAttribute('aria-pressed', String(source));
+  button.title = source ? 'Monitoring source WAVs. Switch to fast previews.' : 'Monitoring fast previews. Switch to lossless source WAVs.';
+}
+
+function toggleMonitorQuality() {
+  const mode = monitorQuality === 'preview' ? 'source' : 'preview';
+  const resumeStep = engine.playing ? engine.getFractionalStep() : pendingStartStep;
+  stopTakePreview();
+  audioGeneration++;
+  engine.setMonitorQuality?.(mode);
+  monitorQuality = engine.getMonitorQuality?.() || mode;
+  engine.clearAudioBuffers();
+  arrangement.invalidateStatic?.();
+  syncMonitorQuality();
   if (!currentProject) return;
-  engine.ensureCtx();
+  if (resumeStep !== null) {
+    // A quality change requires a cold start with the new representation.
+    return startTransport(resumeStep, { restart: true }).catch(err => showBanner(err.message, true));
+  }
+  preloadMissingAudio(currentProject.id);
+}
+
+const getAudioClips = () => ({ clips, tracks });
+
+function commitSeek(tick) {
+  pendingScrubTick = null;
+  if (arrangement.cursorTick !== tick) arrangement.cursorTick = tick;
+  if (currentSelection) arrangement.setSelection(null);
+  updateOledCounter(tick);
+  const step = tick / STEP_TICKS;
+  if (engine.playing || pendingStartStep !== null) {
+    return startTransport(step).catch(err => showBanner(err.message, true));
+  }
+  if (dockOpen && dockTab === 'roll') pianoRoll.setPlayhead(step);
+}
+
+function seekPlaying(startStep) {
+  const exactMidi = true;
+  const warm = typeof engine.seekWarm === 'function' &&
+    engine.seekWarm(startStep, scheduleForStep, getAudioClips, { exactMidi }) !== false;
+  if (!warm) {
+    engine.start(scheduleForStep, startStep, getAudioClips, { exactMidi });
+  }
+  $('btn-play')?.classList.add('playing');
+  preloadMissingAudio(currentProject.id, startStep);
+}
+
+async function startTransport(startStep = null, { restart = false } = {}) {
+  if (!currentProject) return;
   const resolvedStartStep = startStep !== null
     ? Math.max(0, Number(startStep) || 0)
     : (currentSelection && currentSelection.endTick > currentSelection.startTick
       ? currentSelection.startTick / STEP_TICKS
       : (arrangement.cursorTick || 0) / STEP_TICKS);
 
-  const targetPid = currentProject.id;
+  if (engine.playing && startStep !== null && !restart) return seekPlaying(resolvedStartStep);
+  engine.ensureCtx();
   const myGen = ++transportGen;
+  pendingStartStep = resolvedStartStep;
+  try {
+    await startColdTransport(currentProject.id, myGen, resolvedStartStep);
+  } finally {
+    if (myGen === transportGen) pendingStartStep = null;
+  }
+}
+
+async function startColdTransport(targetPid, myGen, resolvedStartStep) {
+  backgroundLoad++;
   engine.stop();
 
   const { activeClips, priority, allNeeded } = playbackAudio();
@@ -2463,34 +2567,19 @@ async function startTransport(startStep = null) {
         .map((c) => c.audio_ref_id),
     );
     for (const id of priority) immediateRefs.add(id);
-    const firstBatch = immediateRefs.size > 0 ? immediateRefs : allNeeded;
-    const missingCount = audioRefs.filter((r) => firstBatch.has(r.id) && !engine.audioBuffers.has(r.id)).length;
+    const missingCount = audioRefs.filter(r => immediateRefs.has(r.id) && !hasAudioBuffer(r)).length;
     if (missingCount > 0) {
       showBanner(`Loading ${missingCount} audio stem${missingCount === 1 ? '' : 's'}…`);
-    }
-    const pre = await preloadProjectAudioBuffers(targetPid, myGen, {
-      refIds: firstBatch,
-      startStep: resolvedStartStep,
-      onProgress: (done, total) => {
-        if (missingCount > 0 && myGen === transportGen) {
-          showBanner(`Loading audio stems (${done}/${total})…`);
-        }
-      },
-    });
-    if (pre.cancelled || myGen !== transportGen || currentProject?.id !== targetPid) return;
-    if (pre.failed.length) {
-      showBanner(`Some audio samples failed to load: ${pre.failed.slice(0, 2).join('; ')}`, true);
-    } else {
-      showBanner('');
-    }
-    const remaining = [...allNeeded].filter((id) => !engine.audioBuffers.has(id));
-    if (remaining.length > 0) {
-      preloadProjectAudioBuffers(targetPid, null, {
-        refIds: remaining,
+      const pre = await preloadProjectAudioBuffers(targetPid, myGen, {
+        refIds: immediateRefs,
         startStep: resolvedStartStep,
-        silent: true,
-      }).catch(() => {});
+        onProgress: (done, total) => showBanner(`Loading audio stems (${done}/${total})…`),
+      });
+      if (pre.cancelled || myGen !== transportGen || !isCurrent(targetPid)) return;
+      if (pre.failed.length) showBanner(`Some audio samples failed to load: ${pre.failed.slice(0, 2).join('; ')}`, true);
+      else showBanner('');
     }
+    preloadMissingAudio(targetPid, resolvedStartStep);
   }
   if (myGen !== transportGen || currentProject?.id !== targetPid) return;
   if (engine.ctx?.state === 'suspended') {
@@ -2515,7 +2604,6 @@ async function startTransport(startStep = null) {
       if (dockOpen && dockTab === 'roll') pianoRoll.setPlayhead(-1);
       return;
     }
-    updateOledCounter(step * STEP_TICKS);
     if (dockOpen && dockTab === 'roll') {
       const activeEvents = events.filter((ev) => ev.trackId === selectedTrackId);
       if (activeEvents.length) pianoRoll.flashPitches(activeEvents);
@@ -2523,7 +2611,7 @@ async function startTransport(startStep = null) {
   };
 
   engine.onEnded = finishRecording;
-  engine.start(scheduleForStep, resolvedStartStep, () => ({ clips, tracks }), { exactMidi: true });
+  engine.start(scheduleForStep, resolvedStartStep, getAudioClips, { exactMidi: true });
   $('btn-play')?.classList.add('playing');
   if ($('lcd-sr')) $('lcd-sr').textContent = engine.getSampleRateKhz();
 }
@@ -2531,6 +2619,7 @@ async function startTransport(startStep = null) {
 function stopTransport() {
   stopTakePreview();
   transportGen += 1;
+  pendingStartStep = null;
   engine.stop();
   $('btn-play')?.classList.remove('playing');
   finishRecording();
@@ -2612,15 +2701,10 @@ async function openPacksDrawer() {
 // ============================================================================
 const arrangement = new ArrangementTimeline($('arrange-canvas'), $('arrange-scroll'), {
   minimapCanvas: $('arrange-minimap'),
-  onScrubTick: (tick) => updateOledCounter(tick),
+  onScrubTick: tick => { pendingScrubTick = tick; },
   onViewChange: () => syncZoomReadout(),
-  onSeekTick: (tick) => {
-    updateOledCounter(tick);
-    if (engine.playing) {
-      startTransport(tick / STEP_TICKS).catch((err) => showBanner(err.message, true));
-    }
-  },
-  onSeekBar: (bar) => startTransport(bar * 16).catch((err) => showBanner(err.message, true)),
+  onSeekTick: commitSeek,
+  onSeekBar: bar => commitSeek(bar * TICKS_PER_BAR),
   onSelectTrack: (trackId) => {
     selectedTrackId = trackId;
     renderTracks();
@@ -2698,7 +2782,9 @@ const arrangement = new ArrangementTimeline($('arrange-canvas'), $('arrange-scro
           points: pts,
         };
         if (existing?.id) payload.lane_id = existing.id;
+        const commit = captureUndo();
         await api('automation_set', payload);
+        commit();
         await reloadProject(targetPid);
       } catch (err) {
         showBanner(err.message, true);
@@ -2730,9 +2816,42 @@ function downloadBlob(blob, name) {
   setTimeout(() => URL.revokeObjectURL(url), 30000);
 }
 
+const MAX_BROWSER_MIX_BYTES = 96 * 1024 * 1024;
+
+function showMixOnDisk(mix) {
+  const path = mix.resolved_path || mix.path;
+  const bytes = mix.file_size_bytes;
+  const size = bytes >= 1024 ** 3 ? (bytes / 1024 ** 3).toFixed(2) + ' GiB' : (bytes / 1024 ** 2).toFixed(2) + ' MiB';
+  const location = mix.resolved_path ? 'on disk at' : 'in the app folder at';
+  const message = `Mix saved ${location} ${path} (${size}, ${bytes} bytes). Render a shorter range for a browser download up to 96 MiB.`;
+  $('arr-render-result').textContent = message;
+  showBanner(message);
+  const copy = document.createElement('button');
+  copy.type = 'button';
+  copy.className = 'mini-btn';
+  copy.textContent = 'Copy path';
+  copy.addEventListener('click', async () => {
+    try {
+      await navigator.clipboard.writeText(path);
+      copy.textContent = 'Copied';
+    } catch {
+      const input = document.createElement('input');
+      input.className = 'field mix-path';
+      input.readOnly = true;
+      input.value = path;
+      input.setAttribute('aria-label', 'Rendered file path. Copy the selected text.');
+      copy.replaceWith(input);
+      input.focus();
+      input.select();
+    }
+  });
+  $('banner').append(copy);
+}
+
 async function downloadMix() {
   const mix = lastMix;
   if (!mix || downloading || !isCurrent(mix.pid)) return;
+  if (mix.file_size_bytes > MAX_BROWSER_MIX_BYTES) return showMixOnDisk(mix);
   downloading = true;
   $('btn-download-mix').disabled = true;
   $('btn-render').disabled = true;
@@ -2740,21 +2859,34 @@ async function downloadMix() {
   try {
     const chunks = [];
     let offset = 0;
-    let total;
+    let total = mix.file_size_bytes;
+    let lastPercent = -1;
     do {
       const page = await api('audio_read', {
         project_id: mix.pid, relative_path: mix.path, offset, limit: 25500, preview: false,
       });
       if (mix !== lastMix || !isCurrent(mix.pid)) return;
+      if (page.total_bytes > MAX_BROWSER_MIX_BYTES) {
+        mix.file_size_bytes = page.total_bytes;
+        mix.resolved_path = page.resolved_path || mix.resolved_path;
+        return showMixOnDisk(mix);
+      }
       total ??= page.total_bytes;
-      const bytes = Uint8Array.from(atob(page.base64), c => c.charCodeAt(0));
-      if (!bytes.length || page.total_bytes !== total || page.next_offset !== offset + bytes.length
+      if (!Number.isSafeInteger(total) || total <= 0 || total !== page.total_bytes) {
+        throw new Error('The mix size changed. Render again before downloading.');
+      }
+      const raw = atob(page.base64);
+      const bytes = new Uint8Array(raw.length);
+      for (let i = 0; i < raw.length; i++) bytes[i] = raw.charCodeAt(i);
+      if (!bytes.length || page.next_offset !== offset + bytes.length
           || page.next_offset > total || page.done !== (page.next_offset === total)) {
         throw new Error('Incomplete mix download. Retry Download Mix.');
       }
       chunks.push(bytes);
       offset = page.next_offset;
-      showBanner(`Downloading mix · ${Math.floor(100 * offset / total)}%`);
+      const percent = Math.floor(100 * offset / total);
+      if (percent !== lastPercent) showBanner(`Downloading mix · ${percent}%`);
+      lastPercent = percent;
     } while (offset < total);
     const name = mix.path.split('/').pop();
     const type = /\.flac$/i.test(name) ? 'audio/flac' : 'audio/wav';
@@ -2945,7 +3077,7 @@ async function auditionTake(projectId, candidate, button) {
     const buffer = await engine.loadAudioBuffer(
       ref,
       (audio_ref_id, offset) => api('audio_read', {
-        project_id: projectId, audio_ref_id, offset, limit: 25500, preview: true,
+        project_id: projectId, audio_ref_id, offset, limit: 25500, preview: monitorQuality === 'preview',
       }),
       playbackAudio().allNeeded,
     );
@@ -3045,6 +3177,16 @@ async function splitAudio(projectId, clipId, audioRefId, startTick, quality) {
 }
 
 function wireEvents() {
+  // The separate engine catalogue constructs a styled preset selector. Keep
+  // the mounted control on the same external stylesheet as the other fields.
+  const engines = $('engines-list');
+  if (engines && typeof MutationObserver === 'function') {
+    new MutationObserver(() => {
+      for (const preset of engines.querySelectorAll('select[aria-label="SoundFont preset"][style]')) {
+        preset.removeAttribute('style');
+      }
+    }).observe(engines, { childList: true });
+  }
   wireTrackTools();
   wirePads();
   $('roll-grid').addEventListener('change', e => pianoRoll.setGridDivision(Number(e.target.value)));
@@ -3113,10 +3255,7 @@ function wireEvents() {
       showBanner('Select a clip and position the playhead inside it to split.');
       return;
     }
-    const cut = arrangement.cursorTick > (clip.start_tick || 0) + 60 && arrangement.cursorTick < (clip.start_tick || 0) + (clip.length_ticks || 0) - 60
-      ? arrangement.cursorTick
-      : Math.round((clip.start_tick || 0) + (clip.length_ticks || TICKS_PER_BAR) * 0.5);
-    splitClipAtTick(clip, cut);
+    splitClipAtTick(clip, arrangement.cursorTick);
   });
   $('btn-dup-clip')?.addEventListener('click', () => duplicateSelectedClip());
   $('btn-del-clip')?.addEventListener('click', () => deleteSelectedClip());
@@ -3511,8 +3650,12 @@ function wireEvents() {
       if (!isCurrent(targetPid)) return;
       if (r.cancelled) return report('Render cancelled.');
       if (!r.done || !r.relative_path) throw new Error('Render did not return an audio file.');
-      lastMix = { pid: targetPid, path: r.relative_path };
+      lastMix = {
+        pid: targetPid, path: r.relative_path, file_size_bytes: r.file_size_bytes,
+        resolved_path: r.resolved_path || r.output_path,
+      };
       labs.setLastWav(r.relative_path);
+      if (lastMix.file_size_bytes > MAX_BROWSER_MIX_BYTES) return showMixOnDisk(lastMix);
       report(`Mix ready · ${r.relative_path} · ${r.duration_s}s · Peak ${r.peak_dbfs} dBFS. Choose Download Mix to save a copy.`);
     } catch (err) {
       report(err.message, true);
@@ -3553,15 +3696,11 @@ function wireEvents() {
   });
 
   // Transport Buttons
+  syncMonitorQuality();
+  $('btn-monitor-quality')?.addEventListener('click', toggleMonitorQuality);
   $('btn-rtz')?.addEventListener('click', () => {
-    arrangement.cursorTick = 0;
-    arrangement.setSelection(null);
-    updateOledCounter(0);
-    if (engine.playing) {
-      startTransport(0).catch((err) => showBanner(err.message, true));
-    } else {
-      arrangement.draw();
-    }
+    arrangement.scrollToTick(0);
+    return commitSeek(0);
   });
 
   $('btn-play')?.addEventListener('click', () => {
@@ -3659,12 +3798,8 @@ function wireEvents() {
     if (raw === '') return;
     const tick = Number(raw);
     if (!Number.isFinite(tick) || tick < 0) return;
-    arrangement.cursorTick = tick;
     arrangement.scrollToTick(tick, 0.15);
-    updateOledCounter(tick);
-    if (engine.playing) {
-      startTransport(tick / STEP_TICKS).catch((err) => showBanner(err.message, true));
-    }
+    return commitSeek(tick);
   });
 
   $('btn-add-track')?.addEventListener('click', async () => {
@@ -3898,7 +4033,8 @@ function wireEvents() {
   });
 
   window.addEventListener('resize', () => {
-    arrangement.draw();
+    arrangement.resize();
+    metersChanged = true;
     if (dockOpen && dockTab === 'roll') {
       pianoRoll._syncSizes();
       pianoRoll.draw();
@@ -3914,37 +4050,22 @@ function wireEvents() {
 // 60fps Hardware Visualization, Vertical Meters, Live GR & Smooth Playhead
 // ============================================================================
 function startVisualLoop() {
-  let lastEqFrame = -Infinity;
+  let lastMeterFrame = -Infinity;
+  let revision = -1;
+  let settling = false;
   const frame = (nowMs) => {
-    scopeViz.render(engine, nowMs);
-
-    for (const [tid, els] of trackMeterEls) {
-      const st = trackMeterStates.get(tid);
-      if (!st) continue;
-      const sample = engine.getTrackMeter(tid);
-      st.update(sample.l, sample.r);
-      if (els.vertCanvas) drawVerticalStereoLedMeter(els.vertCanvas, st, 18);
-      if (dockOpen && dockTab === 'mix' && els.mixCanvas) {
-        drawVerticalStereoLedMeter(els.mixCanvas, st, 20);
-      }
+    requestAnimationFrame(frame);
+    if (document.hidden) return;
+    const playing = engine.playing;
+    if (playing) arrangement.setPlayhead(engine.getFractionalStep());
+    arrangement.flushFrame(nowMs);
+    if ((playing && !arrangement.isScrubbing) || pendingScrubTick !== null) {
+      updateOledCounter(pendingScrubTick ?? arrangement.visualTick);
+      pendingScrubTick = null;
     }
 
-    const mSample = engine.getMasterMeter();
-    masterMeterState.update(mSample.l, mSample.r);
-    drawStereoLedMeter($('master-vu'), masterMeterState, 24);
-
-    if (dockOpen && dockTab === 'fx' && selectedTrackId && nowMs - lastEqFrame >= 1000 / 60 - 0.5) {
-      lastEqFrame = nowMs;
-      drawVisualEqCurve();
-      const gr = engine.getTrackReductionDb(selectedTrackId);
-      $('fx-gr-readout').textContent = `GR: ${gr.toFixed(1)} dB`;
-    }
-
-    if (engine.playing) {
-      const fracStep = engine.getFractionalStep();
-      arrangement.setPlayhead(fracStep);
-      updateOledCounter(fracStep * STEP_TICKS);
-      if (dockOpen && dockTab === 'roll') pianoRoll.setPlayhead(fracStep);
+    if (playing) {
+      if (dockOpen && dockTab === 'roll') pianoRoll.setPlayhead(arrangement.visualTick / STEP_TICKS, true);
     } else if (dockOpen && dockTab === 'roll' && pianoRoll.activePitches.size > 0) {
       const now = performance.now();
       let changed = false;
@@ -3957,7 +4078,34 @@ function startVisualLoop() {
       if (changed) pianoRoll._drawKeys();
     }
 
-    requestAnimationFrame(frame);
+    const active = playing || takePreview || liveUntil > Date.now();
+    const refresh = metersChanged || revision !== canvasSizeRevision();
+    if (!refresh && ((!active && !settling) || nowMs - lastMeterFrame < 32)) return;
+    lastMeterFrame = nowMs;
+    revision = canvasSizeRevision();
+    metersChanged = false;
+    settling = false;
+    scopeViz.render(engine, nowMs);
+    for (const [tid, els] of trackMeterEls) {
+      const st = trackMeterStates.get(tid);
+      if (!st || (!refresh && !active && st.settled)) continue;
+      const sample = engine.getTrackMeter(tid);
+      st.update(sample.l, sample.r);
+      settling ||= !st.settled;
+      if (els.vertCanvas) drawVerticalStereoLedMeter(els.vertCanvas, st, 18);
+      if (dockOpen && dockTab === 'mix' && els.mixCanvas) drawVerticalStereoLedMeter(els.mixCanvas, st, 20);
+    }
+    if (refresh || active || !masterMeterState.settled) {
+      const sample = engine.getMasterMeter();
+      masterMeterState.update(sample.l, sample.r);
+      settling ||= !masterMeterState.settled;
+      drawStereoLedMeter($('master-vu'), masterMeterState, 24);
+    }
+    if (dockOpen && dockTab === 'fx' && selectedTrackId && !$('dock-panel-fx').hidden) {
+      drawVisualEqCurve();
+      const gr = `GR: ${engine.getTrackReductionDb(selectedTrackId).toFixed(1)} dB`;
+      if ($('fx-gr-readout').textContent !== gr) $('fx-gr-readout').textContent = gr;
+    }
   };
   requestAnimationFrame(frame);
 }
@@ -4027,6 +4175,7 @@ const labs = wireLabs({
   getCursorTick: () => arrangement.cursorTick,
   insertChordEvents: insertChordEventsIntoActiveTrack,
   auditionNotes: (midiNotes) => {
+    liveUntil = Date.now() + 1000;
     const activeTrack = tracks.find((t) => t.id === selectedTrackId);
     for (const pitch of (midiNotes || []).slice(0, 6)) {
       engine.playNote(activeTrack?.voice || 'synth', pitch, 0.45, 92, (activeTrack?.gain ?? 0.8) * 0.65, activeTrack?.id);
