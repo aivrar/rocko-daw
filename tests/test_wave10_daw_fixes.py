@@ -163,7 +163,7 @@ class Wave10DawFixesTests(unittest.TestCase):
         self.assertNotRegex(html, r"\bstyle\s*=")
         self.assertNotRegex(html, r"\bon[a-z]+\s*=")
         manifest = json.loads((ROOT / "rocko-app.json").read_text(encoding="utf-8"))
-        self.assertEqual(manifest["version"], "1.5.0")
+        self.assertEqual(manifest["version"], "1.5.1")
 
 
 if __name__ == "__main__":

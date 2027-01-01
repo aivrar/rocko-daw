@@ -217,7 +217,7 @@ class ContextAndManifestTests(unittest.TestCase):
         path = ROOT / "rocko-app.json"
         manifest = json.loads(path.read_text(encoding="utf-8"))
         self.assertLessEqual(path.stat().st_size,65536)
-        self.assertEqual(manifest["version"],"1.5.0")
+        self.assertEqual(manifest["version"],"1.5.1")
         self.assertEqual(len(manifest["tools"]),34)
         self.assertEqual(manifest["python"]["requirements"],[])
         docs = (ROOT/"docs/SKILL.md").read_text(encoding="utf-8")

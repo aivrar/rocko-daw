@@ -189,8 +189,8 @@ def _session_parts(spec, brief):
                   [{"type":"highpass", "params":{"frequency":200}}, {"type":"eq3", "params":{"mid_gain":-1.5,"mid_freq":320}}], motif),
             _part("texture", "Texture", "dark_drone", "fx", .29, (0,2,3,4,5),
                   [{"type":"highpass", "params":{"frequency":240}}, {"type":"eq3", "params":{"mid_gain":-3,"mid_freq":380}}], texture),
-            _part("lift", "Lift", "noise_riser", "riser", .68, (3,), [{"type":"highpass", "params":{"frequency":320}}], lift),
-            _part("accent", "Accent", "sub_impact", "impact", .88, (4,), [{"type":"highpass", "params":{"frequency":130}}], accent),
+            _part("lift", "Lift", "noise_riser", "riser", .68, (1,3), [{"type":"highpass", "params":{"frequency":320}}], lift),
+            _part("accent", "Accent", "sub_impact", "impact", .88, (2,4), [{"type":"highpass", "params":{"frequency":130}}], accent),
             _part("perc", "Perc", "industrial_perc", "perc", .85, (2,4), [{"type":"highpass", "params":{"frequency":260}}], tops),
         ]
         for item in tracks:
@@ -222,9 +222,18 @@ def build_session_plan(app_dir: Path, proj: dict, args: dict) -> dict:
     chords = theory.generate_progression(chord_args)["chords"]
     parts = _session_parts(spec, brief)
     if minimal:
-        breakdown = min(8, max(4, bars // 8))
-        peak = bars - max(8, bars // 8)
-        boundaries = (0, bars // 8, bars // 4, peak - breakdown, peak, bars - max(2, bars // 16))
+        # Tight Berlin minimal pacing: transitions every 8-16 bars (64 bars -> 8/8/16/8/16/8).
+        intro_b = max(4, bars // 8)
+        build_b = max(4, bars // 8)
+        groove_b = max(8, bars // 4)
+        break_b = max(4, bars // 8)
+        outro_b = max(4, bars // 8)
+        peak_start = intro_b + build_b + groove_b + break_b
+        outro_start = bars - outro_b
+        if peak_start < outro_start:
+            boundaries = (0, intro_b, intro_b + build_b, intro_b + build_b + groove_b, peak_start, outro_start)
+        else:
+            boundaries = tuple(bars * part // 8 for part in (0, 1, 2, 4, 5, 7))
     else:
         boundaries = tuple(bars * part // 8 for part in (0,1,2,4,5,7))
     if len(set(boundaries)) != 6 or tuple(sorted(boundaries)) != boundaries:
@@ -236,6 +245,9 @@ def build_session_plan(app_dir: Path, proj: dict, args: dict) -> dict:
             start, end = ticks[section:section + 2]
             if item["id"] == "kick" or minimal and item["id"] == "bass":
                 start = max(start, (brief["kick_entry_bar"] - 1) * BAR)
+            if minimal and item["id"] == "perc" and section == 2 and (end - start) >= 12 * BAR:
+                # Enter perc halfway through Groove (e.g. bar 25) for an 8-bar kinetic lift.
+                start += ((end - start) // (2 * BAR)) * BAR
             if item["id"] == "lift":
                 start = max(start, end - BAR)
             if item["id"] == "accent":
@@ -735,13 +747,13 @@ def revise_session(con, proj, args):
                     for point in lane["points"]:
                         point["value"] = max(.65,point["value"])
                 main._put_record(con,pid,"automation",automation.normalize_lane(lane))
-                track["gain"] = min(.7,max(.55,track.get("gain",.55)))
+                track["gain"] = min(1.35,max(.85,track.get("gain",1.15)))
             elif role == "kick" and brief["drive"] >= .75:
-                track["gain"] = min(.95,max(.85,track.get("gain",.85)))
+                track["gain"] = min(1.55,max(1.15,track.get("gain",1.35)))
             elif brief["darkness"] >= .78 and role in FOREGROUND_ROLES | {"fx","perc","hats"}:
-                _set_effect(track,"highpass",{"frequency":300 if role in {"pad","fx"} else 220})
+                _set_effect(track,"highpass",{"frequency":260 if role in {"pad","fx"} else 200})
                 if role in FOREGROUND_ROLES | {"fx"}:
-                    _set_effect(track,"lowpass",{"frequency":1800 if role != "pad" else 1400})
+                    _set_effect(track,"lowpass",{"frequency":2400 if role != "pad" else 1600})
                     if role in {"pad","fx"}:
                         track["gain"] = min(.30,track.get("gain",.30))
             else:
@@ -755,7 +767,7 @@ def revise_session(con, proj, args):
                 if roles.get(lane["track_id"]) not in FOREGROUND_ROLES | {"fx"} or lane["param"] not in {"lowpass_hz","highpass_hz"}:
                     continue
                 for point in lane["points"]:
-                    point["value"] = min(1800,point["value"]) if lane["param"]=="lowpass_hz" else max(220,point["value"])
+                    point["value"] = min(2600,point["value"]) if lane["param"]=="lowpass_hz" else max(200,point["value"])
                 main._put_record(con,pid,"automation",automation.normalize_lane(lane))
             changes.append("Darkened music filters and removed low-mid competition")
         main._validate_integrity(con,pid)
