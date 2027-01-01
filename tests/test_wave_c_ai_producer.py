@@ -366,7 +366,10 @@ class ProducerTests(unittest.TestCase):
             self.assertEqual(other["error"]["code"], "daw.request_conflict")
             analyze.assert_not_called()
         ref = records(self.ctx, self.pid, "audio_refs")[0]
-        self.assertEqual(ref["analysis"], {k: saved[k] for k in producer.SUMMARY_FIELDS})
+        self.assertEqual(ref["analysis"], {k: saved[k] for k in producer.ANALYSIS_SAVE_FIELDS if k in saved and saved[k] is not None})
+        self.assertIn("rms_dbfs", ref["analysis"])
+        self.assertIn("key_confidence", ref["analysis"])
+        self.assertIn("bpm_confidence", ref["analysis"])
         self.assertEqual(saved["revision"], wav["revision"] + 1)
         split = self.invoke("stem_split", quality_mode="instant_dsp", place_on_tracks=False, **by_id)
         self.assertEqual(split["separator_used"], "instant_dsp")
@@ -379,6 +382,6 @@ def test_manifest_limit_and_host():
     assert schema["properties"]["expected_revision"] == {"type": "integer", "minimum": 1}
     assert schema["properties"]["request_id"] == {"type": "string", "maxLength": 128}
     assert not {"request_id", "expected_revision"}.intersection(schema.get("required", []))
-    assert json.loads(MANIFEST.read_text(encoding="utf-8"))["version"] == "1.5.1"
+    assert json.loads(MANIFEST.read_text(encoding="utf-8"))["version"] == "1.5.2"
     if load_manifest_file:
-        assert load_manifest_file(MANIFEST, expected_app_id="rocko-daw").version == "1.5.1"
+        assert load_manifest_file(MANIFEST, expected_app_id="rocko-daw").version == "1.5.2"

@@ -803,38 +803,55 @@ def _synth_techno_loop(
         right = _apply_biquad(right, "lowpass", 4600.0, 0.8, sr)
 
     elif preset == "phrygian_stab":
-        # Authentic Berlin dub-techno chord stab honoring requested scale (major 9th vs minor 9th)
-        # with snappy per-stab resonant lowpass envelope + darkening stereo ping-pong tape delay!
+        # Authentic Berlin dub-techno chord stab strictly honoring requested scale,
+        # evolving across 4-bar dark dub cadences with smooth SVF pluck + darkening stereo tape echoes.
         step_sec = beat_sec / 4.0
-        stab_steps = (3, 19)  # Sparse hypnotic syncopation across 2 bars
-        chord_semis = (0, 4, 7, 11, 14) if (4 in scale_ivs and 3 not in scale_ivs) else (0, 3, 7, 10, 14)
-        chord_ratios = [2.0 ** (st / 12.0) for st in chord_semis]
+        stab_steps = (3, 19, 35, 51)
+        is_major_3rd = (4 in scale_ivs and 3 not in scale_ivs)
+        is_phrygian = (1 in scale_ivs and 3 in scale_ivs)
+        if is_major_3rd:
+            seventh = scale_ivs[6] if len(scale_ivs) > 6 else 11
+            chord_a = (0, 4, 7, seventh, 14)
+            chord_b = (scale_ivs[5], 12, 16, 19)
+        elif is_phrygian:
+            # Strictly inside Phrygian (0,1,3,5,7,8,10): dark i m7(add11) alternating with brooding bII maj7
+            chord_a = (0, 3, 7, 10, 17)
+            chord_b = (1, 5, 8, 12, 15)
+        else:
+            chord_a = (0, 3, 7, 10, 14)
+            chord_b = (scale_ivs[5], 12, 15, 19)
+        ratios_a = [2.0 ** (st / 12.0) for st in chord_a]
+        ratios_b = [2.0 ** (st / 12.0) for st in chord_b]
         num_steps = int(math.ceil(total_beats * 4.0))
         for s in range(num_steps):
-            if (s % 32) not in stab_steps:
+            step_in_cycle = s % 64
+            if step_in_cycle not in stab_steps:
                 continue
+            chord_ratios = ratios_b if step_in_cycle == 51 else ratios_a
             # Primary plucked stab + 5 progressively darker dotted-eighth stereo tape echoes
             for echo_idx in range(6):
                 estart = int(round((s + echo_idx * 3) * step_sec * sr))
                 if estart >= n:
                     break
                 elen = min(n - estart, int(round(beat_sec * 0.95 * sr)))
-                egain = 0.52 * (0.62 ** echo_idx)
+                egain = 0.50 * (0.62 ** echo_idx)
                 pan_l = 0.78 if (echo_idx % 2 == 0) else 0.34
                 pan_r = 0.34 if (echo_idx % 2 == 0) else 0.78
-                # Each tape echo gets progressively darker & warmer!
-                peak_fc = max(320.0, 2200.0 * (0.72 ** echo_idx))
-                base_fc = max(180.0, 310.0 * (0.85 ** echo_idx))
+                peak_fc = max(300.0, 2000.0 * (0.72 ** echo_idx))
+                base_fc = max(175.0, 300.0 * (0.85 ** echo_idx))
                 phases_l = [rng.uniform(0.0, 1.0) for _ in chord_ratios]
                 phases_r = [rng.uniform(0.0, 1.0) for _ in chord_ratios]
                 ic1l = ic2l = ic1r = ic2r = 0.0
                 for i in frame_indices(elen):
                     t = i / float(sr)
                     amp_env = math.exp(-t * 5.2) * min(1.0, t / 0.004)
+                    rel_f = min(elen // 2, max(1, int(round(0.006 * sr))))
+                    if i >= elen - rel_f:
+                        amp_env *= max(0.0, (elen - 1 - i) / float(rel_f))
                     flt_env = math.exp(-t * 14.0)
                     fc = base_fc + (peak_fc - base_fc) * flt_env
                     g = math.tan(math.pi * min(sr * 0.42, fc) / float(sr))
-                    k = 1.0 / 1.45
+                    k = 1.0 / 1.35
                     a1 = 1.0 / (1.0 + g * (g + k))
                     a2 = g * a1
                     a3 = g * a2
@@ -851,7 +868,6 @@ def _synth_techno_loop(
                         sawr = 2.0 * phases_r[idx_c] - 1.0 - _polyblep(phases_r[idx_c], dtr)
                         xl += sawl * 0.22
                         xr += sawr * 0.22
-                    # Per-sample TPT SVF lowpass
                     v3l = xl - ic2l
                     v1l = a1 * ic1l + a2 * v3l
                     v2l = ic2l + a2 * ic1l + a3 * v3l
@@ -868,34 +884,59 @@ def _synth_techno_loop(
         right = _apply_biquad(right, "highpass", 210.0, 0.707, sr)
 
     elif preset == "acid_ostinato":
-        # Hypnotic minimal techno modular bass-sequence: sparse groove with 50% rests,
-        # 1-3 dark root/b2/5th tension notes, and snappy per-note analog SVF filter pluck!
+        # Evolving 4-bar hypnotic minimal techno modular sequence locked strictly to scale_ivs:
+        # sparse groove with ~55% rests, dark root/bII/bIII/bVI tension across 64 steps, smooth Q <= 1.55.
         step_sec = beat_sec / 4.0
         num_steps = int(math.ceil(total_beats * 4.0))
-        # Sparse 16-step hypnotic techno pattern (None = rest -> creates real club groove!)
-        pattern = (0, None, None, 0, None, None, 1, None, None, 0, None, None, 0, None, 4, None)
-        accents = (1, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 1, 0, 0, 0)
+        pattern = (
+            # Bar 1: dark pedal + bII tension + fifth
+            0, None, None, 0, None, None, 1, None, None, 0, None, None, 0, None, 4, None,
+            # Bar 2: call-and-response with bIII + fourth
+            0, None, None, 2, None, None, 1, None, None, 0, None, 3, None, None, 0, None,
+            # Bar 3: deeper hypnotic turn through bVI -> fifth -> bIII -> bII
+            0, None, 0, None, None, None, 5, None, None, 4, None, None, 2, None, 1, None,
+            # Bar 4: brooding resolution with subtle turnaround lift
+            0, None, None, 1, None, None, 0, None, None, 4, None, None, 1, None, 0, None,
+        )
+        accents = (
+            1, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 1, 0, 0, 0,
+            1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0,
+            1, 0, 0, 0, 0, 0, 1, 0, 0, 1, 0, 0, 0, 0, 1, 0,
+            1, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 1, 0, 1, 0,
+        )
         ph_l = 0.0
         ph_r = 0.0
         ic1l = ic2l = ic1r = ic2r = 0.0
         cur_freq = base_hz * 2.0
+        cycle_steps = max(16, min(64, num_steps))
         for s in range(num_steps):
-            deg = pattern[s % len(pattern)]
+            idx = s % 64
+            deg = pattern[idx]
             if deg is None:
                 continue
-            accent = accents[s % len(accents)]
+            accent = accents[idx]
             start = int(round(s * step_sec * sr))
-            hlen = min(n - start, int(round(step_sec * (1.15 if accent else 0.78) * sr)))
+            hlen = min(n - start, int(round(step_sec * (1.25 if accent else 0.82) * sr)))
             semi = scale_ivs[deg % len(scale_ivs)]
-            target_freq = base_hz * 2.0 * (2.0 ** (semi / 12.0))
-            peak_fc = 1650.0 if accent else 620.0
+            oct_mult = 2.0 if idx in (46, 62) else 1.0
+            target_freq = base_hz * 2.0 * oct_mult * (2.0 ** (semi / 12.0))
+            phrase_lfo = 0.82 + 0.36 * (0.5 - 0.5 * math.cos(2.0 * math.pi * (s % cycle_steps) / float(cycle_steps)))
+            peak_fc = (1520.0 if accent else 640.0) * phrase_lfo
             base_fc = 165.0
-            q_val = 2.4 if accent else 1.4
+            q_val = 1.55 if accent else 1.15
             k = 1.0 / q_val
+            a1 = a2 = a3 = 0.0
+            rel_frames = min(hlen // 2, max(1, int(round(0.010 * sr))))
             for i in frame_indices(hlen):
                 t = i / float(sr)
-                # Subtle analog pitch glide
-                cur_freq += (target_freq - cur_freq) * 0.008
+                if (i & 7) == 0:
+                    cur_freq += (target_freq - cur_freq) * 0.062
+                    f_env = math.exp(-t * (15.0 if accent else 22.0))
+                    fc = base_fc + (peak_fc - base_fc) * f_env
+                    g = math.tan(math.pi * min(sr * 0.42, fc) / float(sr))
+                    a1 = 1.0 / (1.0 + g * (g + k))
+                    a2 = g * a1
+                    a3 = g * a2
                 dtl = cur_freq / sr
                 dtr = (cur_freq * 1.003) / sr
                 ph_l = (ph_l + dtl) % 1.0
@@ -905,13 +946,6 @@ def _synth_techno_loop(
                 sub = math.sin(2.0 * math.pi * ph_l) * 0.35
                 xl = sawl * 0.65 + sub
                 xr = sawr * 0.65 + sub
-                # Per-note snappy filter envelope (plucks organically, zero static resonance hum!)
-                f_env = math.exp(-t * (16.0 if accent else 24.0))
-                fc = base_fc + (peak_fc - base_fc) * f_env
-                g = math.tan(math.pi * min(sr * 0.42, fc) / float(sr))
-                a1 = 1.0 / (1.0 + g * (g + k))
-                a2 = g * a1
-                a3 = g * a2
                 v3l = xl - ic2l
                 v1l = a1 * ic1l + a2 * v3l
                 v2l = ic2l + a2 * ic1l + a3 * v3l
@@ -922,42 +956,103 @@ def _synth_techno_loop(
                 v2r = ic2r + a2 * ic1r + a3 * v3r
                 ic1r = 2.0 * v1r - ic1r
                 ic2r = 2.0 * v2r - ic2r
-                amp = math.exp(-t * (11.0 if accent else 19.0)) * min(1.0, t / 0.002) * (0.72 if accent else 0.46)
-                left[start + i] += math.tanh(v2l * 1.4) * amp
-                right[start + i] += math.tanh(v2r * 1.4) * amp
+                if i < hlen - rel_frames:
+                    rel = 1.0
+                else:
+                    rel = 0.5 - 0.5 * math.cos(math.pi * max(0.0, (hlen - 1 - i) / float(rel_frames)))
+                amp = math.exp(-t * (10.5 if accent else 18.0)) * min(1.0, t / 0.002) * rel * (0.58 if accent else 0.38)
+                left[start + i] += math.tanh(v2l * 1.35) * amp
+                right[start + i] += math.tanh(v2r * 1.35) * amp
         left = _apply_biquad(left, "highpass", 130.0, 0.707, sr)
         right = _apply_biquad(right, "highpass", 130.0, 0.707, sr)
 
     elif preset == "dark_drone":
-        # Airy, high-passed dark warehouse atmosphere (HP 240 Hz, LP 1500 Hz, ZERO low hum!)
-        # Gentle octave+fifth shimmer + filtered cavernous stereo air breathing slowly over the loop.
-        f1 = mid_hz * 1.0  # Mid-register root (~349 Hz), completely clear of 40-150 Hz sub/hum band!
-        f2 = f1 * 1.500  # Pure fifth
-        f3 = f1 * 2.000  # Octave
-        # Pink-ish filtered noise state for dark warehouse room air
-        p_l = p_r = 0.0
+        # Brooding, evolving analog sub-harmonic low-drone + dark modal overtones strictly locked to scale_ivs:
+        # mono-coherent root (F2) + fifth (C3) below 150 Hz (zero mono phase cancellation!),
+        # stereo upper octave + slow breathing bII/bIII/bVI modal shimmer + cavern air, smooth SVF (Q=1.15).
+        f0 = base_hz * 2.0  # Brooding low-octave chest fundamental (~87.3 Hz for F2, clear of 44 Hz kick sub)
+        f_fifth = f0 * 1.500
+        f_oct = f0 * 2.000
+        deg1_ratio = 2.0 ** (scale_ivs[1] / 12.0)
+        deg2_ratio = 2.0 ** (scale_ivs[2] / 12.0)
+        deg5_ratio = 2.0 ** (scale_ivs[5] / 12.0)
+        f_m1 = f_oct * deg1_ratio
+        f_m2 = f_oct * deg2_ratio
+        f_m5 = f_oct * deg5_ratio
         dur_s = max(1.0, total_beats * beat_sec)
+        ph_a0 = ph_b0 = ph_a5 = ph_b5 = ph_oct_l = ph_oct_r = 0.0
+        ic1l = ic2l = ic1r = ic2r = 0.0
+        p_l = p_r = p_lp_l = p_lp_r = 0.0
+        k = 1.0 / 1.15
+        dt_a0 = (f0 * 0.9991) / sr
+        dt_b0 = (f0 * 1.0009) / sr
+        dt_a5 = (f_fifth * 0.9993) / sr
+        dt_b5 = (f_fifth * 1.0007) / sr
+        dt_oct_l = (f_oct * 0.9985) / sr
+        dt_oct_r = (f_oct * 1.0015) / sr
+        a1 = a2 = a3 = 0.0
+        breath = sw_a = sw_b = sw_c = 0.5
         for i in frame_indices(n):
             t = i / float(sr)
-            breath = 0.55 + 0.45 * math.sin(2.0 * math.pi * t / dur_s - 0.5 * math.pi)
-            p_l = p_l * 0.92 + rng.uniform(-1.0, 1.0) * 0.08
-            p_r = p_r * 0.92 + rng.uniform(-1.0, 1.0) * 0.08
-            pad_l = (
-                math.sin(2.0 * math.pi * (f1 * 0.9985) * t) * 0.16
-                + math.sin(2.0 * math.pi * (f2 * 1.0018) * t) * 0.11
-                + math.sin(2.0 * math.pi * (f3 * 0.999) * t) * 0.06
-            ) * breath
-            pad_r = (
-                math.sin(2.0 * math.pi * (f1 * 1.0015) * t) * 0.16
-                + math.sin(2.0 * math.pi * (f2 * 0.9982) * t) * 0.11
-                + math.sin(2.0 * math.pi * (f3 * 1.001) * t) * 0.06
-            ) * (1.1 - 0.45 * breath)
-            left[i] = (pad_l + p_l * 0.42 * breath) * 0.55
-            right[i] = (pad_r + p_r * 0.42 * breath) * 0.55
-        left = _apply_biquad(left, "highpass", 240.0, 0.707, sr)
-        right = _apply_biquad(right, "highpass", 240.0, 0.707, sr)
-        left = _apply_biquad(left, "lowpass", 1500.0, 0.8, sr)
-        right = _apply_biquad(right, "lowpass", 1500.0, 0.8, sr)
+            if (i & 31) == 0:
+                cycle = 2.0 * math.pi * t / dur_s
+                breath = 0.62 + 0.38 * math.sin(cycle - 0.5 * math.pi)
+                sw_a = 0.5 + 0.5 * math.sin(cycle)
+                sw_b = 0.5 + 0.5 * math.sin(cycle + 2.094395)
+                sw_c = 0.5 + 0.5 * math.sin(cycle + 4.18879)
+                fc = 260.0 + 640.0 * (0.5 - 0.5 * math.cos(cycle))
+                g = math.tan(math.pi * min(sr * 0.42, fc) / float(sr))
+                a1 = 1.0 / (1.0 + g * (g + k))
+                a2 = g * a1
+                a3 = g * a2
+            ph_a0 = (ph_a0 + dt_a0) % 1.0
+            ph_b0 = (ph_b0 + dt_b0) % 1.0
+            ph_a5 = (ph_a5 + dt_a5) % 1.0
+            ph_b5 = (ph_b5 + dt_b5) % 1.0
+            ph_oct_l = (ph_oct_l + dt_oct_l) % 1.0
+            ph_oct_r = (ph_oct_r + dt_oct_r) % 1.0
+            saw_a0 = 2.0 * ph_a0 - 1.0 - _polyblep(ph_a0, dt_a0)
+            saw_b0 = 2.0 * ph_b0 - 1.0 - _polyblep(ph_b0, dt_b0)
+            saw_a5 = 2.0 * ph_a5 - 1.0 - _polyblep(ph_a5, dt_a5)
+            saw_b5 = 2.0 * ph_b5 - 1.0 - _polyblep(ph_b5, dt_b5)
+            # Mono-coherent low-end & octave core (identical L/R below ~185 Hz -> near-0 dB mono loss!)
+            low_mono = (saw_a0 + saw_b0) * 0.16 + (saw_a5 + saw_b5) * 0.085
+            tri_oct_mono = ((1.0 - 4.0 * abs(ph_oct_l - 0.5)) + (1.0 - 4.0 * abs(ph_oct_r - 0.5))) * 0.075
+            modal_l = (
+                math.sin(2.0 * math.pi * (f_m1 * 0.999) * t) * 0.085 * sw_a
+                + math.sin(2.0 * math.pi * (f_m2 * 1.0012) * t) * 0.095 * sw_b
+                + math.sin(2.0 * math.pi * (f_m5 * 0.9988) * t) * 0.080 * sw_c
+            )
+            modal_r = (
+                math.sin(2.0 * math.pi * (f_m1 * 1.001) * t) * 0.085 * sw_b
+                + math.sin(2.0 * math.pi * (f_m2 * 0.9988) * t) * 0.095 * sw_c
+                + math.sin(2.0 * math.pi * (f_m5 * 1.0012) * t) * 0.080 * sw_a
+            )
+            p_l = p_l * 0.94 + rng.uniform(-1.0, 1.0) * 0.06
+            p_r = p_r * 0.94 + rng.uniform(-1.0, 1.0) * 0.06
+            # High-pass stereo cavern air above ~250 Hz so <150 Hz stays rock-solid mono!
+            p_lp_l = p_lp_l * 0.965 + p_l * 0.035
+            p_lp_r = p_lp_r * 0.965 + p_r * 0.035
+            air_l = p_l - p_lp_l
+            air_r = p_r - p_lp_r
+            xl = (low_mono + tri_oct_mono + modal_l) * breath + air_l * 0.28 * breath
+            xr = (low_mono + tri_oct_mono + modal_r) * breath + air_r * 0.28 * breath
+            v3l = xl - ic2l
+            v1l = a1 * ic1l + a2 * v3l
+            v2l = ic2l + a2 * ic1l + a3 * v3l
+            ic1l = 2.0 * v1l - ic1l
+            ic2l = 2.0 * v2l - ic2l
+            v3r = xr - ic2r
+            v1r = a1 * ic1r + a2 * v3r
+            v2r = ic2r + a2 * ic1r + a3 * v3r
+            ic1r = 2.0 * v1r - ic1r
+            ic2r = 2.0 * v2r - ic2r
+            left[i] = math.tanh(v2l * 1.25) * 0.62
+            right[i] = math.tanh(v2r * 1.25) * 0.62
+        left = _apply_biquad(left, "highpass", 65.0, 0.707, sr)
+        right = _apply_biquad(right, "highpass", 65.0, 0.707, sr)
+        left = _apply_biquad(left, "lowpass", 1450.0, 0.75, sr)
+        right = _apply_biquad(right, "lowpass", 1450.0, 0.75, sr)
 
     elif preset == "noise_riser":
         # Audible, smooth dark warehouse noise sweep peaking into the drop downbeat
@@ -1343,10 +1438,14 @@ def prepare_sample(
             raise SamplePrepError("sample.bad_field", "target_bars must be between 0.25 and 64")
         target_bars = float(raw_bars)
 
+    loop_explicit = ("seamless_loop_ms" in args) or ("loop_crossfade_ms" in args)
     loop_ms = args.get("seamless_loop_ms", args.get("loop_crossfade_ms", 0.0))
     if isinstance(loop_ms, bool) or not isinstance(loop_ms, (int, float)) or not (0.0 <= float(loop_ms) <= 500.0):
         raise SamplePrepError("sample.bad_field", "seamless_loop_ms must be between 0 and 500")
     loop_ms_f = float(loop_ms)
+    if (not loop_explicit and place_track_id is not None and synth_preset is not None
+            and synth_preset not in ONE_SHOT_PRESETS and role not in ONE_SHOT_ROLES):
+        loop_ms_f = 40.0
 
     edge_ms = {}
     for fname in ("fade_in_ms", "fade_out_ms"):
@@ -1362,6 +1461,8 @@ def prepare_sample(
         loop_ms_f = 0.0  # A one-shot has no seam to wrap. Its edge fades apply instead.
 
     dsp_applied: list[str] = []
+    inherited_warnings: list[str] = []
+    prior_bleed_gain_db = 0.0
     extra_tail_l: list[float] | None = None
     extra_tail_r: list[float] | None = None
 
@@ -1409,6 +1510,18 @@ def prepare_sample(
             source_rel = str(aref.get("relative_path") or "").strip()
             if role is None and isinstance(aref.get("role"), str) and aref["role"] in SAMPLE_ROLES:
                 role = aref["role"]
+            prior_bleed_gain_db = float(aref.get("bleed_gain_db") or 0.0)
+            for tag in aref.get("dsp_applied") or []:
+                s_tag = str(tag)
+                if s_tag in ("warning:varispeed_tempo_shifted", "warning:bleed_gain_capped"):
+                    if s_tag not in inherited_warnings:
+                        inherited_warnings.append(s_tag)
+                elif s_tag.startswith("pitch:") and s_tag.endswith("st"):
+                    try:
+                        if abs(float(s_tag[6:-2])) >= 0.25 and "warning:varispeed_tempo_shifted" not in inherited_warnings:
+                            inherited_warnings.append("warning:varispeed_tempo_shifted")
+                    except ValueError:
+                        pass
         src_path = _checked_data_file(app_dir, source_rel or "")
         left, right, sr = read_wav_stereo_float(src_path)
         req_sr = args.get("sample_rate")
@@ -1460,6 +1573,8 @@ def prepare_sample(
             left = _resample_linear(left, ratio, src_sr=sr)
             right = _resample_linear(right, ratio, src_sr=sr)
         dsp_applied.append(f"pitch:{float(pitch_st):+.2f}st")
+        if abs(float(pitch_st)) >= 0.25 and (synth_preset is None or target_bars is not None):
+            dsp_applied.append("warning:varispeed_tempo_shifted")
 
     # Cut song-ending fades and silence, which would otherwise dip on every loop pass
     if synth_preset is None and trim_silence is not False and (trim_silence or loop_ms_f > 0.0):
@@ -1561,8 +1676,9 @@ def prepare_sample(
                         right[idx] *= (1.0 - w)
                 dsp_applied.append(f"{fname}:{fval:.1f}")
 
-    # 8. Optional peak normalization (dBFS)
+    # 8. Optional peak normalization (dBFS) with cumulative bleed-gain protection across re-prep passes
     norm_db = args.get("normalize_peak_db")
+    new_bleed_gain_db = prior_bleed_gain_db
     if norm_db is not None:
         if isinstance(norm_db, bool) or not isinstance(norm_db, (int, float)) or not (-24.0 <= float(norm_db) <= 0.0):
             raise SamplePrepError("sample.bad_field", "normalize_peak_db must be between -24 and 0")
@@ -1570,9 +1686,30 @@ def prepare_sample(
         if peak > 1e-6:
             target_lin = 10.0 ** (float(norm_db) / 20.0)
             gain = target_lin / peak
+            if synth_preset is None and len(left) > 0:
+                rms_lin = math.sqrt((math.sumprod(left, left) + math.sumprod(right, right)) / (2.0 * len(left)))
+                rms_dbfs = 20.0 * math.log10(max(1e-9, rms_lin))
+                is_bleed_lineage = (rms_dbfs < -32.0) or (prior_bleed_gain_db > 0.0) or ("warning:bleed_gain_capped" in inherited_warnings)
+                if is_bleed_lineage:
+                    remaining_db = max(0.0, 14.0 - prior_bleed_gain_db)
+                    max_bleed_gain = 10.0 ** (remaining_db / 20.0)
+                    if gain > max_bleed_gain:
+                        gain = max_bleed_gain
+                        if "warning:bleed_gain_capped" not in dsp_applied:
+                            dsp_applied.append("warning:bleed_gain_capped")
+                    applied_db = 20.0 * math.log10(max(1e-9, gain))
+                    new_bleed_gain_db = round(prior_bleed_gain_db + max(0.0, applied_db), 2)
             left = [x * gain for x in left]
             right = [x * gain for x in right]
             dsp_applied.append(f"norm:{float(norm_db):.1f}dbfs")
+
+    for wtag in inherited_warnings:
+        if wtag not in dsp_applied:
+            dsp_applied.append(wtag)
+    if len(dsp_applied) > 16:
+        warns = [t for t in dsp_applied if t.startswith("warning:")]
+        others = [t for t in dsp_applied if not t.startswith("warning:")]
+        dsp_applied = others[: max(0, 16 - len(warns))] + warns[:16]
 
     _check_synth_deadline(deadline)
     # Stage the WAV before acquiring the SQLite writer lock.
@@ -1611,6 +1748,10 @@ def prepare_sample(
         aref_rec["source_audio_ref_id"] = source_aref_id
     if synth_preset:
         aref_rec["synth_preset"] = synth_preset
+        aref_rec["root"] = root
+        aref_rec["scale"] = scale
+    if new_bleed_gain_db > 0.0:
+        aref_rec["bleed_gain_db"] = new_bleed_gain_db
 
     place_clip_id: str | None = None
     try:

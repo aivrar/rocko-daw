@@ -1800,7 +1800,7 @@ def media_analyze(con, a, folder, *, ro=False):
         return dict(result, project_id=pid, revision=rev)
 
     def persist(con, _):
-        ref["analysis"] = {key: metrics[key] for key in producer.SUMMARY_FIELDS}
+        ref["analysis"] = {key: metrics[key] for key in producer.ANALYSIS_SAVE_FIELDS if key in metrics and metrics[key] is not None}
         _put_record(con, pid, "audio_refs", ref)
         return result
 

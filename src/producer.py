@@ -5,6 +5,7 @@ from contextlib import closing, suppress
 from copy import deepcopy
 import hashlib
 import json
+import math
 from pathlib import Path
 import re
 import sqlite3
@@ -187,8 +188,10 @@ def _session_parts(spec, brief):
                   [{"type":"saturator", "params":{"wet":.22}}, {"type":"compressor", "params":{"threshold":-22,"ratio":5.5,"attack":.003,"release":.12}}], bass),
             _part("motif", "Motif", "acid_ostinato", "synth", 1.05, (1,2,3,4,5),
                   [{"type":"highpass", "params":{"frequency":200}}, {"type":"eq3", "params":{"mid_gain":-1.5,"mid_freq":320}}], motif),
-            _part("texture", "Texture", "dark_drone", "fx", .29, (0,2,3,4,5),
-                  [{"type":"highpass", "params":{"frequency":240}}, {"type":"eq3", "params":{"mid_gain":-3,"mid_freq":380}}], texture),
+            _part("texture", "Texture", "dark_drone", "fx", .68, (0,2,3,4,5),
+                  [{"type":"highpass", "params":{"frequency":65}}, {"type":"lowpass", "params":{"frequency":1200, "q":0.85}},
+                   {"type":"compressor", "params":{"threshold":-22,"ratio":4,"attack":.005,"release":.16}},
+                   {"type":"eq3", "params":{"mid_gain":-3.5,"mid_freq":260}}], {**texture, "sidechain_source_track_id": "kick"}),
             _part("lift", "Lift", "noise_riser", "riser", .68, (1,3), [{"type":"highpass", "params":{"frequency":320}}], lift),
             _part("accent", "Accent", "sub_impact", "impact", .88, (2,4), [{"type":"highpass", "params":{"frequency":130}}], accent),
             _part("perc", "Perc", "industrial_perc", "perc", .85, (2,4), [{"type":"highpass", "params":{"frequency":260}}], tops),
@@ -431,7 +434,9 @@ def _session(batch, proj, args):
                      provenance=provenance)
         if "sidechain_source_track_id" in item:
             track["sidechain_source_track_id"] = ids[item["sidechain_source_track_id"]]
-        bars = 2 if key in ("motif", "texture", "chords", "tops") and brief["density"] != "balanced" else 2 if key in ("motif", "texture") else 1
+        bars = (4 if key in ("motif", "texture") and brief["density"] == "minimal" and plan["bars"] >= 32
+                else 2 if key in ("motif", "texture", "chords", "tops", "perc") and brief["density"] != "balanced"
+                else 2 if key in ("motif", "texture") else 1)
         tracks.append(track)
         variants = {}
         for placement in (p for p in plan["clips"] if p["track_id"] == key):
@@ -565,12 +570,51 @@ def _has_compressor(track):
     return any(effect.get("type") == "compressor" and effect.get("enabled", True) for effect in track.get("fx_chain", []))
 
 
+_NON_MELODIC_BYPASS_PRESETS = frozenset({
+    "techno_kick_4x4", "sub_rumble", "minimal_hats", "industrial_perc", "dark_drone",
+    "noise_riser", "sub_impact", "breakbeat_kit", "house_clap_shaker", "vinyl_foley_air",
+    "metallic_bell_hit", "reverse_cymbal_swell", "tape_stop_downer",
+})
+_NON_MELODIC_KEY_PRESETS = _NON_MELODIC_BYPASS_PRESETS - {"dark_drone"}
+_PITCH_TAG_RE = re.compile(r"^pitch:([+-]?\d+(?:\.\d+)?)st$")
+
+
+def _is_pitched_bypass(track, role, ref):
+    if role not in ("fx", "other", "unclassified"):
+        return False
+    if track.get("preset") in _NON_MELODIC_BYPASS_PRESETS or (ref or {}).get("synth_preset") in _NON_MELODIC_BYPASS_PRESETS:
+        return False
+    if float(track.get("gain", 1.0)) <= 0.35:
+        return False
+    analysis = (ref or {}).get("analysis") or {}
+    pred = str(analysis.get("predicted_role") or "")
+    key_conf = analysis.get("key_confidence")
+    return pred in ("synth", "pad", "chords", "lead", "arp", "full_mix") and (key_conf is not None and float(key_conf) >= 0.55)
+
+
+def _is_foreground_clip(track, role, ref):
+    return (role in FOREGROUND_ROLES) or _is_pitched_bypass(track, role, ref) or (role == "drone" and float(track.get("gain", 1.0)) > 0.55)
+
+
+def _is_dark_drone_track(track, proj, refs):
+    if track.get("preset") == "dark_drone":
+        return True
+    for clip in proj.get("clips", []):
+        if clip.get("track_id") == track["id"]:
+            ref = refs.get(clip.get("audio_ref_id"))
+            if ref and ref.get("synth_preset") == "dark_drone":
+                return True
+    return False
+
+
 def _audition_metrics(proj, brief):
     bars = max(((int(c.get("start_tick") or 0) + c["length_ticks"] + BAR - 1) // BAR
                 for c in proj.get("clips", []) if (c.get("length_ticks") or 0) > 0),default=0)
     totals, foreground, low = [0]*bars, [0]*bars, [0]*bars
     events = {}
     active_tracks, kicks, low_tracks = set(), set(), {}
+    refs = {r["id"]: r for r in proj.get("audio_refs", [])}
+    tracks_by_id = {t["id"]: t for t in proj.get("tracks", [])}
     active = list(_active_clips(proj))
     for _,track,role in active:
         if role == "kick":
@@ -582,8 +626,10 @@ def _audition_metrics(proj, brief):
             kicks.add(track["id"])
         elif role in LOW_ROLES:
             low_tracks[track["id"]] = track
+        ref = refs.get(clip.get("audio_ref_id"))
+        is_fg = _is_foreground_clip(track, role, ref)
         unkeyed = role in LOW_ROLES and (track.get("sidechain_source_track_id") not in kicks or not _has_compressor(track))
-        counts = (1, int(role in FOREGROUND_ROLES), int(role in LOW_ROLES), int(role == "kick"),int(unkeyed))
+        counts = (1, int(is_fg), int(role in LOW_ROLES), int(role == "kick"), int(unkeyed))
         for tick, sign in ((clip["start_tick"],1), (clip["start_tick"]+clip["length_ticks"],-1)):
             event = events.setdefault(tick,[0,0,0,0,0])
             for i, count in enumerate(counts):
@@ -610,6 +656,137 @@ def _audition_metrics(proj, brief):
         recommendations.append("Key low-end compressors from the kick.")
     if competition:
         recommendations.append("Reduce simultaneous bass and rumble layers.")
+
+    # Systemic v1.5.2 audio-quality guardrails: varispeed, bleed-boost, unanalyzed external refs,
+    # key/MIDI-scale clashes (including tonal dark_drone), BPM drift, harsh Q/stacked EQ across buses/aux, looped risers.
+    proj_bpm = float(proj.get("bpm") or brief.get("bpm") or 128)
+    target_root = brief.get("root")
+    target_scale = brief.get("scale")
+    target_pc = theory.ROOT_TO_PC.get(target_root) if isinstance(target_root, str) else None
+    target_ivs = theory.SCALES.get(target_scale) if isinstance(target_scale, str) else None
+    target_pcs = {(target_pc + iv) % 12 for iv in target_ivs} if (target_pc is not None and target_ivs) else set()
+    target_is_minor = (3 in target_ivs) if target_ivs else False
+    notes_by_clip: dict[str, list[dict]] = {}
+    for note in proj.get("notes", []):
+        cid = note.get("clip_id")
+        if cid:
+            notes_by_clip.setdefault(cid, []).append(note)
+
+    seen_recs: set[str] = set()
+    def add_rec(msg: str) -> None:
+        if msg not in seen_recs and len(recommendations) < 24:
+            seen_recs.add(msg)
+            recommendations.append(msg)
+
+    for clip, track, role in active:
+        tname = str(track.get("name") or track["id"])[:48]
+        ref = refs.get(clip.get("audio_ref_id"))
+        if ref is not None:
+            dsp = ref.get("dsp_applied") or []
+            is_synth_ref = (ref.get("synth_preset") in sp.SYNTH_PRESETS) and not ref.get("source_audio_ref_id")
+            if role not in ("riser", "impact"):
+                pitch_tag = None
+                for tag in dsp:
+                    if tag == "warning:varispeed_tempo_shifted":
+                        pitch_tag = pitch_tag or tag
+                    else:
+                        m = _PITCH_TAG_RE.match(str(tag))
+                        if m and abs(float(m.group(1))) >= 0.25:
+                            pitch_tag = str(tag)
+                if pitch_tag is not None:
+                    add_rec(f"Varispeed pitch shift on '{tname}' ({pitch_tag}) drifts off {int(round(proj_bpm))} BPM; regenerate in-key instead.")
+            analysis = ref.get("analysis") or {}
+            total_gain_db = float(clip.get("gain_db") or 0.0) + 20.0 * math.log10(max(1e-3, float(track.get("gain", 1.0))))
+            if not is_synth_ref:
+                if not all(k in analysis for k in ("rms_dbfs", "key_confidence", "bpm_confidence")):
+                    add_rec(f"Unanalyzed external audio on '{tname}': run media_analyze(save_to_ref=True) so key, tempo, and bleed checks can verify it.")
+                if total_gain_db > 16.0:
+                    add_rec(f"Excessive gain staging on '{tname}' (+{round(total_gain_db, 1)} dB): normalize cleanly or check for weak bleed source.")
+                rms_val = analysis.get("rms_dbfs")
+                if ("warning:bleed_gain_capped" in dsp
+                        or float(ref.get("bleed_gain_db") or 0.0) >= 14.0
+                        or (isinstance(rms_val, (int, float)) and float(rms_val) < -32.0 and total_gain_db > 6.0)):
+                    add_rec(f"Weak/bleed source on '{tname}': avoid heavy boost on low-level separation scraps; replace with clean synth or MIDI.")
+            pred_role = str(analysis.get("predicted_role") or "")
+            is_tonal_preset = ref.get("synth_preset") == "dark_drone" or track.get("preset") == "dark_drone"
+            if (target_pcs and (role in FOREGROUND_ROLES | {"drone", "bass"} or is_tonal_preset or _is_pitched_bypass(track, role, ref))
+                    and track.get("preset") not in _NON_MELODIC_KEY_PRESETS
+                    and ref.get("synth_preset") not in _NON_MELODIC_KEY_PRESETS):
+                # Check explicit Synth Kit root/scale metadata first if present.
+                ref_root_meta = ref.get("root")
+                ref_scale_meta = ref.get("scale")
+                if ref_root_meta in theory.ROOT_TO_PC and ref_scale_meta in theory.SCALES:
+                    rm_pc = theory.ROOT_TO_PC[ref_root_meta]
+                    rm_ivs = theory.SCALES[ref_scale_meta]
+                    rm_pcs = {(rm_pc + iv) % 12 for iv in rm_ivs}
+                    if len(rm_pcs & target_pcs) < 6 or ((rm_pc == target_pc) and ((3 in rm_ivs) != target_is_minor)):
+                        add_rec(f"Key clash on '{tname}': synth stem in {ref_root_meta} {ref_scale_meta} clashes with {target_root} {target_scale}.")
+                kr = analysis.get("key_root")
+                km = analysis.get("key_mode")
+                kc = analysis.get("key_confidence")
+                if kr in theory.ROOT_TO_PC and km in theory.SCALES and kc is not None and float(kc) >= 0.55:
+                    ref_pc = theory.ROOT_TO_PC[kr]
+                    ref_ivs = theory.SCALES[km]
+                    ref_pcs = {(ref_pc + iv) % 12 for iv in ref_ivs}
+                    tonic_third_clash = (ref_pc == target_pc) and ((3 in ref_ivs) != target_is_minor)
+                    if len(ref_pcs & target_pcs) < 6 or tonic_third_clash:
+                        add_rec(f"Key clash on '{tname}': detected {kr} {km} clashes with {target_root} {target_scale}.")
+            bpm_est = analysis.get("bpm_estimate")
+            bpm_conf = analysis.get("bpm_confidence")
+            if (not is_synth_ref
+                    and isinstance(bpm_est, (int, float)) and float(bpm_est) > 0
+                    and bpm_conf is not None and float(bpm_conf) >= 0.30
+                    and (role not in ("pad", "drone", "fx", "riser", "impact") or _is_pitched_bypass(track, role, ref))
+                    and pred_role not in ("pad", "fx")):
+                be = float(bpm_est)
+                rel_err = min(abs(be - cand) / cand for cand in (proj_bpm, proj_bpm * 2.0, proj_bpm * 0.5))
+                if rel_err > 0.04:
+                    add_rec(f"Tempo mismatch on '{tname}': detected {round(be, 1)} BPM vs project {int(round(proj_bpm))} BPM.")
+        if (target_pcs and clip.get("kind") == "midi" and track.get("channel") != 9
+                and str(track.get("voice") or "").lower() != "drums"
+                and role not in ("kick", "hats", "perc", "drums", "riser", "impact")):
+            cnotes = notes_by_clip.get(clip["id"], [])
+            if cnotes:
+                bad = [n for n in cnotes if (int(n.get("pitch", 0)) % 12) not in target_pcs]
+                bad_pcs = {int(n.get("pitch", 0)) % 12 for n in bad}
+                if bad and (len(bad) / len(cnotes) > 0.05 or len(bad_pcs) >= 2):
+                    add_rec(f"Out-of-scale MIDI notes on '{tname}' for {target_root} {target_scale} ({len(bad)}/{len(cnotes)} outside scale).")
+        if role == "riser" and clip.get("loop_enabled"):
+            loop_len = max(BAR, int(clip.get("loop_length_ticks") or BAR))
+            if int(clip.get("length_ticks") or 0) > loop_len:
+                add_rec(f"Looped riser on '{tname}': disable loop on risers so sweeps do not repeat back-to-back.")
+
+    # Scan active clip tracks AND active bus/aux tracks; sum stacked mid-EQ boosts so split +3.5/+3.5 boosts cannot bypass.
+    inspected_ids = set(active_tracks) | {
+        t["id"] for t in proj.get("tracks", [])
+        if t.get("kind") in ("bus", "aux") and not t.get("mute") and not t.get("muted") and float(t.get("gain", 1.0)) > 0
+    }
+    for tid in sorted(inspected_ids):
+        track = tracks_by_id.get(tid)
+        if not track:
+            continue
+        tname = str(track.get("name") or tid)[:48]
+        harsh = False
+        mid_boost_sum = 0.0
+        for effect in track.get("fx_chain", []):
+            if not effect.get("enabled", True):
+                continue
+            params = effect.get("params") or {}
+            if effect.get("type") == "lowpass" and float(params.get("q", 0.707)) > 1.8:
+                harsh = True
+            elif effect.get("type") == "eq3" and 700.0 <= float(params.get("mid_freq", 1000.0)) <= 4500.0:
+                mg = float(params.get("mid_gain", 0.0))
+                if mg > 0.0:
+                    mid_boost_sum += mg
+        if mid_boost_sum > 3.5:
+            harsh = True
+        for lane in proj.get("automation", []):
+            if lane.get("track_id") == tid and lane.get("enabled", True) and lane.get("param") == "lowpass_q":
+                if any(float(pt.get("value", 0.707)) > 1.8 for pt in lane.get("points", [])):
+                    harsh = True
+        if harsh:
+            add_rec(f"Harsh resonance or mid-EQ boost on '{tname}': keep lowpass Q <= 1.8 and total eq3 mid_gain <= +3.5 dB.")
+
     return {"total_bars":bars, "total_active_tracks":len(active_tracks), "max_simultaneous_clips":max(totals,default=0),
             "max_foreground_concurrency":max(foreground,default=0), "max_foreground_melodies":limit,
             "bars_exceeding_voice_budget":violations, "percent_bars_exceeding_voice_budget":round(100*violations/max(1,bars),3),
@@ -683,6 +860,16 @@ def _fit_clip(coverage, clip, limit):
     return True
 
 
+def _clamp_filter(track, kind, target_freq):
+    existing = next((e for e in track.get("fx_chain", []) if e.get("type") == kind and e.get("enabled", True)), None)
+    cur = float((existing.get("params") or {}).get("frequency")) if (existing and (existing.get("params") or {}).get("frequency") is not None) else None
+    if cur is not None:
+        freq = min(cur, target_freq) if kind == "lowpass" else max(cur, target_freq)
+    else:
+        freq = target_freq
+    _set_effect(track, kind, {"frequency": freq})
+
+
 def revise_session(con, proj, args):
     style, brief = _current_brief(proj, args)
     pid = proj["id"]
@@ -691,8 +878,9 @@ def revise_session(con, proj, args):
         if proj["revision"] != a["expected_revision"]:
             raise ProducerError("daw.revision_conflict", "Project changed before revision")
         before = _audition_metrics(proj, brief)
+        refs = {r["id"]: r for r in proj.get("audio_refs", [])}
         active = list(_active_clips(proj))
-        foreground = [(c,t) for c,t,r in active if r in FOREGROUND_ROLES]
+        foreground = [(c,t) for c,t,r in active if _is_foreground_clip(t, r, refs.get(c.get("audio_ref_id")))]
         durations = {}
         for clip,track in foreground:
             durations[track["id"]] = durations.get(track["id"],0)+clip["length_ticks"]
@@ -750,12 +938,17 @@ def revise_session(con, proj, args):
                 track["gain"] = min(1.35,max(.85,track.get("gain",1.15)))
             elif role == "kick" and brief["drive"] >= .75:
                 track["gain"] = min(1.55,max(1.15,track.get("gain",1.35)))
-            elif brief["darkness"] >= .78 and role in FOREGROUND_ROLES | {"fx","perc","hats"}:
-                _set_effect(track,"highpass",{"frequency":260 if role in {"pad","fx"} else 200})
-                if role in FOREGROUND_ROLES | {"fx"}:
-                    _set_effect(track,"lowpass",{"frequency":2400 if role != "pad" else 1600})
-                    if role in {"pad","fx"}:
-                        track["gain"] = min(.30,track.get("gain",.30))
+            elif brief["darkness"] >= .78 and role in FOREGROUND_ROLES | {"fx","perc","hats","drone"}:
+                if _is_dark_drone_track(track, proj, refs) or role == "drone":
+                    _clamp_filter(track, "highpass", 65)
+                    _clamp_filter(track, "lowpass", 1400)
+                    track["gain"] = min(.88, track.get("gain", .68))
+                else:
+                    _clamp_filter(track, "highpass", 260 if role in {"pad","fx"} else 200)
+                    if role in FOREGROUND_ROLES | {"fx"}:
+                        _clamp_filter(track, "lowpass", 2400 if role != "pad" else 1600)
+                        if role in {"pad","fx"}:
+                            track["gain"] = min(.30,track.get("gain",.30))
             else:
                 continue
             main._validate_track_record(track)
@@ -764,10 +957,16 @@ def revise_session(con, proj, args):
             changes.append("Tightened kick and keyed low-end compression")
         if brief["darkness"] >= .78:
             for lane in proj.get("automation",[]):
-                if roles.get(lane["track_id"]) not in FOREGROUND_ROLES | {"fx"} or lane["param"] not in {"lowpass_hz","highpass_hz"}:
+                tid = lane["track_id"]
+                trec = next((t for t in proj["tracks"] if t["id"] == tid), None)
+                is_drone = bool(trec and (_is_dark_drone_track(trec, proj, refs) or roles.get(tid) == "drone"))
+                if roles.get(tid) not in FOREGROUND_ROLES | {"fx","drone"} or lane["param"] not in {"lowpass_hz","highpass_hz"}:
                     continue
                 for point in lane["points"]:
-                    point["value"] = min(2600,point["value"]) if lane["param"]=="lowpass_hz" else max(200,point["value"])
+                    if lane["param"] == "lowpass_hz":
+                        point["value"] = min(1400 if is_drone else 2600, point["value"])
+                    else:
+                        point["value"] = max(65 if is_drone else 200, point["value"])
                 main._put_record(con,pid,"automation",automation.normalize_lane(lane))
             changes.append("Darkened music filters and removed low-mid competition")
         main._validate_integrity(con,pid)
@@ -782,6 +981,7 @@ def revise_session(con, proj, args):
 
 
 SUMMARY_FIELDS = ("bpm_estimate", "key_root", "key_mode", "predicted_role", "integrated_lufs", "true_peak_dbtp")
+ANALYSIS_SAVE_FIELDS = SUMMARY_FIELDS + ("rms_dbfs", "key_confidence", "bpm_confidence")
 METRICS = SUMMARY_FIELDS + ("score", "scoring_mode", "peak_dbfs", "rms_dbfs", "duration_s",
                             "bpm_confidence", "key_confidence", "loop_seam_score", "suggested_bars",
                             "downbeat_offset_s", "sample_rate", "brightness", "zero_crossing_density",
@@ -789,7 +989,11 @@ METRICS = SUMMARY_FIELDS + ("score", "scoring_mode", "peak_dbfs", "rms_dbfs", "d
 
 
 def analyze(app_dir, ref, prompt="", target_bpm=None, target_key=None, *, read_only=False, deadline=None, context=None):
-    path = sp._checked_data_file(app_dir, ref.get("relative_path"))
+    rel = str(ref.get("relative_path") or "")
+    if rel.replace("\\", "/").startswith("data/renders/"):
+        path = main._render_read_path(app_dir, rel)
+    else:
+        path = sp._checked_data_file(app_dir, ref.get("relative_path"))
     try:
         import audio_analysis
     except ImportError:

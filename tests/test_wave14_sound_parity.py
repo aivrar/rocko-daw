@@ -645,5 +645,91 @@ class SeparationTests(AppCase):
         self.assertEqual(Path(seen["env"]["TORCH_HOME"]), self.app / "data/runtime/.tmp/torch")
 
 
+class SamplePrepGuardrailTests(AppCase):
+    def _prep(self, args):
+        con = self.enterContext(closing(db.connect(str(self.app / "data" / f"sp_{len(list(self.app.rglob('*.db')))}.db"))))
+        con.execute("INSERT INTO daw_projects VALUES ('song','Test',128,1,0,0)")
+        res = sp.prepare_sample(con, main._load(con, "song"), args, self.app)
+        return res, read_wav(self.app / res["relative_path"])[0]
+
+    def test_varispeed_warning_and_bleed_gain_cap(self):
+        # Tiny -44 dBFS neural bleed signal must NEVER be normalized +40 dB to -3 dBFS, even across TWO passes!
+        sr = 22050
+        bleed = [0.009 * math.sin(math.tau * 440 * i / sr) for i in range(sr * 2)]
+        path = self.wav("bleed", bleed, rate=sr)
+        con = self.enterContext(closing(db.connect(str(self.app / "data" / "sp_two_pass.db"))))
+        con.execute("INSERT INTO daw_projects VALUES ('song','Test',128,1,0,0)")
+        res = sp.prepare_sample(con, main._load(con, "song"), dict(
+            relative_path=path, name="bleed_norm", bpm=128, target_bars=1,
+            pitch_semitones=2.0, normalize_peak_db=-3.0,
+        ), self.app)
+        out = read_wav(self.app / res["relative_path"])[0]
+        self.assertIn("warning:varispeed_tempo_shifted", res["dsp_applied"])
+        self.assertIn("warning:bleed_gain_capped", res["dsp_applied"])
+        self.assertLess(db20(max(abs(x) for x in out)), -24.0)
+
+        # Second pass on the already-capped audio_ref_id must NOT gain more or drop either warning!
+        res_pass2 = sp.prepare_sample(con, main._load(con, "song"), dict(
+            audio_ref_id=res["audio_ref_id"], name="bleed_pass2", bpm=128, target_bars=1,
+            normalize_peak_db=-3.0,
+        ), self.app)
+        out2_bleed = read_wav(self.app / res_pass2["relative_path"])[0]
+        self.assertIn("warning:varispeed_tempo_shifted", res_pass2["dsp_applied"])
+        self.assertIn("warning:bleed_gain_capped", res_pass2["dsp_applied"])
+        self.assertLess(db20(max(abs(x) for x in out2_bleed)), -24.0)
+
+        # Clean full-level stem (-12 dBFS RMS) normalizes normally without bleed cap.
+        clean = [0.35 * math.sin(math.tau * 220 * i / sr) for i in range(sr * 2)]
+        cpath = self.wav("clean", clean, rate=sr)
+        res2, out2 = self._prep(dict(
+            relative_path=cpath, name="clean_norm", bpm=128, target_bars=1,
+            pitch_semitones=0.0, normalize_peak_db=-3.0,
+        ))
+        self.assertNotIn("warning:varispeed_tempo_shifted", res2["dsp_applied"])
+        self.assertNotIn("warning:bleed_gain_capped", res2["dsp_applied"])
+        self.assertAlmostEqual(db20(max(abs(x) for x in out2)), -3.0, delta=0.25)
+
+    def test_upgraded_dark_drone_and_acid_ostinato_evolve_in_key(self):
+        # 4-bar evolving acid_ostinato differs between bar 1 and bar 3, has zero clipping, and smooth note releases!
+        _, acid = self._prep(dict(
+            synth_preset="acid_ostinato", bpm=128, target_bars=4, root="F", scale="phrygian",
+            seed=42, sample_rate=44100, seamless_loop_ms=40,
+        ))
+        bar_len = len(acid) // 4
+        diff_1_3 = sum(abs(a - b) for a, b in zip(acid[:bar_len], acid[2 * bar_len:3 * bar_len])) / bar_len
+        self.assertGreater(diff_1_3, 0.01)
+        self.assertLess(db20(max(abs(x) for x in acid)), -1.0, "acid_ostinato must not clip")
+        hp_acid = sp._apply_biquad(acid, "highpass", 1500.0, 0.707, 44100)
+        step_s = (60.0 / 128.0) / 4.0
+        # Check note-end release boundaries on accented steps (1.25 steps long -> e.g. step 0, 6, 12, 16, 19, 38)
+        for st in (0, 6, 12, 16, 19, 38):
+            end_i = int(round(st * step_s * 44100)) + int(round(step_s * 1.25 * 44100))
+            end_pk = max(abs(x) for x in hp_acid[max(0, end_i - 48):min(len(hp_acid), end_i + 48)])
+            self.assertLess(db20(end_pk), -55.0, f"acid_ostinato clicked at step {st} end ({db20(end_pk):.1f} dBFS)")
+
+        # 4-bar dark_drone has brooding low-end AND stays mono-coherent below 150 Hz (zero phase cancellation!)
+        res_d, _ = self._prep(dict(
+            synth_preset="dark_drone", bpm=128, target_bars=4, root="F", scale="phrygian",
+            seed=42, sample_rate=44100, seamless_loop_ms=40,
+        ))
+        dl, dr = read_wav(self.app / res_d["relative_path"])
+        self.assertGreater(db20(rms(dl)), -28.0)
+        lp_l = sp._apply_biquad(dl, "lowpass", 150.0, 0.707, 44100)
+        lp_r = sp._apply_biquad(dr, "lowpass", 150.0, 0.707, 44100)
+        mono_lp = [0.5 * (a + b) for a, b in zip(lp_l, lp_r)]
+        mono_loss_db = db20(rms(lp_l)) - db20(rms(mono_lp))
+        self.assertLess(mono_loss_db, 0.8, f"dark_drone low-end lost {mono_loss_db:.2f} dB in mono")
+
+        # Placing a loopable synth preset on a track without explicit seamless_loop_ms defaults to 40ms wrap (no seam click).
+        con = self.enterContext(closing(db.connect(str(self.app / "data" / "sp_place.db"))))
+        con.execute("INSERT INTO daw_projects VALUES ('song','Test',128,1,0,0)")
+        con.execute("INSERT INTO daw_records VALUES ('song','tracks','t1','{\"id\":\"t1\",\"name\":\"Drone\",\"kind\":\"audio\",\"gain\":0.7}')")
+        placed = sp.prepare_sample(con, main._load(con, "song"), dict(
+            synth_preset="dark_drone", bpm=128, target_bars=2, root="F", scale="phrygian",
+            place_on_track_id="t1",
+        ), self.app)
+        self.assertIn("loop_xfade:40.0ms", placed["dsp_applied"])
+
+
 if __name__ == "__main__":
     unittest.main()

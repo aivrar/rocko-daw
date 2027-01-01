@@ -34,6 +34,14 @@ For 15-minute to 3-hour sessions, use sample_prep, media_analyze and producer_se
 
 Brief settings include style, prompt, bpm, root, scale, bars and max_foreground_melodies. The dark minimal voice budget is capped at one. The native scorer combines technical, tempo, key, seam, optional offline CLAP similarity and contextual compatibility. Avoid low-end-heavy melodic scraps, weak bleed and redundant primary melodies.
 
+### Audio Quality Guardrails (v1.5.2)
+
+- **Never varispeed rhythmic or melodic stems**: `sample_prep(pitch_semitones=...)` resamples playback speed and shifts BPM off the project grid (`warning:varispeed_tempo_shifted`). Regenerate in-key or author in-scale MIDI instead.
+- **Never over-boost weak neural separation bleed**: external stems below `-32 dBFS` RMS are cumulatively capped at `+14 dB` across re-prep passes (`warning:bleed_gain_capped`), and warnings/pitch tags carry over automatically. Run `media_analyze(save_to_ref=True)` on every external/non-synth audio ref before auditing so key, tempo, and bleed guardrails verify it.
+- **Stay strictly in-key and clean in resonance**: `producer_session(action="audition")` flags unanalyzed external refs, varispeed drift, weak bleed boosts, audio/synth/MIDI key clashes (including tonal `dark_drone`), BPM mismatches, `lowpass` `q > 1.8`, stacked `eq3` mid boosts `> +3.5 dB` (`700–4500 Hz`) across tracks, buses, and aux returns, and looped 1-bar risers. `revise` enforces the same foreground test and preserves low-drone filters without opening existing lowpasses.
+- **Rich dark harmonic + low-drone workflow**: combine native Berlin kick, sidechained sub rumble, hats/perc, and evolving 4-bar `dark_drone` / `acid_ostinato` / `phrygian_stab` with strictly scale-locked multi-bar FluidSynth GM MIDI tracks (e.g. Bowed Cello `42`, Warm Pad `89`, Sweep Pad `95`, Atmosphere `99`, Echoes `102`, Saw Lead `81`), keeping foreground melodies in call-and-response (`<= 1` foreground melody at a time in minimal mode) and `lowpass` `Q <= 1.6`.
+- **Large render analysis**: `media_analyze` accepts validated `data/renders/*.wav` files up to 4 GiB via bounded 60-second prefix decoding.
+
 ## Complete tool reference (34 tools)
 
 Required fields are listed without a question mark. Optional fields have a question mark. Use actual JSON keys without question marks, strings for enum choices, and arrays for list fields. Bounds are inclusive.
