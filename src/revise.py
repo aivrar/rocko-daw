@@ -752,13 +752,29 @@ def plan_targeted_fixes(
         elif attenuated:
             fixes.append(f"pulled down {attenuated} hot tracks by -2dB")
 
-    # 5. out_of_key_clash: surgical scale_snap ONLY on sustained/prominent genuinely clashing notes,
-    # NEVER destroying short chromatic passing tones or legitimate jazz/blues/experimental color.
+    # 5. out_of_key_clash: surgical scale_snap ONLY on active, unmuted, sustained/prominent genuinely
+    # clashing notes — NEVER touching muted tracks/notes, intentional jazz/chromatic resolutions
+    # (e.g. tritone subs like Db7->Cmaj7, secondary dominants, passing tones), or notes outside flagged windows.
     if "out_of_key_clash" in fault_codes:
         root_pc = theory.ROOT_TO_PC.get(root, 0)
         scale_ivs = theory.SCALES.get(scale, theory.SCALES["major"])
         scale_pcs = {(root_pc + iv) % 12 for iv in scale_ivs}
         chromatic_genre = str(genre or "").strip().lower() in ("jazz", "funk_soul", "blues", "experimental")
+        key_faults = [f for f in (raw_faults or []) if isinstance(f, dict) and f.get("code") == "out_of_key_clash"]
+        flagged_windows_s: list[tuple[float, float]] = []
+        for kf in key_faults:
+            w = kf.get("window_s")
+            if isinstance(w, (list, tuple)) and len(w) == 2:
+                try:
+                    flagged_windows_s.append((float(w[0]), float(w[1])))
+                except (TypeError, ValueError):
+                    pass
+            elif kf.get("start_s") is not None and kf.get("end_s") is not None:
+                try:
+                    flagged_windows_s.append((float(kf["start_s"]), float(kf["end_s"])))
+                except (TypeError, ValueError):
+                    pass
+        proj_tm = TimeMap.from_project(main._load(con, pid, sections=("meta",))) if flagged_windows_s else None
 
         notes_by_clip: dict[str, list[dict[str, Any]]] = {}
         for n in notes:
@@ -766,28 +782,40 @@ def plan_targeted_fixes(
         snapped_notes = 0
         snapped_tracks = 0
         for tid, tr in tracks_by_id.items():
-            if not _is_source_track(tr) or _is_drum_track(tr):
+            if not _is_source_track(tr) or _is_drum_track(tr) or tr.get("mute") or tr.get("muted"):
                 continue
             track_clips = [c for c in clips if str(c.get("track_id") or "") == tid and not c.get("muted")]
             prominent_total = 0
             offending: list[dict[str, Any]] = []
             for c in track_clips:
+                c_start = int(c.get("start_tick") or 0)
+                c_off = int(c.get("offset_ticks") or 0)
                 c_notes = sorted(
-                    notes_by_clip.get(str(c["id"]), []),
+                    (n for n in notes_by_clip.get(str(c["id"]), []) if not (n.get("mute") or n.get("muted"))),
                     key=lambda x: (int(x.get("start_tick") or 0), int(x.get("pitch") or 0)),
                 )
+                # Group simultaneous chord tones to detect intentional chromatic/dominant chord resolutions.
+                onset_groups: dict[int, list[dict[str, Any]]] = {}
+                for n in c_notes:
+                    onset_groups.setdefault(int(n.get("start_tick") or 0), []).append(n)
+                sorted_onsets = sorted(onset_groups)
                 for idx, n in enumerate(c_notes):
                     dur = int(n.get("length_ticks") or 0)
                     vel = int(n.get("velocity") or 0)
                     if dur < 240 or vel < 50:
                         continue
+                    st = int(n.get("start_tick") or 0)
+                    if flagged_windows_s and proj_tm is not None:
+                        abs_s = proj_tm.tick_to_seconds(max(0, c_start + st - c_off))
+                        abs_e = proj_tm.tick_to_seconds(max(0, c_start + st - c_off + dur))
+                        if not any(abs_e > ws and abs_s < we for ws, we in flagged_windows_s):
+                            continue
                     prominent_total += 1
                     pitch = int(n.get("pitch") or 0)
                     if (pitch % 12) in scale_pcs:
                         continue
                     # Preserve chromatic passing/approach tones bridging scale tones within 1 beat.
                     if dur <= 360:
-                        st = int(n.get("start_tick") or 0)
                         prev_in_scale = any(
                             (int(o.get("pitch") or 0) % 12) in scale_pcs
                             and abs(int(o.get("pitch") or 0) - pitch) == 1
@@ -802,6 +830,25 @@ def plan_targeted_fixes(
                         )
                         if prev_in_scale or next_in_scale:
                             continue
+                    # In chromatic genres (jazz/funk/blues/experimental), preserve intentional
+                    # dominant-7th / tritone-sub / borrowed chord voicings (>=3 simultaneous tones
+                    # containing a tritone or major/minor 3rd that resolves to a diatonic chord).
+                    if chromatic_genre:
+                        chord_notes = onset_groups.get(st, [])
+                        chord_pcs = {(int(o.get("pitch") or 0) % 12) for o in chord_notes}
+                        has_tritone = any(((pc + 6) % 12) in chord_pcs for pc in chord_pcs)
+                        has_triad_like = len(chord_pcs) >= 3 and (
+                            has_tritone or any(((pc + 4) % 12) in chord_pcs or ((pc + 3) % 12) in chord_pcs for pc in chord_pcs)
+                        )
+                        if has_triad_like:
+                            later = [t for t in sorted_onsets if st < t <= st + 8 * PPQ]
+                            resolves_diatonic = any(
+                                len(onset_groups[t]) >= 2
+                                and all((int(o.get("pitch") or 0) % 12) in scale_pcs for o in onset_groups[t])
+                                for t in later
+                            )
+                            if resolves_diatonic:
+                                continue
                     offending.append(n)
 
             if not offending:
@@ -961,31 +1008,11 @@ def plan_targeted_fixes(
             if lanes_added or humanized:
                 fixes.append(f"section-contour automation ({lanes_added} lanes) + humanized {humanized} MIDI notes")
 
-    # 7. dead_silence_dropout: lift severe gain dips and bridge uncovered timeline gaps.
+    # 7. dead_silence_dropout: bridge uncovered mid-song timeline gaps between active clips.
+    # NEVER overwrite existing user automation lanes (e.g. manual fades/filters) or un-mute
+    # deliberately muted clips, and NEVER shift any existing clip's start_tick.
     if "dead_silence_dropout" in fault_codes:
         bridged = 0
-        # 7a. Lift extreme gain_db / lowpass_hz automation dips that mute playback.
-        for lane in lanes:
-            if not lane.get("enabled", True):
-                continue
-            param = lane.get("param")
-            pts = deepcopy(lane.get("points") or [])
-            lane_changed = False
-            if param == "gain_db":
-                for pt in pts:
-                    if float(pt.get("value", 0.0)) < -18.0:
-                        pt["value"] = -6.0
-                        lane_changed = True
-            elif param == "lowpass_hz":
-                for pt in pts:
-                    if float(pt.get("value", 20000.0)) < 180.0:
-                        pt["value"] = 650.0
-                        lane_changed = True
-            if lane_changed:
-                _save_record(con, pid, "automation", automation.normalize_lane({**lane, "points": pts}))
-                bridged += 1
-
-        # 7b. Find timeline gaps between active clips and extend preceding clip/pad sustain.
         active_clips = [
             c
             for c in clips
@@ -1011,24 +1038,8 @@ def plan_targeted_fixes(
                 for i in range(len(intervals) - 1)
                 if intervals[i + 1][0] - intervals[i][1] >= PPQ
             ]
-            # NEVER move any existing clip's start_tick (preserves parallel track sync and musical lead-in).
+            # Extend an active preceding pad/melodic clip across each genuine uncovered mid-song gap.
             for gap_start, gap_end in gaps:
-                # Prefer unmuting a muted clip covering the gap, else extend a preceding pad/melodic clip.
-                muted_bridge = next(
-                    (
-                        c
-                        for c in clips
-                        if c.get("muted")
-                        and int(c.get("start_tick") or 0) <= gap_start
-                        and int(c.get("start_tick") or 0) + int(c.get("length_ticks") or 0) >= gap_end
-                    ),
-                    None,
-                )
-                if muted_bridge is not None:
-                    muted_bridge["muted"] = False
-                    dirty_clips[str(muted_bridge["id"])] = muted_bridge
-                    bridged += 1
-                    continue
                 preceding = [
                     c
                     for c in active_clips
@@ -1228,7 +1239,8 @@ def _render_candidate(
     rel = str(res.get("relative_path") or "")
     if not rel:
         raise ReviseError("revise.render_failed", "Arrangement render did not produce a WAV path")
-    return rel, duration_s, truncated
+    render_warnings = [str(w) for w in (res.get("warnings") or []) if str(w).strip()]
+    return rel, duration_s, truncated, render_warnings
 
 
 def _stored_producer_meta(con: sqlite3.Connection, pid: str) -> dict[str, Any]:
@@ -1498,7 +1510,7 @@ def auto_produce(app_dir: Path, con: sqlite3.Connection, project: dict | None, a
                 except (composer.ComposerError, producer.ProducerError, backends.BackendError) as exc:
                     raise ReviseError(getattr(exc, "code", "revise.compose_failed"), str(exc)) from None
 
-            draft1_rel, _dur_s, draft1_truncated = _render_candidate(
+            draft1_rel, _dur_s, draft1_truncated, draft1_warnings = _render_candidate(
                 root_dir,
                 work_con,
                 pid,
@@ -1531,6 +1543,7 @@ def auto_produce(app_dir: Path, con: sqlite3.Connection, project: dict | None, a
             best_eval = eval_draft1
             best_render_rel = draft1_rel
             best_was_truncated = draft1_truncated
+            best_render_warnings = list(draft1_warnings)
             best_snap = _snapshot_project(work_con, pid)
             iterations: list[dict[str, Any]] = []
             ref_matched_closer = False
@@ -1559,7 +1572,7 @@ def auto_produce(app_dir: Path, con: sqlite3.Connection, project: dict | None, a
                 if not fixes_applied:
                     break
 
-                cand_rel, _, cand_truncated = _render_candidate(
+                cand_rel, _, cand_truncated, cand_warnings = _render_candidate(
                     root_dir,
                     work_con,
                     pid,
@@ -1653,6 +1666,7 @@ def auto_produce(app_dir: Path, con: sqlite3.Connection, project: dict | None, a
                     best_eval = cand_eval
                     best_render_rel = cand_rel
                     best_was_truncated = cand_truncated
+                    best_render_warnings = list(cand_warnings)
                     best_snap = _snapshot_project(work_con, pid)
                 else:
                     # Atomic rollback to exact pre-iteration snapshot and halt blind retries.
@@ -1662,7 +1676,7 @@ def auto_produce(app_dir: Path, con: sqlite3.Connection, project: dict | None, a
 
             # --- Step 3b: Full-song winning render AND evaluation when song exceeds preview window ---
             if best_was_truncated and not preview_only:
-                full_rel, _, _ = _render_candidate(
+                full_rel, _, _, full_warnings = _render_candidate(
                     root_dir,
                     work_con,
                     pid,
@@ -1674,6 +1688,7 @@ def auto_produce(app_dir: Path, con: sqlite3.Connection, project: dict | None, a
                 )
                 created_renders.append((root_dir / full_rel).resolve())
                 best_render_rel = full_rel
+                best_render_warnings = list(full_warnings)
                 try:
                     best_eval = critic_mod.evaluate_audio(
                         root_dir,
@@ -1695,6 +1710,17 @@ def auto_produce(app_dir: Path, con: sqlite3.Connection, project: dict | None, a
             final_verdict = str(best_eval.get("verdict") or "")
             final_faults = deepcopy(best_eval.get("faults") or [])
             final_metrics = deepcopy(best_eval.get("metrics") or {})
+            all_warnings: list[str] = []
+            for w in [*best_render_warnings, *(best_eval.get("warnings") or [])]:
+                ws = str(w).strip()
+                if ws and ws not in all_warnings:
+                    all_warnings.append(ws)
+            has_bypass_warning = any(
+                any(tok in w.lower() for tok in ("vst3_unavailable", "unavailable", "bypass", "fallback"))
+                for w in best_render_warnings
+            )
+            if has_bypass_warning and final_verdict == "release_ready":
+                final_verdict = "needs_polish"
             final_fault_count = len(final_faults)
             full_song_evaluated = (not preview_only) and (not best_was_truncated)
             evaluated_duration_s = round(float(final_metrics.get("duration_s") or 0.0), 3)
@@ -1777,6 +1803,7 @@ def auto_produce(app_dir: Path, con: sqlite3.Connection, project: dict | None, a
                     "iterations": iterations,
                     "final_render_path": best_render_rel,
                     "ears_mode": ears_mode,
+                    **({"warnings": all_warnings} if all_warnings else {}),
                 })
                 con.execute(
                     "INSERT INTO daw_requests (project_id, request_id, tool, args_sha256, response_json, created_at_ns) "

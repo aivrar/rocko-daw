@@ -1227,6 +1227,8 @@ def _compile_pads(track: dict, midi_clips: list[dict], audio_refs: dict, clock: 
                     }
                 if record.get("choke_group"):
                     pad["choke"] = groups.setdefault(str(record["choke_group"]), array("q"))
+                if not aid and (record.get("velocity_layers") or record.get("layers")):
+                    pad["silent_layer_only"] = True
             note["pad"] = pad
             if "choke" in pad:
                 pad["choke"].extend(_note_onsets(mc, note, clock, end))
@@ -1291,6 +1293,8 @@ def _mix_midi_chunk(
                         hit.update(end=choked, len=choked - onset, fade_out=pad["fade"])
                     if _mix_audio_clip_into(hit, left, right, chunk_start_frame, end):
                         mixed_any = True
+                    continue
+                if pad and pad.get("silent_layer_only"):
                     continue
                 pitch = note["pitch"]
                 if drums:
@@ -2694,6 +2698,13 @@ def _render(app_dir: Path, project: dict, args: dict, jobs_dir: Path, jid: str |
                                   warnings)
             if rel is not None:
                 instruments[tid] = rel
+            elif kind == "sampler" and _named_engine(track):
+                # Check if all sounding notes belong to configured pads (e.g. velocity outside layers):
+                # keep silent instead of falling through to synthetic drum hits.
+                pad_notes = {p.get("note") for p in (track.get("drum_pads") or track.get("pads") or []) if isinstance(p, dict)}
+                has_chromatic = any(p.get("chromatic") for p in (track.get("drum_pads") or track.get("pads") or []) if isinstance(p, dict))
+                if has_chromatic or (own_notes and all(n.get("pitch") in pad_notes for n in own_notes)):
+                    instruments[tid] = ""
 
     # Pad hits share the seekable WAV cache with clips, but never crossfade
     # with one another. Each hit is a one-shot independent of the MIDI gate.
@@ -2797,6 +2808,9 @@ def _render(app_dir: Path, project: dict, args: dict, jobs_dir: Path, jid: str |
         compiled_clips[tid] = cc_list
 
     for tid, rel in instruments.items():
+        if not rel:
+            midi_clips_by_track.pop(tid, None)
+            continue
         # The print starts at tick 0 and holds every note of the track, before its inserts and fader.
         source, window = open_source(app_dir / rel)
         compiled_clips.setdefault(tid, []).append({

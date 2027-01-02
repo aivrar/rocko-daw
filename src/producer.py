@@ -551,6 +551,9 @@ def _produce(folder, con, proj, args, builder):
                             continue
                         con.execute("INSERT INTO daw_records (project_id, section, id, record_json) VALUES (?,?,?,?)",
                                     (pid, section, row["id"], main._record_json(row)))
+                if builder is _session:
+                    main._sync_timeline_bpm(con, pid, int(settings["bpm"]))
+                    main._validate_meta_readback_size(con, pid)
                 main._validate_integrity(con, pid)
                 if deadline is not None:
                     _take_budget(deadline)
@@ -655,11 +658,20 @@ def _session(batch, proj, args):
         }))
     meta = {"id":"producer", "style":plan["style"], "meter":list(eff_meter), "musical_brief":brief, "provenance":provenance}
     meta_rows = [meta]
-    if eff_meter != (4, 4):
-        existing_tl = next((r for r in proj.get("meta", []) if r.get("id") == "timeline"), None)
+    existing_tl = next((r for r in proj.get("meta", []) if r.get("id") == "timeline"), None)
+    if eff_meter != (4, 4) or isinstance(existing_tl, dict):
         tl = deepcopy(existing_tl) if isinstance(existing_tl, dict) else {"id": "timeline"}
-        tl.setdefault("tempo_map", [{"tick": 0, "bpm": int(plan["bpm"]), "curve": "step"}])
-        tl["meter_map"] = [{"tick": 0, "numerator": int(eff_meter[0]), "denominator": int(eff_meter[1])}]
+        tl["id"] = "timeline"
+        tl["bpm"] = int(plan["bpm"])
+        old_tempos = [p for p in (tl.get("tempo_map") or []) if isinstance(p, dict)]
+        origin_t = next((p for p in old_tempos if p.get("tick") == 0), {"tick": 0, "curve": "step"})
+        tl["tempo_map"] = [dict(origin_t, bpm=int(plan["bpm"])), *(p for p in old_tempos if p.get("tick") != 0)]
+        old_meters = [p for p in (tl.get("meter_map") or []) if isinstance(p, dict)]
+        if eff_meter != (4, 4) or old_meters:
+            tl["meter_map"] = [
+                {"tick": 0, "numerator": int(eff_meter[0]), "denominator": int(eff_meter[1])},
+                *(p for p in old_meters if p.get("tick", 0) != 0),
+            ]
         meta_rows.append(tl)
     return (dict(tracks=tracks, clips=clips, audio_refs=refs, automation=lanes, markers=markers, meta=meta_rows),
             dict(style=plan["style"], meter=list(eff_meter), bar_ticks=bar_ticks,

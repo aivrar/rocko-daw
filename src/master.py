@@ -516,6 +516,57 @@ def _summary(pid, revision, track, action):
             "chain": (track or {}).get("fx_chain") or [], "exists": track is not None}
 
 
+def _merge_matched_chain(existing_chain: list[dict], matched_chain: list[dict], ceiling_dbtp: float) -> list[dict]:
+    """Merge bounded reference-match EQ, stereo width, and true-peak limiter into an existing rack
+    without wiping unrelated user inserts (e.g. VST3, highpass, delay) or overflowing MAX_CHAIN."""
+    if not existing_chain:
+        return matched_chain
+    chain = [deepcopy(item) for item in existing_chain if isinstance(item, dict)]
+
+    def _upsert_before_limiter(insert_type: str, params: dict) -> None:
+        for item in chain:
+            if item.get("type") == insert_type and item.get("enabled", True):
+                if insert_type == "eq_pro":
+                    # Merge matched peaking/shelf bands into existing eq_pro without evicting user HPF/LPF.
+                    cur_bands = [deepcopy(b) for b in (item.get("params") or {}).get("bands", []) if isinstance(b, dict)]
+                    for nb in params.get("bands", []):
+                        if nb.get("type") == "highpass":
+                            continue
+                        freq = float(nb.get("freq", 1000.0))
+                        idx = next(
+                            (i for i, b in enumerate(cur_bands)
+                             if b.get("type") == nb.get("type") and abs(float(b.get("freq", 0.0)) - freq) <= max(40.0, freq * 0.25)),
+                            None,
+                        )
+                        if idx is not None:
+                            cur_bands[idx] = {**cur_bands[idx], "gain": nb["gain"], "q": nb.get("q", cur_bands[idx].get("q", 1.0))}
+                        elif len(cur_bands) < 8:
+                            cur_bands.append(deepcopy(nb))
+                    item["params"] = {**(item.get("params") or {}), "bands": cur_bands}
+                else:
+                    item["params"] = {**(item.get("params") or {}), **params}
+                return
+        if len(chain) >= fx.MAX_CHAIN:
+            return
+        lim_idx = next((i for i, it in enumerate(chain) if it.get("type") in ("limiter_tp", "limiter")), len(chain))
+        chain.insert(lim_idx, {"type": insert_type, "enabled": True, "params": deepcopy(params)})
+
+    for item in matched_chain:
+        kind = item.get("type")
+        if kind in ("eq_pro", "ms_imager"):
+            _upsert_before_limiter(kind, item.get("params") or {})
+
+    lim_indices = [i for i, it in enumerate(chain) if it.get("type") == "limiter_tp"]
+    if lim_indices:
+        last_lim = chain[lim_indices[-1]]
+        last_lim["enabled"] = True
+        last_lim["params"] = {**(last_lim.get("params") or {}), "ceiling_dbtp": float(ceiling_dbtp), "oversample": 4}
+    elif len(chain) < fx.MAX_CHAIN:
+        chain.append({"type": "limiter_tp", "enabled": True, "params": {"ceiling_dbtp": float(ceiling_dbtp), "oversample": 4, "lookahead_ms": 5.0}})
+
+    return fx.normalize(chain)
+
+
 def _persist_track(con, pid, chain, profile=None, reference_match=None):
     # An existing record keeps its name, level and kind. Only the rack changes.
     track = find(_tracks(con, pid)) or {"id": MASTER_ID, "name": "Master", "kind": "master", "gain": 1.0, "pan": 0.0}
@@ -630,7 +681,10 @@ def _match_reference_action(app_dir: Path, con, pid: str, args: dict, request: s
             "eq_deltas_db": eq_deltas_db,
             "target_lufs": target_lufs,
         }
-        track = _persist_track(con, pid, chain, profile=base_profile, reference_match=ref_meta)
+        existing_master = find(_tracks(con, pid))
+        existing_chain = (existing_master or {}).get("fx_chain") or []
+        final_chain = _merge_matched_chain(existing_chain, chain, ceil_val)
+        track = _persist_track(con, pid, final_chain, profile=base_profile, reference_match=ref_meta)
         now = time.time_ns()
         con.execute("UPDATE daw_projects SET revision=?, updated_at_ns=? WHERE id=?", (revision + 1, now, pid))
         db.bump(con, "master_action", now)

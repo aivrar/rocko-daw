@@ -4,6 +4,14 @@ All notable releases of **Rocko DAW** are documented here.
 
 ---
 
+## `v2.1.1` — Zero-P1 Final Hardening
+
+- **Timeline, Meter & Readback Safety:** Synchronized `meta/timeline` tick-0 tempo on synth `producer_session` commits and `arrangement_apply` (preserving downstream `meter_map` changes), and enforced combined `meta` readback size bounds (`< 35 KiB`) on `project_edit` so oversized tempo maps can never create an unloadable project.
+- **Exact Live/Offline Sampler & Loop Parity:** Aligned `src/instruments.py` sampler center pan to unity-at-center equal-power (`0.00 dB` delta on neutral pad params like `hold_s=0`/`drive=0`), eliminated synthetic drum fallback on unmatched `velocity_layers`-only pads during offline render, and matched implicit MIDI loop periods to the clip's starting meter (`3/4`, `7/8`, `5/4`, `6/8`, `12/8`) in both `src/instruments.py` and `ui/app.js`.
+- **Non-Destructive Mastering, Revision & Undo Protection:** Upgraded direct `master_action(match_reference)` to merge matched EQ/width/limiter into existing `t-master` racks without wiping user VST3/filter/delay inserts; hardened `auto_produce` harmony repair to skip muted notes/tracks, respect flagged windows, and preserve intentional chromatic/tritone-sub resolutions (`Db7 -> Cmaj7`); removed destructive automation-lifting and clip-unmuting from dropout repair; surfaced render warnings (such as `fx.vst3_unavailable`) on `auto_produce` receipts and capped verdict below `release_ready` when active plugins bypass; disabled stale snapshot replay on Undo/Redo revision conflicts in Canvas UI.
+
+---
+
 ## `v2.1.0` — Live/Offline Parity, Precision, Safety & Loudness Polish
 
 - **32-Bit IEEE Float WAV & End-to-End 24-Bit Pipeline:** Added pure-stdlib IEEE float WAV (`format=3` / `WAVE_FORMAT_EXTENSIBLE`) decoding across `audio_meter`, `master_action(match_reference)`, `sample_prep`, `ai_critic`, `audio_elastic`, and `audio_analysis`; preserved 24-bit output in `split_audio_to_stems`; expanded `sample_prep` to all 18 scales; verified post-limiter `final_integrated_lufs` / `final_true_peak_dbtp` accuracy (`-36..-4 LUFS`) across 16/24/32-bit WAV & FLAC.

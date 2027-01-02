@@ -207,7 +207,7 @@ async function applyBatches(label, edits, pid) {
   const history = undoStack;
   for (let i = 0; i < edits.length; i += 200) {
     const batch = edits.slice(i, i + 200);
-    if (!await applyProjectEdits(label, () => history === undoStack ? batch : null, pid)) return false;
+    if (!await applyProjectEdits(label, () => history === undoStack ? batch : null, pid, { retryOnConflict: false })) return false;
     if (history !== undoStack) return false;
   }
   return isCurrent(pid);
@@ -238,7 +238,7 @@ function queueProjectEdits(prefix, buildEdits) {
   });
 }
 
-async function applyProjectEdits(prefix, buildEdits, expectedProjectId) {
+async function applyProjectEdits(prefix, buildEdits, expectedProjectId, { retryOnConflict = true } = {}) {
   for (let attempt = 0; attempt < 2; attempt += 1) {
     if (!isCurrent(expectedProjectId)) return false;
     try {
@@ -259,6 +259,10 @@ async function applyProjectEdits(prefix, buildEdits, expectedProjectId) {
           if (!await reloadProject(expectedProjectId)) return false;
         } catch (reloadError) {
           if (isCurrent(expectedProjectId)) showBanner(reloadError.message, true);
+          return false;
+        }
+        if (!retryOnConflict) {
+          showBanner('Cannot replay history across a concurrent edit. Reloaded latest project state.', true);
           return false;
         }
         continue;
@@ -472,10 +476,10 @@ function rebuildMidiStepIndex() {
     const clip = clipMap.get(n.clip_id);
     if (!clip?.loop_enabled || clip.loop_length_ticks) continue;
     const end = (Number(n.start_tick) || 0) + (Number(n.length_ticks) || STEP_TICKS);
-    // Legacy MIDI clips without an explicit period use four quarters in
-    // both midi_io.py and arrangement_render.py, independent of the meter.
-    const bars = Math.max(1, Math.ceil(end / TICKS_PER_BAR));
-    implicitPeriods.set(clip.id, Math.max(implicitPeriods.get(clip.id) || 0, bars * TICKS_PER_BAR));
+    // Match midi_io.inferred_loop_ticks: round up to whole bars in the clip's starting meter.
+    const barTicks = engine.timeMap.meterAtTick(Number(clip.start_tick) || 0).ticksPerBar || TICKS_PER_BAR;
+    const bars = Math.max(1, Math.ceil(end / barTicks));
+    implicitPeriods.set(clip.id, Math.max(implicitPeriods.get(clip.id) || 0, bars * barTicks));
   }
   const pushStep = (step, ev) => {
     if (step < 0 || step >= maxStep) return;

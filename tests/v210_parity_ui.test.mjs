@@ -973,3 +973,50 @@ test('legacy rack extensions outside the structured schema survive both save pat
   assert.deepEqual(JSON.parse(calls[0].chain_json), [effect]);
   assert.deepEqual(JSON.parse(calls[1].chain_json), [{ ...effect, enabled: false }]);
 });
+
+test('Auto-Produce Undo does not overwrite concurrent edits on revision conflict', async t => {
+  let editCalls = 0;
+  const { run, get } = studio(t, (tool) => {
+    if (tool === 'auto_produce') {
+      run("tracks[0].fx_chain = [{ type: 'eq_pro', params: { bands: [{ gain: -3 }] } }]");
+      return { revision: 8, final_score: 92, final_verdict: 'release_ready' };
+    }
+    if (tool === 'project_edit') {
+      editCalls += 1;
+      // Simulate another editor concurrently adding a reverb at rev 9 before our undo lands.
+      run("currentProject.revision = 9; tracks[0].fx_chain.push({ type: 'reverb', params: { wet: 0.4 } })");
+      const err = new Error('Revision conflict');
+      err.code = 'daw.revision_conflict';
+      throw err;
+    }
+    return { revision: 9 };
+  });
+  run("tracks = [{ id: 't', fx_chain: [] }]; pushUndoSnapshot(cloneSnapshot())");
+  await get('btn-auto-produce').click();
+  run("window.keydown({ code: 'KeyZ', key: 'z', ctrlKey: true, preventDefault() {} })");
+  await run('editChain');
+  assert.equal(editCalls, 1, 'Undo must NOT retry with stale snapshot over concurrent edits');
+  assert.ok(run("tracks[0].fx_chain.some(f => f.type === 'reverb')"), 'Concurrent reverb must survive');
+});
+
+test('implicit MIDI clip loops repeat on 3/4 and 7/8 bar boundaries matching offline export', t => {
+  const { run } = studio(t, () => ({ revision: 7 }));
+  // 3/4 meter: 1 bar = 1440 ticks (12 steps). Across 4320 ticks (3 bars), 1 hit per bar -> 3 hits at steps 0, 12, 24.
+  run(`
+    engine.setBpm(120, [{ tick: 0, bpm: 120 }], [{ tick: 0, numerator: 3, denominator: 4 }]);
+    tracks = [{ id: 't1', kind: 'midi', voice: 'synth' }];
+    clips = [{ id: 'c1', track_id: 't1', kind: 'midi', start_tick: 0, length_ticks: 4320, loop_enabled: true }];
+    notes = [{ id: 'n1', clip_id: 'c1', pitch: 60, start_tick: 0, length_ticks: 240, velocity: 100 }];
+    transportTotalSteps = 64;
+    rebuildMidiStepIndex();
+  `);
+  assert.deepEqual(Array.from(run('Array.from(midiStepBuckets.keys()).sort((a,b) => a - b)')), [0, 12, 24]);
+
+  // 7/8 meter: 1 bar = 1680 ticks (14 steps). Across 3360 ticks (2 bars), 2 hits at steps 0, 14.
+  run(`
+    engine.setBpm(120, [{ tick: 0, bpm: 120 }], [{ tick: 0, numerator: 7, denominator: 8 }]);
+    clips = [{ id: 'c1', track_id: 't1', kind: 'midi', start_tick: 0, length_ticks: 3360, loop_enabled: true }];
+    rebuildMidiStepIndex();
+  `);
+  assert.deepEqual(Array.from(run('Array.from(midiStepBuckets.keys()).sort((a,b) => a - b)')), [0, 14]);
+});

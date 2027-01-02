@@ -214,13 +214,13 @@ def _performance(project, sr):
         notes = by_clip[clip["id"]]
         end = max(end, (clip.get("start_tick") or 0) + (clip.get("length_ticks") or 0))
         # clip_note_events applies note_triggers before expanding repeats, as in SMF export.
-        for note, tick, length in midi_io.clip_note_events(clip, notes):
+        for note, tick, length in midi_io.clip_note_events(clip, notes, clock=tm):
             if len(gates) >= 20000:
                 raise InstrumentError("instrument.too_many_notes", "Too many expanded notes")
             end = max(end, tick + length)
             gates.append((tick, tick + length, max(0, min(127, int(note.get("pitch", 60)))),
                           max(1, min(127, int(note.get("velocity", 90))))))
-        for tick, msg in midi_io._expression_events(clip, notes, 0):
+        for tick, msg in midi_io._expression_events(clip, notes, 0, tm):
             if msg[0] == 0xB0:
                 lane, value = msg[1:]
             elif msg[0] == 0xE0:
@@ -400,9 +400,17 @@ def _sampler(hits, assets, sr):
             left = resample_sinc(left[offset:hi], hit["step"])
             right = resample_sinc(right[offset:hi], hit["step"])
             offset = 0
-        angle = (pad.get("pan", 0)+1)*math.pi/4
+        pan = max(-1.0, min(1.0, float(pad.get("pan", 0.0))))
         gain = pad.get("gain", 1) * hit["velocity"]/127 * assets[rid][1]
-        gl, gr = gain*math.cos(angle), gain*math.sin(angle)
+        # Match StereoPannerNode / arrangement_render._pan_matrix unity-at-center equal-power law.
+        if pan == 0.0:
+            ll, rl, lr, rr = gain, 0.0, 0.0, gain
+        else:
+            p_ang = (pan + 1.0 if pan < 0.0 else pan) * math.pi / 2.0
+            if pan < 0.0:
+                ll, rl, lr, rr = gain, gain * math.cos(p_ang), 0.0, gain * math.sin(p_ang)
+            else:
+                ll, rl, lr, rr = gain * math.cos(p_ang), 0.0, gain * math.sin(p_ang), gain
         drive = pad.get("drive", 0)
         hz = pad.get("filter_hz")
         if hz:
@@ -422,8 +430,8 @@ def _sampler(hits, assets, sr):
             if "choke" in hit:
                 amp *= min(1, (hit["length"]-j)/fade)
             k = hit["start"] + j
-            out_l[k] += a*amp*gl
-            out_r[k] += b*amp*gr
+            out_l[k] += (a*ll + b*rl)*amp
+            out_r[k] += (a*lr + b*rr)*amp
     return out_l, out_r
 
 

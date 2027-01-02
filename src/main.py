@@ -85,6 +85,56 @@ def _json_size(obj) -> int:
     return len(json.dumps(obj).encode("utf-8"))
 
 
+def _validate_meta_readback_size(con: sqlite3.Connection, pid: str) -> None:
+    """Ensure combined project_read(section='meta') stays safely under the 36,000 B host limit."""
+    row = con.execute("SELECT id, name, bpm, revision FROM daw_projects WHERE id=?", (pid,)).fetchone()
+    if row is None:
+        return
+    meta = {"id": row["id"], "name": row["name"], "bpm": int(row["bpm"]), "revision": int(row["revision"]) + 1}
+    producer_meta = con.execute(
+        "SELECT record_json FROM daw_records WHERE project_id=? AND section='meta' AND id='producer'", (pid,)
+    ).fetchone()
+    if producer_meta:
+        meta.update({k: v for k, v in json.loads(producer_meta[0]).items() if k != "id"})
+    timeline_meta = con.execute(
+        "SELECT record_json FROM daw_records WHERE project_id=? AND section='meta' AND id='timeline'", (pid,)
+    ).fetchone()
+    if timeline_meta:
+        tl = json.loads(timeline_meta[0])
+        for key in ("tempo_map", "meter_map", "time_signature"):
+            if key in tl:
+                meta[key] = tl[key]
+    envelope = {
+        "ok": True,
+        "project_id": pid,
+        "section": "meta",
+        "revision": int(row["revision"]) + 1,
+        "bpm": int(row["bpm"]),
+        "name": row["name"],
+        "records": [json.dumps(meta)],
+        "total": 1,
+    }
+    if _json_size(envelope) >= 35000:
+        raise DawError("daw.response_too_large", "Combined meta/timeline record exceeds the project readback limit")
+
+
+def _sync_timeline_bpm(con: sqlite3.Connection, pid: str, bpm: int) -> None:
+    """Keep an existing meta/timeline record's tick-0 tempo in sync with a project BPM update."""
+    saved = con.execute(
+        "SELECT record_json FROM daw_records WHERE project_id=? AND section='meta' AND id='timeline'",
+        (pid,),
+    ).fetchone()
+    if not saved:
+        return
+    timeline = json.loads(saved[0])
+    points = timeline.get("tempo_map") or []
+    origin = next((point for point in points if point.get("tick") == 0), {"tick": 0, "curve": "step"})
+    timeline["bpm"] = int(bpm)
+    timeline["tempo_map"] = [dict(origin, bpm=int(bpm)), *(p for p in points if p.get("tick") != 0)]
+    _put_record(con, pid, "meta", timeline)
+    _validate_meta_readback_size(con, pid)
+
+
 def _record_json(rec: dict, *, max_bytes: int | None = None) -> str:
     raw = json.dumps(rec, separators=(",", ":"))
     if max_bytes is not None and len(raw.encode("utf-8")) > max_bytes:
@@ -464,6 +514,7 @@ def project_edit(con: sqlite3.Connection, a: dict) -> dict:
                     tl_rec["tempo_map"] = tm_check.tempo_events()
                     tl_rec["meter_map"] = tm_check.meter_events()
                     _put_record(con, pid, "meta", tl_rec)
+                    _validate_meta_readback_size(con, pid)
             elif op == "put":
                 try:
                     rec = json.loads(ed.get("record") or "{}")
@@ -523,17 +574,8 @@ def project_edit(con: sqlite3.Connection, a: dict) -> dict:
 
         # Resolve the whole batch first. An explicit timeline wins in either edit order.
         if project_bpm_set and not explicit_timeline:
-            saved = con.execute(
-                "SELECT record_json FROM daw_records WHERE project_id=? AND section='meta' AND id='timeline'",
-                (pid,),
-            ).fetchone()
-            if saved:
-                timeline = json.loads(saved[0])
-                points = timeline.get("tempo_map") or []
-                origin = next((point for point in points if point["tick"] == 0), {"tick": 0, "curve": "step"})
-                timeline["bpm"] = cur_bpm
-                timeline["tempo_map"] = [dict(origin, bpm=cur_bpm), *(p for p in points if p["tick"] != 0)]
-                _put_record(con, pid, "meta", timeline)
+            _sync_timeline_bpm(con, pid, cur_bpm)
+        _validate_meta_readback_size(con, pid)
 
         _validate_integrity(con, pid)
         new_rev = rev + 1
@@ -1469,6 +1511,7 @@ def arrangement_apply(con: sqlite3.Connection, a: dict) -> dict:
         new_bpm = int(plan["bpm"])
         if new_bpm != int(row["bpm"]):
             con.execute("UPDATE daw_projects SET bpm=? WHERE id=?", (new_bpm, pid))
+            _sync_timeline_bpm(con, pid, new_bpm)
 
         removed_clips = 0
         removed_lanes = 0
