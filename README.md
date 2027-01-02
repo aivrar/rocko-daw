@@ -19,7 +19,7 @@
     <a href="https://agentrocko.com/"><strong>Website</strong></a> ·
     <a href="https://agentrocko.com/manual/"><strong>User Manual</strong></a> ·
     <a href="https://github.com/aivrar/rocko-daw/wiki"><strong>App Wiki</strong></a> ·
-    <a href="CHANGELOG.md"><strong>Version History (<code>v2.1.1</code>)</strong></a> ·
+    <a href="CHANGELOG.md"><strong>Version History (<code>v2.1.2</code>)</strong></a> ·
     <a href="https://github.com/aivrar/rocko-daw/releases"><strong>Releases</strong></a> ·
     <a href="https://agentrocko.com/projects/#rocko-apps"><strong>All Rocko Apps</strong></a>
   </p>
@@ -29,7 +29,7 @@
 
 ## Overview
 
-**Rocko DAW** (`v2.1.1`) turns [**Agent Rocko**](https://github.com/aivrar/AgentRocko) into a collaborative, AI-native multi-track music workstation inside Canvas (`39` typed tools, pure-stdlib MIT core, zero heavy base dependencies).
+**Rocko DAW** (`v2.1.2`) turns [**Agent Rocko**](https://github.com/aivrar/AgentRocko) into a collaborative, AI-native multi-track music workstation inside Canvas (`39` typed tools, pure-stdlib MIT core, zero heavy base dependencies).
 
 The base install stays ultra-light (`requirements: []`) and works on any system (CPU-only, single-GPU, or multi-GPU). Every heavy soundbank, synth runtime, and AI audio model is **100% optional and pick-and-choose** — browse, filter (`Commercial-Safe` / `Personal-Research`), install, or remove individual packs from the **Packs & Libraries** panel in the UI or by asking Agent Rocko in chat.
 

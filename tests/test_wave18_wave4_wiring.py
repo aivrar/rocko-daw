@@ -115,7 +115,7 @@ class Wave4MainWiringTests(unittest.TestCase):
         manifest_path = ROOT / "rocko-app.json"
         self.assertLessEqual(manifest_path.stat().st_size, 58000)
         m = json.loads(manifest_path.read_text(encoding="utf-8"))
-        self.assertEqual(m["version"], "2.1.1")
+        self.assertEqual(m["version"], "2.1.2")
         names = {t["name"] for t in m["tools"]}
         self.assertEqual(len(names), 39)
         self.assertIn("ai_critic", names)

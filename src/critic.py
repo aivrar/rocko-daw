@@ -933,6 +933,10 @@ _OMNI_JSON_INSTRUCTION = (
 
 
 def _caption(path, checkpoint, sample_rate, duration_s=None):
+    pylib = Path(checkpoint) / "pylib"
+    if pylib.is_dir() and str(pylib) not in sys.path:
+        sys.path.insert(0, str(pylib))
+
     import torch
     import transformers
 
@@ -941,7 +945,21 @@ def _caption(path, checkpoint, sample_rate, duration_s=None):
         if any(p.parent.glob("*.safetensors")) or any(p.parent.glob("pytorch_model*.bin"))
     )
     folder = config.parent
-    kind = json.loads(config.read_text("utf-8")).get("model_type", "").lower()
+    cfg_data = json.loads(config.read_text("utf-8"))
+    kind = str(cfg_data.get("model_type") or "").lower()
+    qcfg = cfg_data.get("quantization_config") or {}
+    if (
+        "qwen3" in kind
+        and str(qcfg.get("quant_method") or "").lower() == "compressed-tensors"
+        and torch.cuda.is_available()
+    ):
+        import importlib.util
+        total_vram_gb = torch.cuda.get_device_properties(0).total_memory / (1024**3)
+        if total_vram_gb < 32.0 and importlib.util.find_spec("vllm") is None:
+            raise RuntimeError(
+                "Qwen3-Omni-30B-A3B compressed-tensors AWQ needs vLLM/Marlin or >=32 GB VRAM "
+                "in plain Transformers; skipping to avoid CPU offload stall."
+            )
     segments, windows = _load_omni_windows(path, sample_rate, duration_s=duration_s)
     options = dict(local_files_only=True, device_map="auto", torch_dtype="auto")
     cache_key = ("omni_critic", str(folder))
@@ -1003,6 +1021,10 @@ def _aesthetics(checkpoint):
     cached = _MODEL_CACHE.get(cache_key)
     if cached is not None:
         return cached
+
+    pylib = Path(checkpoint) / "pylib"
+    if pylib.is_dir() and str(pylib) not in sys.path:
+        sys.path.insert(0, str(pylib))
 
     from audiobox_aesthetics.infer import initialize_predictor
 

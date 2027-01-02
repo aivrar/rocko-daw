@@ -2,7 +2,7 @@
 "schema_version":1,
 "app_id":"rocko-daw",
 "name":"Rocko DAW",
-"version":"2.1.1",
+"version":"2.1.2",
 "description":"Native DAW and music producer.",
 "tier":2,
 "uses_rocko_components":[],

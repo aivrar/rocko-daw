@@ -4,6 +4,14 @@ All notable releases of **Rocko DAW** are documented here.
 
 ---
 
+## `v2.1.2` — Direct 1-Click Upstream Installers for All 12 Optional Packs & VST3 Pipe Hardening
+
+- **Full 12/12 1-Click Off-`C:` Pack Installers (`src/instrument_packs.py`):** Added direct SHA-256-verified upstream fallback installers for all 5 previously bundle-only packs (`sfz-band-pro`, `ir-convolution-pack`, `vst3-studio-pack`, `synth-surge-xt`, `ai-critic-aesthetics`) while preserving local `_sources/<pack_id>.json` and published release-bundle overrides. Every pack now installs cleanly on demand with zero manual manifest setup, skips macOS `__MACOSX`/`._*` AppleDouble entries on zip unpack, and prefers stable releases over nightlies.
+- **VST3 Host Hardening (`src/fx_dsp.py`):** Isolated C-level file descriptor 1 (`stdout` → `stderr`) inside the VST3 worker before loading plugins so verbose plugins (such as Dexed's startup banner) cannot corrupt the binary audio protocol, and added `plugin_name` selection for multi-plugin VST3 bundles (such as LSP Plugins).
+- **Zero-Bloat Neural Critic `pylib/` Loaders & VRAM Timeout Guard (`src/critic.py`, `src/worker.py`, `src/instrument_packs.py`):** Added pack-local `pylib/` import support so `ai-critic-aesthetics` (`audiobox_aesthetics`, `submitit`) and `ai-critic-omni` (`compressed-tensors`) run GPU scoring inside the shared ML Python environment without duplicating PyTorch; terminated timed-out worker daemons before returning so VRAM is never double-allocated, and added a fast VRAM/backend guard for 30B `compressed-tensors` checkpoints when running plain Transformers under 32 GB VRAM.
+
+---
+
 ## `v2.1.1` — Zero-P1 Final Hardening
 
 - **Timeline, Meter & Readback Safety:** Synchronized `meta/timeline` tick-0 tempo on synth `producer_session` commits and `arrangement_apply` (preserving downstream `meter_map` changes), and enforced combined `meta` readback size bounds (`< 35 KiB`) on `project_edit` so oversized tempo maps can never create an unloadable project.

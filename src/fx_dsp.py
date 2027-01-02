@@ -11,6 +11,7 @@ from copy import copy
 from functools import lru_cache
 import json
 import math
+import os
 from pathlib import Path
 import struct
 import subprocess
@@ -374,14 +375,22 @@ def _stop(worker):
 
 
 def _serve_vst3(plugin_path, sr):  # Runs in the pack interpreter.
+    # Redirect C-level fd 1 to stderr so chatty VST3 plugins (e.g. Dexed ASCII banner)
+    # cannot corrupt the binary length-prefixed pipe on our private sink fd.
+    proto_fd = os.dup(1)
+    os.dup2(2, 1)
+    source = sys.stdin.buffer
+    sink = os.fdopen(proto_fd, "wb", buffering=0)
     import numpy as np
     from pedalboard import load_plugin
 
-    source, sink = sys.stdin.buffer, sys.stdout.buffer
     setup = json.loads(source.read(struct.unpack("<I", source.read(4))[0]))
     try:
-        plugin = load_plugin(plugin_path)
-        preset, parameters = setup["preset"], setup["parameters"]
+        preset = setup["preset"]
+        parameters = dict(setup["parameters"] or {})
+        plugin_name = parameters.pop("plugin_name", None)
+        load_kwargs = {"plugin_name": plugin_name} if plugin_name else {}
+        plugin = load_plugin(plugin_path, **load_kwargs)
         if preset.endswith(".vstpreset"):
             plugin.load_preset(preset)
         elif preset:

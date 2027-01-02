@@ -700,6 +700,7 @@ def request_worker_daemon(
         else nullcontext()
     )
     with lease:
+        info = None
         try:
             with _role_lock(role):
                 info = ensure_worker_daemon(
@@ -738,19 +739,19 @@ def request_worker_daemon(
                 raise WorkerError(code, err)
             raise WorkerError("worker.daemon_unavailable", err)
         except TimeoutError as exc:
-            if fallback_script is not None:
-                return _run_isolated_oneshot(
-                    app,
-                    python_exe,
-                    fallback_script,
-                    payload,
-                    role=role,
-                    timeout_s=timeout_s,
-                    exclusive_lease=False,
-                    weights_only_load=weights_only_load,
-                    devices=devices,
-                    owner=daemon_name,
-                )
+            # Terminate the hung daemon before returning so VRAM is never double-allocated.
+            if isinstance(info, dict):
+                try:
+                    stop_worker_daemon(app, role=role, daemon_name=daemon_name)
+                except Exception:
+                    pass
+                pid = info.get("pid")
+                if _alive(pid):
+                    try:
+                        import signal
+                        os.kill(pid, getattr(signal, "SIGKILL", signal.SIGTERM))
+                    except OSError:
+                        pass
             raise WorkerError("worker.timeout", "Model worker daemon timed out") from exc
         except (OSError, ValueError, WorkerError) as exc:
             if isinstance(exc, WorkerError) and exc.code in ("worker.failed", "worker.bad_request", "worker.forbidden"):
