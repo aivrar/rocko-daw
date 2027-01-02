@@ -151,20 +151,46 @@ def _make_track(events: list[tuple[int, bytes]]) -> bytes:
     return b"MTrk" + struct.pack(">I", len(out)) + bytes(out)
 
 
-def _loop_period(clip: dict, notes: list[dict]) -> int:
+def inferred_loop_ticks(start: int, last: int, clock: TimeMap | None) -> int:
+    """Round the source length up to whole bars in the clip's starting meter."""
+    numerator, denominator = clock.meter_at_tick(start) if clock else (4, 4)
+    bar = PPQ * 4 * numerator // denominator
+    return max(bar, ((last + bar - 1) // bar) * bar)
+
+
+def _loop_period(clip: dict, notes: list[dict], clock: TimeMap | None = None) -> int:
     if not clip.get("loop_enabled") or int(clip.get("length_ticks") or 0) <= 0:
         return 0
     period = int(clip.get("loop_length_ticks") or 0)
     if period > 0:
         return period
-    bar = PPQ * 4
     last = max((int(n.get("start_tick", 0)) + max(1, int(n.get("length_ticks", PPQ)))
-                for n in notes), default=bar)
-    return max(bar, ((last + bar - 1) // bar) * bar)
+                for n in notes), default=0)
+    return inferred_loop_ticks(int(clip.get("start_tick") or 0), last, clock)
 
 
-def clip_note_events(clip: dict, notes: list[dict], *, end_tick: int | None = None):
+def note_triggers(note: dict) -> bool:
+    """Stable FNV-1a draw shared by MIDI export, instrument prints and the mixer."""
+    prob = note.get("probability", 1.0)
+    if prob is None or prob >= 1.0:
+        return True
+    if prob <= 0.0:
+        return False
+    key = f"{note.get('id') or ''}:{int(note.get('pitch', 60))}:{int(note.get('start_tick', 0))}"
+    h = 2166136261
+    for b in key.encode("utf-8"):
+        h = ((h ^ b) * 16777619) & 0xFFFFFFFF
+    return (h / 4294967296.0) < float(prob)
+
+
+def clip_note_events(clip: dict, notes: list[dict], *, end_tick: int | None = None, clock: TimeMap | None = None):
     """Yield (note, timeline start, duration) for gates intersecting the clip window."""
+    for stream in clip_note_streams(clip, notes, end_tick=end_tick, clock=clock):
+        yield from stream
+
+
+def clip_note_streams(clip: dict, notes: list[dict], *, end_tick: int | None = None, clock: TimeMap | None = None):
+    """One ordered stream per source note, for lazy chronological loop expansion."""
     start = max(0, int(clip.get("start_tick") or 0))
     offset = max(0, int(clip.get("offset_ticks") or 0))
     length = int(clip.get("length_ticks") or 0)
@@ -172,8 +198,9 @@ def clip_note_events(clip: dict, notes: list[dict], *, end_tick: int | None = No
         end_tick = start + length if end_tick is None else min(end_tick, start + length)
     if end_tick is not None and end_tick <= start:
         return
-    period = _loop_period(clip, notes)
-    for note in notes:
+    period = _loop_period(clip, notes, clock)
+
+    def repeats(note):
         onset = start - offset + max(0, int(note.get("start_tick", 0)))
         duration = max(1, int(note.get("length_ticks", 480)))
         if period:
@@ -189,12 +216,17 @@ def clip_note_events(clip: dict, notes: list[dict], *, end_tick: int | None = No
                 break
             onset += period
 
+    for note in notes:
+        # Draw once per source note, keeping the authored loop period even when a hit skips.
+        if note_triggers(note):
+            yield repeats(note)
 
-def _expression_events(clip, notes, chan):
+
+def _expression_events(clip, notes, chan, clock=None):
     start = max(0, int(clip.get("start_tick") or 0))
     offset = max(0, int(clip.get("offset_ticks") or 0))
     length = int(clip.get("length_ticks") or 0)
-    period = _loop_period(clip, notes)
+    period = _loop_period(clip, notes, clock)
     for key in ("cc_events", "pitch_bend", "aftertouch"):
         for event in clip.get(key) or ():
             value = int(event["value"])
@@ -261,7 +293,7 @@ def build(project: dict[str, Any]) -> bytes:
     """Serialize a rocko-daw project dict into Standard MIDI File bytes."""
     tm = TimeMap.from_project(project)
     tracks_in = sorted(
-        [t for t in project.get("tracks", []) if t.get("kind", "midi") == "midi"],
+        [t for t in project.get("tracks", []) if t.get("kind", "midi") in ("midi", "sampler")],
         key=lambda t: (int(t.get("order", 0)), str(t.get("id", ""))),
     )
     clips_by_track = defaultdict(list)
@@ -327,11 +359,11 @@ def build(project: dict[str, Any]) -> bytes:
         emitted_notes = 0
         for clip in clips_by_track[tr["id"]]:
             c_notes = notes_by_clip[clip["id"]]
-            for event in _expression_events(clip, c_notes, chan):
+            for event in _expression_events(clip, c_notes, chan, tm):
                 if len(evs) >= 200_000:
                     raise ValueError("MIDI controller loop expansion exceeds export limit")
                 evs.append(event)
-            for n, start, length in clip_note_events(clip, c_notes):
+            for n, start, length in clip_note_events(clip, c_notes, clock=tm):
                 if emitted_notes >= max_export_notes:
                     raise ValueError(f"MIDI loop expansion exceeds {max_export_notes} note export limit")
                 pitch = max(0, min(127, int(n.get("pitch", 60))))

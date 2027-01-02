@@ -10,6 +10,7 @@ import { fadeCurveValue } from './worklet_dsp.js';
 
 import { studioRule } from './scope.js';
 import { patternTick } from './piano_roll.js';
+import { TimeMap } from './audio_engine.js';
 
 export const TICKS_PER_BAR = 1920;
 export const MAX_VIEWPORT_CANVAS_CSS = 4096;
@@ -79,12 +80,15 @@ export function formatDurationCompact(seconds) {
   return `${s}s`;
 }
 
-export function formatBarBeatTick(tick) {
+const defaultClock = new TimeMap();
+
+export function formatBarBeatTick(tick, clock = defaultClock) {
   const t = Math.max(0, Math.round(Number(tick) || 0));
-  const bar = Math.floor(t / TICKS_PER_BAR) + 1;
-  const rem = t % TICKS_PER_BAR;
-  const beat = Math.floor(rem / 480) + 1;
-  const sub = rem % 480;
+  const bar = clock.barAtTick(t) + 1;
+  const rem = t - clock.barToTick(bar - 1);
+  const { ticksPerBeat } = clock.meterAtTick(t);
+  const beat = Math.floor(rem / ticksPerBeat) + 1;
+  const sub = rem % ticksPerBeat;
   return `${String(bar).padStart(2, '0')}| ${beat}| ${String(sub).padStart(3, '0')}`;
 }
 
@@ -198,6 +202,7 @@ export class ArrangementTimeline {
     this.gridTicks = 480; // 1/4 note default
 
     this.bpm = 128;
+    this.timeMap = new TimeMap(this.bpm);
     this.totalBars = 32;
     this.barWidth = 44;
     this.laneHeight = LANE_HEIGHT;
@@ -263,7 +268,9 @@ export class ArrangementTimeline {
   }
 
   nudge(direction) {
-    return this.editSelectedClips('move', direction * (this.editMode === 'slip' ? 1 : this.gridTicks));
+    const clip = this.clips.find(item => item.id === this.selectedClipId);
+    const tick = clip?.start_tick ?? this.cursorTick;
+    return this.editSelectedClips('move', direction * (this.editMode === 'slip' ? 1 : this.gridTicksAt(tick)));
   }
 
   setFollowPlayhead(enabled) { this.followPlayhead = Boolean(enabled); }
@@ -365,21 +372,26 @@ export class ArrangementTimeline {
     this.requestDraw({ staticLayer, minimap });
   }
 
+  // Keep ticks equally spaced across signature changes. Zoom is expressed
+  // in pixels per opening bar, subsequent bars take their actual tick width.
+  get ticksPerBar() { return this.timeMap.meters[0].ticksPerBar; }
+  get totalTicks() { return this.timeMap.barToTick(this.totalBars); }
+
   minBarWidth() {
     const avail = Math.max(1, this.viewportW - this.gutterWidth - 16);
-    return Math.max(0.04, Math.min(4, avail / Math.max(4, this.totalBars)));
+    return Math.max(0.04, Math.min(4, avail / Math.max(4, this.totalTicks / this.ticksPerBar)));
   }
 
   getVisibleDurationSec() {
     const avail = Math.max(1, this.viewportW - this.gutterWidth);
     const visBars = avail / Math.max(0.04, this.barWidth);
-    return visBars * ((4 * 60) / Math.max(20, this.bpm));
+    return this.timeMap.duration(this._logicalXToTick(this._scrollLeft + this.gutterWidth), visBars * this.ticksPerBar);
   }
 
   _logicalWidth() {
     return Math.max(
       this.viewportW,
-      Math.ceil(this.gutterWidth + this.totalBars * this.barWidth + 48),
+      Math.ceil(this._tickToLogicalX(this.totalTicks) + 48),
     );
   }
 
@@ -430,9 +442,9 @@ export class ArrangementTimeline {
     }
   }
 
-  setState({ tracks, clips, notes, audioRefs, automation, markers, trackViews, selectedTrackId, selectedClipId, bpm, totalBars, loopRegion, tempoMap, meterMap }) {
+  setState({ tracks, clips, notes, audioRefs, automation, markers, trackViews, selectedTrackId, selectedClipId, bpm, totalBars, loopRegion, tempoMap, meterMap, timeMap }) {
     const oldBars = this.totalBars;
-    const oldBpm = this.bpm;
+    const oldClock = this.timeMap;
     const oldRows = this.tracks.length;
     const tracksChanged = tracks !== undefined && tracks !== this.tracks;
     const clipsChanged = clips !== undefined && clips !== this.clips;
@@ -453,15 +465,22 @@ export class ArrangementTimeline {
     if (bpm !== undefined) this.bpm = Math.max(20, Number(bpm) || 128);
     if (totalBars !== undefined) this.totalBars = Math.max(4, Number(totalBars) || 16);
     if (loopRegion !== undefined) this.loopRegion = loopRegion;
-    if (tempoMap !== undefined) this.tempoMap = tempoMap || [];
-    if (meterMap !== undefined) this.meterMap = meterMap || [];
+    if (timeMap) {
+      this.timeMap = timeMap;
+      this.bpm = timeMap.bpm;
+    } else if (bpm !== undefined || tempoMap !== undefined || meterMap !== undefined) {
+      this.timeMap = new TimeMap(this.bpm, tempoMap === undefined ? this.tempoMap : tempoMap,
+        meterMap === undefined ? this.meterMap : meterMap);
+    }
+    this.tempoMap = this.timeMap.tempoMap;
+    this.meterMap = this.timeMap.meterMap;
     if (tracksChanged) this._laneIdxByTrack = new Map(this.tracks.map((tr, i) => [tr.id, i]));
-    if (clipsChanged) {
+    if (clipsChanged || oldClock !== this.timeMap) {
       this._clipIndex.clear();
       this.clips.forEach((clip, order) => {
         if (!clip) return;
         const start = Number(clip.start_tick) || 0;
-        const end = start + (Number(clip.length_ticks) || TICKS_PER_BAR);
+        const end = start + (Number(clip.length_ticks) || this.ticksPerBar);
         if (!this._clipIndex.has(clip.track_id)) this._clipIndex.set(clip.track_id, []);
         this._clipIndex.get(clip.track_id).push({ clip, start, end, order });
       });
@@ -483,10 +502,10 @@ export class ArrangementTimeline {
       this._sections = sorted.filter(m => m.kind !== 'chord');
     }
     if (tracksChanged || clipsChanged || automation !== undefined) this._layoutLanes();
-    if (oldBars !== this.totalBars || oldRows !== this.tracks.length) this._syncSpacer();
+    if (oldBars !== this.totalBars || oldRows !== this.tracks.length || oldClock !== this.timeMap) this._syncSpacer();
     this.requestDraw({
       staticLayer: true,
-      minimap: tracksChanged || clipsChanged || markersChanged || oldBars !== this.totalBars || oldBpm !== this.bpm,
+      minimap: tracksChanged || clipsChanged || markersChanged || oldBars !== this.totalBars || oldClock !== this.timeMap,
     });
     // Standalone canvases without an app frame coordinator can paint on data load.
     if (!this.scrollEl && typeof requestAnimationFrame !== 'function') this.flushFrame();
@@ -524,6 +543,12 @@ export class ArrangementTimeline {
     }
   }
 
+  gridTicksAt(tick) {
+    if (this.gridTicks !== TICKS_PER_BAR) return this.gridTicks;
+    const bar = this.timeMap.barAtTick(tick);
+    return this.timeMap.barToTick(bar + 1) - this.timeMap.barToTick(bar);
+  }
+
   setParam(param) {
     if (Object.hasOwn(AUTOMATION_META, param)) {
       this.activeParam = param;
@@ -542,7 +567,7 @@ export class ArrangementTimeline {
     let anchorTick = activeTick;
     if (scrollEl) {
       if (anchorX === null || !Number.isFinite(anchorX)) {
-        const phViewX = this.gutterWidth + (activeTick / TICKS_PER_BAR) * prevBw - this._scrollLeft;
+        const phViewX = this.gutterWidth + (activeTick / this.ticksPerBar) * prevBw - this._scrollLeft;
         if (phViewX >= this.gutterWidth && phViewX <= viewW) {
           anchorX = phViewX;
           anchorTick = activeTick;
@@ -557,7 +582,7 @@ export class ArrangementTimeline {
     this.barWidth = nextBw;
     this._syncSpacer();
     if (scrollEl && Number.isFinite(anchorX)) {
-      const targetScroll = Math.max(0, this.gutterWidth + (anchorTick / TICKS_PER_BAR) * nextBw - anchorX);
+      const targetScroll = Math.max(0, this.gutterWidth + (anchorTick / this.ticksPerBar) * nextBw - anchorX);
       this._scrollTo(targetScroll);
     }
     this.invalidateStatic();
@@ -566,7 +591,7 @@ export class ArrangementTimeline {
 
   fitWidth() {
     const avail = Math.max(1, this.viewportW - this.gutterWidth - 16);
-    const ideal = avail / Math.max(4, this.totalBars);
+    const ideal = avail / Math.max(4, this.totalTicks / this.ticksPerBar);
     this.barWidth = Math.max(0.04, Math.min(96, ideal));
     this._syncSpacer();
     this._scrollTo(0);
@@ -576,10 +601,10 @@ export class ArrangementTimeline {
 
   zoomToSpanSeconds(spanSec, centerTick = null) {
     const avail = Math.max(1, this.viewportW - this.gutterWidth - 16);
-    const barSec = (4 * 60) / Math.max(20, this.bpm);
-    const targetBars = Math.max(1, Number(spanSec) / barSec);
-    const bw = Math.max(this.minBarWidth(), Math.min(960, avail / targetBars));
     const focusTick = centerTick ?? this.visualTick;
+    const start = Math.max(0, this.timeMap.tickToSeconds(focusTick) - spanSec * 0.22);
+    const tickSpan = this.timeMap.secondsToTick(start + Number(spanSec)) - this.timeMap.secondsToTick(start);
+    const bw = Math.max(this.minBarWidth(), Math.min(960, avail / Math.max(1, tickSpan / this.ticksPerBar)));
     this.barWidth = bw;
     this._syncSpacer();
     this.scrollToTick(focusTick, 0.22);
@@ -615,18 +640,36 @@ export class ArrangementTimeline {
   }
 
   _tickToLogicalX(tick) {
-    return this.gutterWidth + (tick / TICKS_PER_BAR) * this.barWidth;
+    return this.gutterWidth + (tick / this.ticksPerBar) * this.barWidth;
   }
 
   _logicalXToTick(logicalX) {
-    return Math.max(0, ((logicalX - this.gutterWidth) / this.barWidth) * TICKS_PER_BAR);
+    return Math.max(0, ((logicalX - this.gutterWidth) / this.barWidth) * this.ticksPerBar);
+  }
+
+  _snapBar(tick) {
+    const bar = this.timeMap.barAtTick(tick);
+    const a = this.timeMap.barToTick(bar), b = this.timeMap.barToTick(bar + 1);
+    return tick - a < b - tick ? a : b;
+  }
+
+  _warpMarkerTick(clip, marker) {
+    const start = clip.start_tick || 0;
+    const offset = marker.target_tick ?? marker.tick;
+    return offset !== undefined ? start + offset
+      : this.timeMap.secondsToTick(this.timeMap.tickToSeconds(start) + (marker.dst_s || 0));
   }
 
   _snapTick(rawTick, forceGrid = false) {
     const t = Math.max(0, rawTick);
     if (!forceGrid && this.editMode === 'slip') return Math.round(t);
+    if (this.gridTicks === TICKS_PER_BAR) return this._snapBar(t);
+    const bar = this.timeMap.barAtTick(t);
+    const start = this.timeMap.barToTick(bar);
     const g = Math.max(60, this.gridTicks || 480);
-    return Math.max(0, Math.round(t / g) * g);
+    const prev = start + Math.floor((t - start) / g) * g;
+    const next = Math.min(prev + g, this.timeMap.barToTick(bar + 1));
+    return t - prev < next - t ? prev : next;
   }
 
   _hitTestClip(logicalX, logicalY) {
@@ -644,7 +687,7 @@ export class ArrangementTimeline {
       const cl = end - cs;
       if (tick >= cs && tick <= cs + cl) {
         const cx = this._tickToLogicalX(cs);
-        const cw = Math.max(8, (cl / TICKS_PER_BAR) * this.barWidth);
+        const cw = Math.max(8, (cl / this.ticksPerBar) * this.barWidth);
         const relX = logicalX - cx;
         return { clip: c, track, laneIdx, laneTop, relX, relY, cx, cw };
       }
@@ -721,7 +764,7 @@ export class ArrangementTimeline {
         return;
       }
       const activeTick = this.visualTick;
-      const phX = this.gutterWidth + (activeTick / TICKS_PER_BAR) * this.barWidth - this._scrollLeft;
+      const phX = this._tickToLogicalX(activeTick) - this._scrollLeft;
       const nearPh = vy < 54 && phX >= this.gutterWidth && Math.abs(vx - phX) <= HANDLE_RADIUS;
       if (nearPh !== this._hoverPlayhead) {
         this._hoverPlayhead = nearPh;
@@ -772,11 +815,11 @@ export class ArrangementTimeline {
       // 1. Stacked Rulers interaction
       if (vy < this.rulerHeight && vx >= this.gutterWidth) {
         const rawTick = this._logicalXToTick(logicalX);
-        const maxTick = this.totalBars * TICKS_PER_BAR;
+        const maxTick = this.totalTicks;
         const clampedRaw = Math.max(0, Math.min(maxTick, rawTick));
         const snapped = Math.min(maxTick, this._snapTick(clampedRaw, e.shiftKey ? false : true));
         const activeTick = this.visualTick;
-        const phX = this.gutterWidth + (activeTick / TICKS_PER_BAR) * this.barWidth - this._scrollLeft;
+        const phX = this._tickToLogicalX(activeTick) - this._scrollLeft;
         const grabbedPlayhead = vy < 54 && phX >= this.gutterWidth && Math.abs(vx - phX) <= HANDLE_RADIUS;
 
         // Chords lane (54..72) or Markers lane (72..90)
@@ -787,7 +830,7 @@ export class ArrangementTimeline {
             hit.chord === isChordLane && vx >= hit.left && vx <= hit.right)?.marker;
           if (hitM && !e.shiftKey) {
             this.cursorTick = hitM.tick;
-            this.onSeekTick ? this.onSeekTick(hitM.tick) : this.onSeekBar?.(Math.floor(hitM.tick / TICKS_PER_BAR));
+            this.onSeekTick ? this.onSeekTick(hitM.tick) : this.onSeekBar?.(this.timeMap.barAtTick(hitM.tick));
             this.requestDraw();
             return;
           }
@@ -819,7 +862,7 @@ export class ArrangementTimeline {
       if (!hit) return;
       const { clip, track, laneIdx, laneTop } = hit;
       if (hit.sub?.kind === 'take') {
-        const tick = Math.floor(this._logicalXToTick(logicalX) / TICKS_PER_BAR) * TICKS_PER_BAR;
+        const tick = this.timeMap.barToTick(this.timeMap.barAtTick(this._logicalXToTick(logicalX)));
         this._drag = { kind: 'comp', clip, anchorTick: tick, curTick: tick };
         capture();
         return;
@@ -841,7 +884,7 @@ export class ArrangementTimeline {
       }
       if (clip && this.warpView) {
         const markers = clip.warp?.markers || [];
-        const markerIndex = markers.findIndex(marker => Math.abs(this._tickToLogicalX((clip.start_tick || 0) + (marker.target_tick ?? marker.tick ?? (marker.dst_s || 0) * this.bpm * 8)) - logicalX) < 6);
+        const markerIndex = markers.findIndex(marker => Math.abs(this._tickToLogicalX(this._warpMarkerTick(clip, marker)) - logicalX) < 6);
         if (markerIndex >= 0) {
           this._drag = { kind: 'warp', clip, markerIndex, markers: markers.map(m => ({ ...m })) };
           capture();
@@ -851,7 +894,7 @@ export class ArrangementTimeline {
       if (clip?.audio_ref_id && hit.relY >= 30) {
         for (const field of ['fade_in', 'fade_out']) {
           const length = clip[field + '_ticks'] || 0;
-          const mid = field === 'fade_in' ? hit.cx + length / TICKS_PER_BAR * this.barWidth / 2 : hit.cx + hit.cw - length / TICKS_PER_BAR * this.barWidth / 2;
+          const mid = field === 'fade_in' ? hit.cx + length / this.ticksPerBar * this.barWidth / 2 : hit.cx + hit.cw - length / this.ticksPerBar * this.barWidth / 2;
           if (length > 40 && Math.abs(logicalX - mid) < 6 && Math.abs(hit.relY - (18 + (this.laneHeight - 24) * (0.5 - (clip[field + '_curve'] || 0) * 0.25))) < 9) {
             this._drag = { kind: 'fade_curve', clip, field, anchorY: logicalY, curve: clip[field + '_curve'] || 0, original: clip[field + '_curve'] || 0 };
             capture();
@@ -932,7 +975,7 @@ export class ArrangementTimeline {
         if (!clip) return;
         const splitTick = this._snapTick(this._logicalXToTick(logicalX));
         const cs = Number(clip.start_tick) || 0;
-        const ce = cs + (Number(clip.length_ticks) || TICKS_PER_BAR);
+        const ce = cs + (Number(clip.length_ticks) || this.ticksPerBar);
         if (splitTick > cs + 60 && splitTick < ce - 60) {
           this.onSplitClip?.(clip, splitTick);
         }
@@ -960,10 +1003,10 @@ export class ArrangementTimeline {
           stretch: e.altKey && Boolean(clip.audio_ref_id),
           clip,
           origStart: Number(clip.start_tick) || 0,
-          origLen: Number(clip.length_ticks) || TICKS_PER_BAR,
+          origLen: Number(clip.length_ticks) || this.ticksPerBar,
           origOffset: Number(clip.offset_ticks) || 0,
           previewStart: Number(clip.start_tick) || 0,
-          previewLen: Number(clip.length_ticks) || TICKS_PER_BAR,
+          previewLen: Number(clip.length_ticks) || this.ticksPerBar,
           previewOffset: Number(clip.offset_ticks) || 0,
         };
         capture();
@@ -1075,7 +1118,7 @@ export class ArrangementTimeline {
       this.cursorTick = finalTick;
       if (d.kind === 'minimap-scrub') this.scrollToTick(finalTick, 0.25);
       if (this.onSeekTick) this.onSeekTick(finalTick);
-      else this.onSeekBar?.(Math.floor(finalTick / TICKS_PER_BAR));
+      else this.onSeekBar?.(this.timeMap.barAtTick(finalTick));
     } else if (d.kind === 'loop') {
       const s = Math.min(d.anchorTick, d.curTick);
       const e = Math.max(d.anchorTick, d.curTick);
@@ -1087,7 +1130,7 @@ export class ArrangementTimeline {
         this.onSelectionChange?.(null);
       }
     } else if (d.kind === 'comp') {
-      const end = d.curTick === d.anchorTick ? d.anchorTick + TICKS_PER_BAR : d.curTick;
+      const end = d.curTick === d.anchorTick ? this.timeMap.barToTick(this.timeMap.barAtTick(d.anchorTick) + 1) : d.curTick;
       this.compTakeRange(d.clip, d.anchorTick, end);
     } else if (d.kind === 'marquee') {
       this._selectedClipId = [...this.selectedClipIds].at(-1) ?? null;
@@ -1125,7 +1168,7 @@ export class ArrangementTimeline {
 
   _previewTick(raw, snap) {
     const tick = snap ? this._snapTick(raw, true) : Math.round(raw);
-    const next = Math.max(0, Math.min(this.totalBars * TICKS_PER_BAR, tick));
+    const next = Math.max(0, Math.min(this.totalTicks, tick));
     if (next === this.scrubTick) return;
     this.scrubTick = next;
     this.onScrubTick?.(next);
@@ -1148,7 +1191,7 @@ export class ArrangementTimeline {
       const x = e.clientX - rect.left;
       const w = Math.max(1, rect.width);
       const frame = this._minimapFrame(w);
-      const headX = this.visualTick / (this.totalBars * TICKS_PER_BAR) * w;
+      const headX = this.visualTick / (this.totalTicks) * w;
       const grabbed = Math.abs(x - headX) <= 6;
       const pan = !grabbed && frame.width < 0.96 * w && x >= frame.left && x <= frame.left + frame.width;
       this._drag = {
@@ -1171,7 +1214,7 @@ export class ArrangementTimeline {
       if (travel) this._scrollTo((x - offsetX) / travel * max);
     } else {
       // Only pan on commit. Scrubbing the overview must not rebuild the viewport.
-      this._previewTick((x - offsetX) / w * this.totalBars * TICKS_PER_BAR, snap);
+      this._previewTick((x - offsetX) / w * this.totalTicks, snap);
     }
   }
 
@@ -1196,16 +1239,18 @@ export class ArrangementTimeline {
       return;
     }
     const rawTick = this._logicalXToTick(logicalX);
-    if (d.kind === 'comp') { d.curTick = Math.round(rawTick / TICKS_PER_BAR) * TICKS_PER_BAR; return; }
+    if (d.kind === 'comp') { d.curTick = this._snapBar(rawTick); return; }
     if (d.kind === 'fade_curve') { d.curve = Math.max(-1, Math.min(1, d.original + (d.anchorY - logicalY) / (this.laneHeight * 0.25))); return; }
     if (d.kind === 'warp') {
       const marker = d.markers[d.markerIndex];
       const field = Object.hasOwn(marker, 'dst_s') ? 'dst_s' : Object.hasOwn(marker, 'target_tick') ? 'target_tick' : 'tick';
-      const factor = field === 'dst_s' ? this.bpm * 8 : 1;
-      const next = Math.max(0, Math.min(d.clip.length_ticks, this._snapTick(rawTick) - (d.clip.start_tick || 0))) / factor;
+      const start = d.clip.start_tick || 0;
+      const offset = Math.max(0, Math.min(d.clip.length_ticks, this._snapTick(rawTick) - start));
+      const next = field === 'dst_s' ? this.timeMap.duration(start, offset) : offset;
+      const gap = field === 'dst_s' ? this.timeMap.duration(start + offset, 1) : 1;
       const before = d.markers[d.markerIndex - 1]?.[field] ?? -1;
       const after = d.markers[d.markerIndex + 1]?.[field] ?? Infinity;
-      marker[field] = Math.max(before + 1 / factor, Math.min(after - 1 / factor, next));
+      marker[field] = Math.max(before + gap, Math.min(after - gap, next));
       return;
     }
     if (d.kind === 'marquee') {
@@ -1221,7 +1266,7 @@ export class ArrangementTimeline {
       return;
     }
     if (d.kind === 'loop') {
-      d.curTick = this._snapTick(rawTick, true);
+      d.curTick = Math.min(this.totalTicks, this._snapTick(rawTick, true));
       const s = Math.min(d.anchorTick, d.curTick);
       const e = Math.max(d.anchorTick, d.curTick);
       this.loopRegion = e > s ? { startTick: s, endTick: e } : null;
@@ -1270,13 +1315,13 @@ export class ArrangementTimeline {
     }
     if (d.kind === 'fade_in') {
       const cs = Number(d.clip.start_tick) || 0;
-      const cl = Number(d.clip.length_ticks) || TICKS_PER_BAR;
+      const cl = Number(d.clip.length_ticks) || this.ticksPerBar;
       d.previewFi = Math.max(0, Math.min(Math.floor(cl * 0.5), Math.round(rawTick - cs)));
       return;
     }
     if (d.kind === 'fade_out') {
       const cs = Number(d.clip.start_tick) || 0;
-      const cl = Number(d.clip.length_ticks) || TICKS_PER_BAR;
+      const cl = Number(d.clip.length_ticks) || this.ticksPerBar;
       d.previewFo = Math.max(0, Math.min(Math.floor(cl * 0.5), Math.round((cs + cl) - rawTick)));
       return;
     }
@@ -1381,10 +1426,8 @@ export class ArrangementTimeline {
     const scrollLeft = this._scrollLeft;
     const scrollTop = this._scrollTop;
     const gx = this.gutterWidth;
-    const barSec = (4 * 60) / Math.max(20, this.bpm);
-
-    const firstVisBar = Math.max(0, Math.floor((scrollLeft - 8) / this.barWidth));
-    const lastVisBar = Math.min(this.totalBars, Math.ceil((scrollLeft + cssW - gx + 8) / this.barWidth));
+    const firstVisBar = this.timeMap.barAtTick(this._logicalXToTick(scrollLeft + gx - 8));
+    const lastVisBar = Math.min(this.totalBars, this.timeMap.barAtTick(this._logicalXToTick(scrollLeft + cssW + 8)) + 1);
     const visStartTick = this._logicalXToTick(scrollLeft + gx);
     const visEndTick = this._logicalXToTick(scrollLeft + cssW);
 
@@ -1414,7 +1457,7 @@ export class ArrangementTimeline {
         ctx.font = '10px sans-serif';
         if (sub.kind === 'take') {
           const x = this._tickToLogicalX(sub.clip.start_tick || 0) - scrollLeft;
-          const w = sub.clip.length_ticks / TICKS_PER_BAR * this.barWidth;
+          const w = sub.clip.length_ticks / this.ticksPerBar * this.barWidth;
           ctx.fillStyle = 'rgba(56,189,248,0.26)';
           ctx.fillRect(x, y + 3, w, sub.height - 6);
           ctx.fillStyle = '#bce9ff';
@@ -1444,8 +1487,9 @@ export class ArrangementTimeline {
     const barStep = BAR_STEPS.find((s) => s * this.barWidth >= 68) || 960;
     const drawBeats = this.barWidth >= 48;
     for (let b = Math.floor(firstVisBar / barStep) * barStep; b <= lastVisBar; b += barStep) {
-      const vx = Math.round(gx + b * this.barWidth - scrollLeft) + 0.5;
-      if (vx < gx - 2 || vx > cssW + 2) continue;
+      const tick = this.timeMap.barToTick(b);
+      const vx = Math.round(this._tickToLogicalX(tick) - scrollLeft) + 0.5;
+      if (vx > cssW + 2) continue;
       const isPhrase = b % Math.max(8, barStep * 2) === 0;
       ctx.strokeStyle = isPhrase ? 'rgba(255,255,255,0.11)' : 'rgba(255,255,255,0.045)';
       ctx.lineWidth = 1;
@@ -1456,8 +1500,10 @@ export class ArrangementTimeline {
 
       if (drawBeats && b < this.totalBars) {
         ctx.strokeStyle = 'rgba(255,255,255,0.024)';
-        for (let bt = 1; bt < 4; bt += 1) {
-          const bx = Math.round(gx + (b + bt * 0.25) * this.barWidth - scrollLeft) + 0.5;
+        const { ticksPerBeat } = this.timeMap.meterAtTick(tick);
+        const end = this.timeMap.barToTick(b + 1);
+        for (let bt = tick + ticksPerBeat; bt < end; bt += ticksPerBeat) {
+          const bx = Math.round(this._tickToLogicalX(bt) - scrollLeft) + 0.5;
           ctx.beginPath();
           ctx.moveTo(bx, this.rulerHeight);
           ctx.lineTo(bx, cssH);
@@ -1475,8 +1521,8 @@ export class ArrangementTimeline {
       const tr = this.tracks[laneIdx];
       const color = tr.color || '#38bdf8';
       const vy = this._laneTop(laneIdx) - scrollTop;
-      const rx = gx + (cs / TICKS_PER_BAR) * this.barWidth - scrollLeft;
-      const rw = Math.max(this.barWidth < 4 ? 2 : 6, (cl / TICKS_PER_BAR) * this.barWidth);
+      const rx = this._tickToLogicalX(cs) - scrollLeft;
+      const rw = Math.max(this.barWidth < 4 ? 2 : 6, (cl / this.ticksPerBar) * this.barWidth);
       const cx0 = Math.max(gx, rx);
       const cx1 = Math.min(cssW, rx + rw);
       const cwVis = cx1 - cx0;
@@ -1532,7 +1578,7 @@ export class ArrangementTimeline {
           ? Number(clip.loop_length_ticks)
           : cl;
         const refObj = this.audioRefs.get(clip.audio_ref_id);
-        const naturalTicks = refObj?.bars > 0 ? refObj.bars * TICKS_PER_BAR : loopTicks;
+        const naturalTicks = refObj?.bars > 0 ? refObj.bars * this.timeMap.meterAtTick(cs).ticksPerBar : loopTicks;
         const periodTicks = Math.max(120, clip.loop_enabled ? loopTicks : naturalTicks);
         const offsetTicks = Number(clip.offset_ticks) || 0;
 
@@ -1570,7 +1616,7 @@ export class ArrangementTimeline {
 
         // Loop repetition notches
         if (clip.loop_enabled && loopTicks > 0 && loopTicks < cl) {
-          const lpPx = (loopTicks / TICKS_PER_BAR) * this.barWidth;
+          const lpPx = (loopTicks / this.ticksPerBar) * this.barWidth;
           if (lpPx >= 10) {
             ctx.strokeStyle = 'rgba(255,255,255,0.22)';
             ctx.lineWidth = 1;
@@ -1636,7 +1682,7 @@ export class ArrangementTimeline {
         if (this.warpView) {
           ctx.fillStyle = '#fbbf24';
           for (const marker of clip.warp?.markers || []) {
-            const x = rx + (marker.target_tick ?? marker.tick ?? (marker.dst_s || 0) * this.bpm * 8) / TICKS_PER_BAR * this.barWidth;
+            const x = this._tickToLogicalX(this._warpMarkerTick(clip, marker)) - scrollLeft;
             ctx.fillRect(x - 1, bodyY, 2, bodyH);
             ctx.fillRect(x - 4, bodyY, 8, 7);
           }
@@ -1666,9 +1712,9 @@ export class ArrangementTimeline {
           for (const n of cNotes) {
             const tick = patternTick(clip, n);
             if (tick < 0 || tick >= cl) continue;
-            const nx = rx + (tick / TICKS_PER_BAR) * this.barWidth;
+            const nx = rx + (tick / this.ticksPerBar) * this.barWidth;
             const length = Math.min(n.length_ticks || 120, cl - tick);
-            const nw = Math.max(2, (length / TICKS_PER_BAR) * this.barWidth);
+            const nw = Math.max(2, (length / this.ticksPerBar) * this.barWidth);
             if (nx + nw < cx0 || nx > cx1) continue;
             const normP = (n.pitch - loP + 2) / span;
             const ny = bodyY + bodyH - 5 - normP * (bodyH - 10);
@@ -1732,19 +1778,19 @@ export class ArrangementTimeline {
       ctx.strokeStyle = '#f8fafc';
       ctx.lineWidth = 2;
       ctx.beginPath();
-      const firstX = gx + (pts[0].tick / TICKS_PER_BAR) * this.barWidth - scrollLeft;
+      const firstX = this._tickToLogicalX(pts[0].tick) - scrollLeft;
       const firstY = innerTop + (1 - valueToNorm(lane.param, pts[0].value)) * innerH;
       ctx.moveTo(Math.max(gx, firstX), firstY);
       if (firstX > gx) ctx.lineTo(firstX, firstY);
       for (let p = 0; p < pts.length; p += 1) {
         const pt = pts[p];
-        const x = gx + (pt.tick / TICKS_PER_BAR) * this.barWidth - scrollLeft;
+        const x = this._tickToLogicalX(pt.tick) - scrollLeft;
         const y = innerTop + (1 - valueToNorm(lane.param, pt.value)) * innerH;
         if (p === 0) {
           ctx.lineTo(x, y);
         } else {
           const prev = pts[p - 1];
-          const px0 = gx + (prev.tick / TICKS_PER_BAR) * this.barWidth - scrollLeft;
+          const px0 = this._tickToLogicalX(prev.tick) - scrollLeft;
           const py0 = innerTop + (1 - valueToNorm(lane.param, prev.value)) * innerH;
           this._drawCurveSegment(ctx, px0, py0, x, y, prev, pt, innerTop, innerH, lane.param);
         }
@@ -1756,7 +1802,7 @@ export class ArrangementTimeline {
 
       // White-bordered dark breakpoint dots (exact Pro Tools look!)
       for (const pt of pts) {
-        const x = gx + (pt.tick / TICKS_PER_BAR) * this.barWidth - scrollLeft;
+        const x = this._tickToLogicalX(pt.tick) - scrollLeft;
         if (x < gx - 4 || x > cssW + 4) continue;
         const y = innerTop + (1 - valueToNorm(lane.param, pt.value)) * innerH;
         ctx.beginPath();
@@ -1801,7 +1847,8 @@ export class ArrangementTimeline {
     ctx.font = '600 11px ui-monospace, SFMono-Regular, Menlo, monospace';
     let lastLabelRight = -Infinity;
     for (let b = Math.floor(firstVisBar / labelStep) * labelStep; b <= lastVisBar; b += labelStep) {
-      const vx = gx + b * this.barWidth - scrollLeft;
+      const tick = this.timeMap.barToTick(b);
+      const vx = this._tickToLogicalX(tick) - scrollLeft;
       if (vx < gx - 4 || vx > cssW + 4) continue;
       ctx.fillStyle = 'rgba(255,255,255,0.26)';
       ctx.fillRect(Math.round(vx), 13, 1, 8);
@@ -1809,7 +1856,7 @@ export class ArrangementTimeline {
       ctx.fillRect(Math.round(vx), 33, 1, 6);
       if (vx < lastLabelRight + 6) continue;
       const barTxt = `Bar ${b + 1}.1`;
-      const timeTxt = formatRulerTime(b * barSec);
+      const timeTxt = formatRulerTime(this.timeMap.tickToSeconds(tick));
       const colW = Math.max(textW(barTxt), textW(timeTxt));
       if (vx + 4 + colW > cssW) continue;
       ctx.fillStyle = '#dbe4f3';
@@ -1822,15 +1869,16 @@ export class ArrangementTimeline {
     // Tempo + Total Session Length readout
     ctx.font = '500 9.5px ui-monospace, SFMono-Regular, Menlo, monospace';
     ctx.fillStyle = '#94a3b8';
-    const totalDurStr = formatRulerTime(this.totalBars * barSec);
-    ctx.fillText(`Manual Tempo: ♩${this.bpm} BPM  ·  Length: ${totalDurStr} (${this.totalBars} bars)`, gx + 8, 50);
+    const totalDurStr = formatRulerTime(this.timeMap.tickToSeconds(this.totalTicks));
+    const tempo = Math.round(this.timeMap.bpmAtTick(visStartTick) * 100) / 100;
+    ctx.fillText(`Tempo: ♩${tempo} BPM  ·  Length: ${totalDurStr} (${this.totalBars} bars)`, gx + 8, 50);
     if (this.tempoMap.length || this.meterMap.length) {
       ctx.fillStyle = '#f7c36a';
       for (const point of this.tempoMap) {
         const x = this._tickToLogicalX(point.tick) - scrollLeft;
         if (x > gx + 260 && x < cssW) ctx.fillText(point.bpm + ' BPM', x, 50);
       }
-      for (const point of this.meterMap) {
+      for (const point of this.timeMap.meters) {
         const x = this._tickToLogicalX(point.tick) - scrollLeft;
         if (x > gx + 260 && x < cssW) ctx.fillText(point.numerator + '/' + point.denominator, x, 43);
       }
@@ -1844,7 +1892,7 @@ export class ArrangementTimeline {
     ctx.font = '700 9.5px ui-monospace, SFMono-Regular, Menlo, monospace';
     let lastChordRight = gx - 10;
     for (const cm of chordMarkers) {
-      const mx = gx + (cm.tick / TICKS_PER_BAR) * this.barWidth - scrollLeft;
+      const mx = this._tickToLogicalX(cm.tick) - scrollLeft;
       if (mx < gx - 50 || mx > cssW + 20) continue;
       const boxW = Math.max(32, textW(cm.name) + 10);
       if (mx < lastChordRight + 4) continue;
@@ -1864,7 +1912,7 @@ export class ArrangementTimeline {
     let lastMarkerRight = gx - 10;
     ctx.font = '600 9.5px ui-sans-serif, system-ui, sans-serif';
     for (const sm of drawMarkers) {
-      const mx = gx + (sm.tick / TICKS_PER_BAR) * this.barWidth - scrollLeft;
+      const mx = this._tickToLogicalX(sm.tick) - scrollLeft;
       if (mx < gx - 60 || mx > cssW + 20) continue;
       const mc = /^ACT\b/i.test(sm.name || '') ? '#38bdf8' : (sm.color || '#f59e0b');
       // Subtle vertical marker hairline through lanes
@@ -1926,7 +1974,7 @@ export class ArrangementTimeline {
     if (d.kind === 'marquee' && d.curTick != null) {
       const x = this._tickToLogicalX(Math.min(d.anchorTick, d.curTick)) - scrollLeft;
       const y = this._laneTop(Math.min(d.anchorLane, d.curLane)) - scrollTop;
-      const w = Math.abs(d.curTick - d.anchorTick) / TICKS_PER_BAR * this.barWidth;
+      const w = Math.abs(d.curTick - d.anchorTick) / this.ticksPerBar * this.barWidth;
       const h = this._laneTop(Math.max(d.anchorLane, d.curLane)) - scrollTop + this.laneHeight - y;
       ctx.fillStyle = 'rgba(56,189,248,0.12)';
       ctx.strokeStyle = '#7dd3fc';
@@ -1939,7 +1987,7 @@ export class ArrangementTimeline {
       const sub = this._trackRows?.flatMap(row => row.sub).find(row => row.clip?.id === d.clip.id);
       if (sub) {
         const x = this._tickToLogicalX(Math.min(d.anchorTick, d.curTick)) - scrollLeft;
-        const width = Math.max(2, Math.abs(d.curTick - d.anchorTick) / TICKS_PER_BAR * this.barWidth);
+        const width = Math.max(2, Math.abs(d.curTick - d.anchorTick) / this.ticksPerBar * this.barWidth);
         ctx.fillStyle = 'rgba(251,191,36,0.35)';
         ctx.fillRect(x, sub.top - scrollTop, width, sub.height);
       }
@@ -1949,8 +1997,8 @@ export class ArrangementTimeline {
     if (lane == null) return;
     const x = this._tickToLogicalX(d.previewStart ?? d.clip.start_tick ?? 0) - scrollLeft;
     const y = this._laneTop(lane) - scrollTop + 3;
-    const ticks = d.previewLen ?? d.clip.length_ticks ?? TICKS_PER_BAR;
-    const w = Math.max(2, ticks * this.barWidth / TICKS_PER_BAR);
+    const ticks = d.previewLen ?? d.clip.length_ticks ?? this.ticksPerBar;
+    const w = Math.max(2, ticks * this.barWidth / this.ticksPerBar);
     const h = this.laneHeight - 6;
     ctx.strokeStyle = '#e0f2fe';
     ctx.lineWidth = 1.5;
@@ -1966,7 +2014,7 @@ export class ArrangementTimeline {
         if (laneIndex == null) continue;
         const start = this._tickToLogicalX(Math.max(0, (clip.start_tick || 0) + delta)) - scrollLeft;
         const top = this._laneTop(laneIndex) - scrollTop + 3;
-        const width = clip.length_ticks / TICKS_PER_BAR * this.barWidth;
+        const width = clip.length_ticks / this.ticksPerBar * this.barWidth;
         ctx.fillRect(start, top, width, h);
         ctx.strokeRect(start, top, width, h);
       }
@@ -2002,8 +2050,8 @@ export class ArrangementTimeline {
     this._drawDragGhost(ctx, scrollLeft, scrollTop);
     // 5. Pro Tools Red Range Selection Overlay (like Track 9 in screenshot!)
     if (this.selection && this.selection.endTick > this.selection.startTick) {
-      const sx0 = Math.max(gx, gx + (this.selection.startTick / TICKS_PER_BAR) * this.barWidth - scrollLeft);
-      const sx1 = Math.min(cssW, gx + (this.selection.endTick / TICKS_PER_BAR) * this.barWidth - scrollLeft);
+      const sx0 = Math.max(gx, this._tickToLogicalX(this.selection.startTick) - scrollLeft);
+      const sx1 = Math.min(cssW, this._tickToLogicalX(this.selection.endTick) - scrollLeft);
       if (sx1 > sx0) {
         for (let i = firstVisLane; i <= lastVisLane; i += 1) {
           const tr = this.tracks[i];
@@ -2021,7 +2069,7 @@ export class ArrangementTimeline {
     // Split/Razor hover preview vertical red hairline
     if (this.activeTool === 'split' && this._hoverX >= gx && this._hoverY >= this.rulerHeight) {
       const snapT = this._snapTick(this._logicalXToTick(this._hoverX + scrollLeft));
-      const cutX = Math.round(gx + (snapT / TICKS_PER_BAR) * this.barWidth - scrollLeft) + 0.5;
+      const cutX = Math.round(this._tickToLogicalX(snapT) - scrollLeft) + 0.5;
       ctx.strokeStyle = 'rgba(244, 63, 94, 0.9)';
       ctx.lineWidth = 1.5;
       ctx.setLineDash([4, 3]);
@@ -2036,8 +2084,8 @@ export class ArrangementTimeline {
 
     // Loop Region Brace in Bars|Beats ruler
     if (this.loopRegion && this.loopRegion.endTick > this.loopRegion.startTick) {
-      const lx0 = Math.max(gx, gx + (this.loopRegion.startTick / TICKS_PER_BAR) * this.barWidth - scrollLeft);
-      const lx1 = Math.min(cssW, gx + (this.loopRegion.endTick / TICKS_PER_BAR) * this.barWidth - scrollLeft);
+      const lx0 = Math.max(gx, this._tickToLogicalX(this.loopRegion.startTick) - scrollLeft);
+      const lx1 = Math.min(cssW, this._tickToLogicalX(this.loopRegion.endTick) - scrollLeft);
       if (lx1 > lx0) {
         ctx.fillStyle = 'rgba(16, 185, 129, 0.28)';
         ctx.fillRect(lx0, 1, lx1 - lx0, 20);
@@ -2091,9 +2139,10 @@ export class ArrangementTimeline {
     }
 
     if (isScrubbing) {
-      const bar = Math.floor(activeTick / TICKS_PER_BAR) + 1;
-      const beat = Math.floor(activeTick % TICKS_PER_BAR / 480) + 1;
-      const ms = Math.floor(activeTick * 240000 / (TICKS_PER_BAR * this.bpm));
+      const bar = this.timeMap.barAtTick(activeTick) + 1;
+      const { ticksPerBeat } = this.timeMap.meterAtTick(activeTick);
+      const beat = Math.floor((activeTick - this.timeMap.barToTick(bar - 1)) / ticksPerBeat) + 1;
+      const ms = Math.floor(this.timeMap.tickToSeconds(activeTick) * 1000);
       const time = `${Math.floor(ms / 3600000)}h ${String(Math.floor(ms / 60000) % 60).padStart(2, '0')}m ${String(Math.floor(ms / 1000) % 60).padStart(2, '0')}.${String(ms % 1000).padStart(3, '0')}s`;
       const section = sectionAt(this._sections, activeTick);
       let hud = `Bar ${bar}.${beat} · ${time}`;
@@ -2116,9 +2165,8 @@ export class ArrangementTimeline {
     ctx.fillStyle = '#080c14';
     ctx.fillRect(0, 0, cssW, cssH);
 
-    const totalTicks = Math.max(TICKS_PER_BAR, this.totalBars * TICKS_PER_BAR);
-    const barSec = (4 * 60) / Math.max(20, this.bpm);
-    const totalSec = this.totalBars * barSec;
+    const totalTicks = Math.max(this.ticksPerBar, this.totalTicks);
+    const totalSec = this.timeMap.tickToSeconds(totalTicks);
 
     // Subtle alternating Act bands
     const actMarkers = this._sections.filter(m => /^ACT\b/i.test(m.name || ''));
@@ -2146,7 +2194,7 @@ export class ArrangementTimeline {
       if (rIdx === undefined) continue;
       const tr = playableTracks[rIdx];
       const x = ((Number(clip.start_tick) || 0) / totalTicks) * cssW;
-      const w = Math.max(1.5, ((Number(clip.length_ticks) || TICKS_PER_BAR) / totalTicks) * cssW);
+      const w = Math.max(1.5, ((Number(clip.length_ticks) || this.ticksPerBar) / totalTicks) * cssW);
       ctx.fillStyle = hexToRgba(tr.color || '#38bdf8', 0.78);
       ctx.fillRect(x, topPad + rIdx * rowH, w, Math.max(1, rowH - 0.5));
     }
@@ -2158,7 +2206,7 @@ export class ArrangementTimeline {
     const mmTextW = (txt) => (typeof ctx.measureText === 'function' ? ctx.measureText(txt).width : String(txt).length * 5.5);
     for (let i = 0; i <= marks; i += 1) {
       const frac = i / marks;
-      const lbl = formatDurationCompact(frac * totalSec);
+      const lbl = formatDurationCompact(this.timeMap.tickToSeconds(frac * totalTicks));
       const tx = i === marks ? cssW - mmTextW(lbl) - 3 : Math.max(3, frac * cssW + 3);
       ctx.fillText(lbl, tx, 8);
     }
@@ -2166,7 +2214,7 @@ export class ArrangementTimeline {
   }
 
   _drawMinimapOverlay(ctx, cssW, cssH) {
-    const totalTicks = this.totalBars * TICKS_PER_BAR;
+    const totalTicks = this.totalTicks;
     if (this.scrollEl) {
       const { left: vx0, width: vw } = this._minimapFrame(cssW);
       ctx.fillStyle = 'rgba(56, 189, 248, 0.16)';

@@ -107,13 +107,11 @@ for _name, _spec in STYLE_TEMPLATES.items():
 # "metallic" is not metal, "warehouse" is not house and "Rocko" is not rock.
 _STYLE_WORDS = (*((name.replace("_", " "), name) for name in STYLE_TEMPLATES),
                 ("trap", "trap_808"), ("techno", "dark_minimal_techno"))
-_UNSUPPORTED_GENRE_RE = re.compile(
-    r"\b(?:blues|reggae|country|bossa|rnb|r and b|folk|polka|kazoo|flamenco|"
-    r"bluegrass|salsa|cumbia|gospel|opera|mariachi|zydeco|skiffle|baroque|medieval)\b")
+_UNSUPPORTED_GENRE_RE = composer.UNSUPPORTED_GENRE_RE
 
 
 def _prompt_words(prompt):
-    return " ".join(re.sub(r"[_\-]", " ", prompt.lower()).replace("&", " and ").split())
+    return composer.prompt_words(prompt)
 
 
 def _prompt_style(prompt):
@@ -122,10 +120,9 @@ def _prompt_style(prompt):
 
 
 def _refuse_unsupported_genre(prompt):
-    if _prompt_style(prompt) is None and _UNSUPPORTED_GENRE_RE.search(_prompt_words(prompt)):
-        raise ProducerError("producer.unsupported_style",
-                            "Requested genre in prompt is not yet covered by native templates "
-                            f"({', '.join(genres.GENRE_PACKS)}); specify an explicit style or compose with MIDI/instruments.")
+    unsupported = composer.check_unsupported_genre(prompt)
+    if unsupported is not None:
+        raise ProducerError("producer.unsupported_style", composer.unsupported_genre_message(unsupported))
 
 
 def _is_minor_scale(scale: str) -> bool:
@@ -138,7 +135,7 @@ def _use_midi_composer(args: dict, style: str) -> bool:
     compose_mode = args.get("compose_mode")
     if engine == "midi_composer" or compose_mode == "midi":
         return True
-    if engine == "synth_kit" or compose_mode == "synth_kit":
+    if engine == "synth_kit" or compose_mode in ("synth", "synth_kit"):
         if style not in STYLE_TEMPLATES:
             raise ProducerError(
                 "producer.unsupported_style",
@@ -146,6 +143,18 @@ def _use_midi_composer(args: dict, style: str) -> bool:
             )
         return False
     return style not in STYLE_TEMPLATES
+
+
+def _parse_synth_meter(args: dict) -> tuple[int, int]:
+    try:
+        return composer._parse_meter(args.get("meter"), str(args.get("prompt") or ""), (4, 4))
+    except composer.ComposerError as exc:
+        raise ProducerError("producer.bad_field", str(exc)) from None
+
+
+def _bar_ticks(meter: tuple[int, int]) -> int:
+    num, den = meter
+    return num * ((4 * automation.PPQ) // den)
 
 
 def _integer(args, key, default, low, high):
@@ -159,12 +168,15 @@ def _settings(args, proj, *, takes=False):
     prompt = args.get("prompt", "")
     if not isinstance(prompt, str) or len(prompt) > 1000:
         raise ProducerError("producer.bad_field", "prompt must be at most 1000 characters")
+    try:
+        explicit_style = composer.resolve_explicit_genre(args)
+    except composer.ComposerError as exc:
+        raise ProducerError(exc.code, str(exc)) from None
     # Takes may go to ACE-Step, which is not limited to the native templates. _takes
     # applies the same refusal once it knows the synth kit will render them.
-    if "style" not in args and "genre" not in args and not takes:
+    if explicit_style is None and not takes:
         _refuse_unsupported_genre(prompt)
-    raw_style = args.get("style", args.get("genre"))
-    style = raw_style if raw_style is not None else (_prompt_style(prompt) or "dark_minimal_techno")
+    style = explicit_style if explicit_style is not None else (_prompt_style(prompt) or "dark_minimal_techno")
     if not isinstance(style, str) or (style not in STYLE_TEMPLATES and style not in genres.GENRE_PACKS):
         raise ProducerError("producer.bad_field", "Unknown producer style")
     use_midi = (not takes) and _use_midi_composer(args, style)
@@ -395,20 +407,22 @@ def build_session_plan(app_dir: Path, proj: dict, args: dict) -> dict:
         boundaries = tuple(bars * part // 8 for part in (0,1,2,4,5,7))
     if len(set(boundaries)) != 6 or tuple(sorted(boundaries)) != boundaries:
         boundaries = tuple(bars * part // 8 for part in (0,1,2,4,5,7))
-    ticks = [bar * BAR for bar in (*boundaries, bars)]
+    eff_meter = _parse_synth_meter(args)
+    bar_ticks = _bar_ticks(eff_meter)
+    ticks = [bar * bar_ticks for bar in (*boundaries, bars)]
     planned_clips = []
     for item in parts:
         for section in item["section_mask"]:
             start, end = ticks[section:section + 2]
             if item["id"] == "kick" or minimal and item["id"] == "bass":
-                start = max(start, (brief["kick_entry_bar"] - 1) * BAR)
-            if minimal and item["id"] == "perc" and section == 2 and (end - start) >= 12 * BAR:
+                start = max(start, (brief["kick_entry_bar"] - 1) * bar_ticks)
+            if minimal and item["id"] == "perc" and section == 2 and (end - start) >= 12 * bar_ticks:
                 # Enter perc halfway through Groove (e.g. bar 25) for an 8-bar kinetic lift.
-                start += ((end - start) // (2 * BAR)) * BAR
+                start += ((end - start) // (2 * bar_ticks)) * bar_ticks
             if item["id"] == "lift":
-                start = max(start, end - BAR)
+                start = max(start, end - bar_ticks)
             if item["id"] == "accent":
-                end = min(end, start + BAR)
+                end = min(end, start + bar_ticks)
             if end > start:
                 planned_clips.append({"track_id": item["id"], "start_tick": start, "length_ticks": end-start,
                                       "section": section})
@@ -427,9 +441,10 @@ def build_session_plan(app_dir: Path, proj: dict, args: dict) -> dict:
     counts = [len(proj.get(key, [])) for key in ("clips", "audio_refs", "markers")]
     plan.update(
         project_id=proj["id"], revision=proj["revision"],
+        meter=list(eff_meter), bar_ticks=bar_ticks,
         buses=spec["buses"], aux_returns=spec["aux_returns"], tracks=parts,
         markers=[{"tick": tick, "name": name, "kind": "section"} for tick, name in zip(ticks, spec["sections"])],
-        chords=[{"tick": bar * BAR, "name": chords[(sum(b <= bar for b in boundaries)-1) % len(chords)]["label"], "kind": "chord"}
+        chords=[{"tick": bar * bar_ticks, "name": chords[(sum(b <= bar for b in boundaries)-1) % len(chords)]["label"], "kind": "chord"}
                 for bar in range(0, bars, 2)],
         musical_brief=brief, provenance=_provenance(args.get("prompt", ""), brief),
         clips=planned_clips, automation=lanes,
@@ -569,6 +584,8 @@ def _clip(track_id, ref, start, length):
 
 def _session(batch, proj, args):
     plan = build_session_plan(batch.folder, proj, args)
+    eff_meter = tuple(plan.get("meter") or (4, 4))
+    bar_ticks = int(plan.get("bar_ticks") or BAR)
     groups = plan["buses"] + plan["aux_returns"]
     ids = {item["id"]: _id("t") for item in groups + plan["tracks"]}
     tracks, clips, refs, lanes = [], [], [], []
@@ -592,6 +609,7 @@ def _session(batch, proj, args):
         bars = (4 if key in ("motif", "texture") and brief["density"] == "minimal" and plan["bars"] >= 32
                 else 2 if key in ("motif", "texture", "chords", "tops", "perc") and brief["density"] != "balanced"
                 else 2 if key in ("motif", "texture") else 1)
+        render_bars = bars if bar_ticks == BAR else (bars * bar_ticks / BAR)
         tracks.append(track)
         ref = None
         for placement in (p for p in plan["clips"] if p["track_id"] == key):
@@ -608,12 +626,12 @@ def _session(batch, proj, args):
                     # Retain the historical balanced-session edge envelopes. New
                     # brief-driven minimal/dense stems use continuous loop wraps.
                     options.update(seamless_loop_ms=0, loop_crossfade_ms=0, fade_in_ms=1, fade_out_ms=3)
-                ref = batch.render((seed + i) % 2**32, preset=item["preset"], role=item["role"], bars=bars, **options)
+                ref = batch.render((seed + i) % 2**32, preset=item["preset"], role=item["role"], bars=render_bars, **options)
                 ref["provenance"] = provenance
                 refs.append(ref)
             clip = _clip(tid, ref, start, length)
             sec_gains = (-1.0, 0.0, 1.0, -1.0, 2.0, -1.5) if brief["density"] == "minimal" else (-3, -1, 0, -3, 0, -4)
-            clip.update(loop_enabled=length > bars * BAR, loop_length_ticks=bars * BAR,
+            clip.update(loop_enabled=length > bars * bar_ticks, loop_length_ticks=bars * bar_ticks,
                         gain_db=sec_gains[section])
             if brief["density"] == "minimal" and key not in ("lift", "accent"):
                 clip.update(fade_in_ticks=0, fade_out_ticks=0)
@@ -635,9 +653,17 @@ def _session(batch, proj, args):
             "track_id": ids[lane["track_id"]], "param": lane["param"], "generated": True,
             "points": lane["points"],
         }))
-    meta = {"id":"producer", "style":plan["style"], "musical_brief":brief, "provenance":provenance}
-    return (dict(tracks=tracks, clips=clips, audio_refs=refs, automation=lanes, markers=markers, meta=[meta]),
-            dict(style=plan["style"], buses_created=len(plan["buses"]), aux_returns_created=len(plan["aux_returns"]),
+    meta = {"id":"producer", "style":plan["style"], "meter":list(eff_meter), "musical_brief":brief, "provenance":provenance}
+    meta_rows = [meta]
+    if eff_meter != (4, 4):
+        existing_tl = next((r for r in proj.get("meta", []) if r.get("id") == "timeline"), None)
+        tl = deepcopy(existing_tl) if isinstance(existing_tl, dict) else {"id": "timeline"}
+        tl.setdefault("tempo_map", [{"tick": 0, "bpm": int(plan["bpm"]), "curve": "step"}])
+        tl["meter_map"] = [{"tick": 0, "numerator": int(eff_meter[0]), "denominator": int(eff_meter[1])}]
+        meta_rows.append(tl)
+    return (dict(tracks=tracks, clips=clips, audio_refs=refs, automation=lanes, markers=markers, meta=meta_rows),
+            dict(style=plan["style"], meter=list(eff_meter), bar_ticks=bar_ticks,
+                 buses_created=len(plan["buses"]), aux_returns_created=len(plan["aux_returns"]),
                  tracks_created=len(plan["tracks"]), clips_created=len(clips),
                  markers_created=len(markers), summary=plan["summary"], musical_brief=brief, provenance=provenance))
 
@@ -650,7 +676,8 @@ def commit_session_plan(app_dir: Path, con: sqlite3.Connection, proj: dict, args
                 app_dir, con, proj, {"project_id": proj["id"], "action": "commit", **args}
             )
         except composer.ComposerError as exc:
-            raise ProducerError("producer.bad_field", str(exc)) from None
+            code = exc.code if exc.code in ("daw.bad_field", "composer.unsupported_style") else "producer.bad_field"
+            raise ProducerError(code, str(exc)) from None
     return _produce(app_dir, con, proj, args, _session)
 
 
@@ -1193,7 +1220,7 @@ def _takes(batch, proj, args):
         engine = "ace_step" if backends.detect_ace_step(batch.folder)["ready"] else "synth_kit"
     if engine not in ("ace_step", "synth_kit"):
         raise ProducerError("producer.bad_field", "Unknown engine")
-    if engine == "synth_kit" and not args.keys() & {"style", "preset"}:
+    if engine == "synth_kit" and not args.keys() & {"style", "genre", "preset"}:
         _refuse_unsupported_genre(prompt)
     if engine == "synth_kit" and settings["style"] not in STYLE_TEMPLATES and "preset" not in args:
         raise ProducerError(
@@ -1230,7 +1257,10 @@ def _takes(batch, proj, args):
         role = PRESET_ROLES.get(preset, role)
     if tracks and role:
         tracks[0]["role"] = role
-    take_ticks = settings["bars"]*BAR if engine == "synth_kit" else round(duration*settings["bpm"]*automation.PPQ/60)
+    eff_meter = _parse_synth_meter(args)
+    bar_ticks = _bar_ticks(eff_meter)
+    take_ticks = settings["bars"] * bar_ticks if engine == "synth_kit" else round(duration * settings["bpm"] * automation.PPQ / 60)
+    render_take_bars = settings["bars"] if bar_ticks == BAR else (settings["bars"] * bar_ticks / BAR)
     context = {"role":role,"density":brief["density"],"avoid_sub_mud":True,
                "existing_roles":sorted({r for c,t,r in _active_clips(proj) if t["id"] != tid
                    and c["start_tick"] < start + take_ticks and c["start_tick"]+c["length_ticks"] > start})}
@@ -1246,7 +1276,7 @@ def _takes(batch, proj, args):
         seed = (base + i) % 2**32
         try:
             if engine == "synth_kit":
-                ref = batch.render(seed, preset=preset, bars=settings["bars"], variation=True)
+                ref = batch.render(seed, preset=preset, bars=render_take_bars, variation=True)
             else:
                 timeout = min(480 // count, int(remaining))
                 ref = batch.render(seed, prompt=prompt, duration_seconds=duration, timeout_seconds=timeout)
@@ -1271,11 +1301,29 @@ def _takes(batch, proj, args):
     length = max(1, round(best["duration_s"] * proj["bpm"] * automation.PPQ / 60))
     clip = _clip(tid, best, start, length)
     clip.update(take_group_id=group, name="AI Take", loop_enabled=False)
+    clips = [clip]
+    seen_hashes = {best.get("sha256")} if best.get("sha256") else set()
+    alt_clip_ids = []
+    for _, ref in ranked[1:]:
+        digest = ref.get("sha256")
+        if digest and digest in seen_hashes:
+            continue
+        if digest:
+            seen_hashes.add(digest)
+        alt_clip = _clip(tid, ref, start, length)
+        alt_clip.update(
+            take_group_id=group,
+            name=f"AI Take {ref['rank']}",
+            loop_enabled=False,
+            muted=True,
+        )
+        clips.append(alt_clip)
+        alt_clip_ids.append(alt_clip["id"])
     receipt = dict(take_group_id=group, track_id=tid, active_clip_id=clip["id"], engine_used=engine,
-                   candidates=[c for c, _ in ranked])
+                   candidates=[c for c, _ in ranked], alt_clip_ids=alt_clip_ids)
     if errors:
         receipt["errors"] = errors
-    return dict(tracks=tracks, clips=[clip], audio_refs=[r for _, r in ranked]), receipt
+    return dict(tracks=tracks, clips=clips, audio_refs=[r for _, r in ranked]), receipt
 
 
 def generate_and_rank_takes(app_dir: Path, con: sqlite3.Connection, proj: dict, args: dict) -> dict:
@@ -1295,12 +1343,55 @@ def promote_take(con: sqlite3.Connection, proj: dict, args: dict) -> dict:
         matches = [c for c in proj["clips"] if c.get("take_group_id") == group
                    and ("active_clip_id" not in a or c["id"] == a["active_clip_id"])
                    and ("track_id" not in a or c["track_id"] == a["track_id"])]
+        if "active_clip_id" not in a and len(matches) > 1:
+            active_matches = [c for c in matches if not c.get("muted")]
+            if len(active_matches) == 1:
+                matches = active_matches
         if not (a.get("active_clip_id") or a.get("track_id")) or len(matches) != 1:
             raise ProducerError("producer.bad_take", "Identify one active clip in the same take group")
-        clip = dict(matches[0], audio_ref_id=ref["id"], relative_path=ref["relative_path"])
+        prev_clip = matches[0]
+        prev_ref_id = prev_clip.get("audio_ref_id")
+        prev_rel_path = prev_clip.get("relative_path")
+        clip = dict(prev_clip, audio_ref_id=ref["id"], relative_path=ref["relative_path"])
         main._put_record(con, proj["id"], "clips", clip)
-        return dict(active_clip_id=clip["id"], track_id=clip["track_id"],
-                    audio_ref_id=ref["id"], take_group_id=group)
+
+        # Swap the muted alt take clip that held the newly promoted take so it now holds
+        # the displaced active take (A/B -> B/A) with zero duplication or recording loss.
+        swapped_alt_id = None
+        if prev_ref_id and prev_ref_id != ref["id"]:
+            alt_match = next(
+                (
+                    c for c in proj["clips"]
+                    if c["id"] != clip["id"]
+                    and c.get("take_group_id") == group
+                    and c.get("track_id") == clip["track_id"]
+                    and c.get("muted")
+                    and c.get("audio_ref_id") == ref["id"]
+                ),
+                None,
+            )
+            if alt_match is not None:
+                prev_ref = next((r for r in proj["audio_refs"] if r["id"] == prev_ref_id), None)
+                if prev_ref and prev_ref.get("rank") is not None:
+                    alt_name = f"AI Take {prev_ref['rank']}"
+                elif prev_ref and prev_ref.get("name"):
+                    alt_name = str(prev_ref["name"])
+                else:
+                    alt_name = str(prev_clip.get("name") or alt_match.get("name") or "AI Take")
+                swapped_alt = dict(
+                    alt_match,
+                    audio_ref_id=prev_ref_id,
+                    relative_path=prev_rel_path or (prev_ref.get("relative_path") if prev_ref else alt_match.get("relative_path")),
+                    name=alt_name,
+                )
+                main._put_record(con, proj["id"], "clips", swapped_alt)
+                swapped_alt_id = swapped_alt["id"]
+
+        out = dict(active_clip_id=clip["id"], track_id=clip["track_id"],
+                   audio_ref_id=ref["id"], take_group_id=group)
+        if swapped_alt_id is not None:
+            out["swapped_alt_clip_id"] = swapped_alt_id
+        return out
 
     return main._project_action(con, args, "producer_session", promote)
 

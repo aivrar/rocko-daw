@@ -1,4 +1,10 @@
-import { EFFECTS, FX_LABELS, EQ_BAND_PARAMS, defaultParamsFor } from './fx_rack.js';
+import { EFFECTS, FX_LABELS, EQ_BAND_PARAMS, defaultParamsFor, fxChainPayload } from './fx_rack.js';
+
+// Object key order can change across project reads. Insert and band order matter.
+function rackFingerprint(chain) {
+  return JSON.stringify(chain || [], (_, value) => value && typeof value === 'object' && !Array.isArray(value)
+    ? Object.fromEntries(Object.keys(value).sort().map(key => [key, value[key]])) : value);
+}
 
 const SOUNDFONT_OPTIONS = [
   ['generaluser_gs', 'GeneralUser GS (32 MB · Permissive)'],
@@ -21,9 +27,10 @@ function badgeInfo(b) {
   return { cls: 'absent', text: 'NOT INSTALLED' };
 }
 
-export function wireLabs({ getProject, getTrack, api, reload, insertChordEvents, auditionNotes, getCursorTick }) {
+export function wireLabs({ getProject, getTrack, getClip, api, reload, insertChordEvents, auditionNotes, getCursorTick }) {
   const $ = (id) => document.getElementById(id);
   let target;
+  let baseline;
   let chain = [];
   let selectedSoundfontPreset = 'generaluser_gs';
   let lastProgression = null;
@@ -43,6 +50,8 @@ export function wireLabs({ getProject, getTrack, api, reload, insertChordEvents,
       if (input?.value === lastWav) input.value = '';
     }
     lastWav = null;
+    $('studio-action-result').textContent = '';
+    $('studio-audio-path').value = '';
   }
 
   for (const id of ['sfx', 'fx', 'engines', 'studio-tools']) {
@@ -86,8 +95,9 @@ export function wireLabs({ getProject, getTrack, api, reload, insertChordEvents,
       const receipt = await api('sfx_generate', payload);
       if (getProject()?.id !== project.id) return;
       setLastWav(receipt.relative_path);
+      const format = receipt.channels === 2 ? 'PCM stereo 24-bit' : 'PCM mono';
       out.textContent = [project.name, receipt.relative_path, `SHA-256 ${receipt.sha256}`,
-        `${receipt.sample_rate.toLocaleString()} Hz · PCM mono · ${receipt.bytes.toLocaleString()} bytes`].join('\n');
+        `${receipt.sample_rate.toLocaleString()} Hz · ${format} · ${receipt.bytes.toLocaleString()} bytes`].join('\n');
     } catch (error) {
       out.textContent = error.message;
     } finally {
@@ -190,7 +200,7 @@ export function wireLabs({ getProject, getTrack, api, reload, insertChordEvents,
           appendParameter(effect.params, key, specs[key]);
           continue;
         }
-        const bands = effect.params.bands ??= [];
+        const bands = effect.params.bands || [];
         for (const [bandIndex, band] of bands.entries()) {
           const group = document.createElement('fieldset');
           const header = document.createElement('legend');
@@ -228,6 +238,7 @@ export function wireLabs({ getProject, getTrack, api, reload, insertChordEvents,
         addBand.disabled = bands.length >= 8;
         addBand.addEventListener('click', () => {
           if (bands.length >= 8) return;
+          effect.params.bands = bands;
           bands.push({ type: 'peak', freq: 1000, gain: 0, q: 0.707, mode: 'stereo' });
           renderRack();
         });
@@ -263,8 +274,9 @@ export function wireLabs({ getProject, getTrack, api, reload, insertChordEvents,
       project_id: project.id, track_id: track.id,
     } : null;
     const saved = Array.isArray(track?.fx_chain) ? track.fx_chain : [];
-    chain = saved.filter(({ type }) => Object.hasOwn(EFFECTS, type))
-      .map(({ type, params, enabled }) => ({ type, params: JSON.parse(JSON.stringify(params || {})), enabled: enabled !== false }));
+    baseline = rackFingerprint(saved);
+    chain = JSON.parse(JSON.stringify(saved));
+    for (const fx of chain) fx.params ??= {};
     $('fx-track').textContent = track?.name || 'Select a track first.';
     fxStatus.textContent = '';
     renderRack();
@@ -282,30 +294,37 @@ export function wireLabs({ getProject, getTrack, api, reload, insertChordEvents,
     chain.push({ type, params, enabled: true });
     renderRack();
   });
-  const LEGACY_FX_TYPES = new Set(['eq3', 'compressor', 'lowpass', 'highpass', 'saturator', 'delay', 'reverb', 'chorus', 'bitcrusher', 'limiter']);
   fxForm.addEventListener('submit', async (event) => {
     event.preventDefault();
     if (!target) return;
     const submitted = target;
-    const edited = chain.map(fx => ({
-      ...fx,
-      params: LEGACY_FX_TYPES.has(fx.type) ? { ...fx.params } : { params_json: JSON.stringify(fx.params || {}) },
-    }));
+    const edited = fxChainPayload(JSON.parse(JSON.stringify(chain)));
+    const rackChanged = () => {
+      const track = getTrack();
+      if (track?.id === submitted.track_id && rackFingerprint(track.fx_chain) === baseline) return false;
+      updateRack(true);
+      fxStatus.textContent = 'This rack changed concurrently. Refreshed the rack and kept the other edit. Review it before saving again.';
+      return true;
+    };
     $('save-fx').disabled = true;
     fxStatus.textContent = 'Saving rack…';
     try {
       for (let attempt = 0; attempt < 2; attempt++) {
         const project = getProject();
         if (project?.id !== submitted.project_id || target !== submitted) return;
+        // A background reload can also advance the revision while the drawer is open.
+        if (rackChanged()) return;
         let result;
         try {
           result = await api('fx_chain_set', {
-            ...submitted, expected_revision: project.revision, chain: edited,
+            ...submitted, expected_revision: project.revision, ...edited,
           });
         } catch (error) {
-          if (attempt || error.code !== 'daw.revision_conflict') throw error;
+          if (error.code !== 'daw.revision_conflict') throw error;
           if (getProject()?.id !== submitted.project_id) return;
-          await reload(submitted.project_id);
+          if (await reload(submitted.project_id) === false) return;
+          if (getProject()?.id !== submitted.project_id || target !== submitted) return;
+          if (attempt && !rackChanged()) throw error;
           continue;
         }
         if (getProject()?.id !== submitted.project_id) return;
@@ -619,8 +638,89 @@ export function wireLabs({ getProject, getTrack, api, reload, insertChordEvents,
   drawMeterBar(-60, -60, false);
   $('btn-studio-tools')?.addEventListener('click', () => {
     $('drawer-studio-tools').hidden = false;
-    $('chord-root')?.focus();
+    $('studio-production-mode')?.focus();
   });
+
+  const studioButtons = ['btn-auto-produce', 'btn-auto-master', 'btn-ai-critic', 'btn-audio-to-midi'].map($);
+  const studioResult = $('studio-action-result');
+  for (const button of studioButtons) {
+    button.addEventListener('click', async () => {
+      const project = getProject();
+      if (!project) {
+        studioResult.textContent = 'Select a project first.';
+        return;
+      }
+      const tool = button.dataset.tool;
+      const params = { project_id: project.id };
+      if (tool === 'auto_produce') {
+        params.skip_compose = $('studio-production-mode').value !== 'compose';
+        if (!params.skip_compose) {
+          if (!$('prod-bars').checkValidity()) {
+            studioResult.textContent = 'Choose 16 to 128 bars in AI Producer.';
+            return;
+          }
+          Object.assign(params, {
+            genre: $('prod-style').value, bars: Number($('prod-bars').value), bpm: project.bpm,
+            root: $('prod-root').value, scale: $('prod-scale').value, prompt: $('prod-brief').value.trim(),
+          });
+        }
+      } else if (tool === 'master_action') {
+        params.action = 'auto_master';
+        params.profile = $('studio-master-profile').value;
+      } else {
+        const path = $('studio-audio-path').value.trim();
+        const clip = getClip?.();
+        if (!path && !clip?.audio_ref_id) {
+          studioResult.textContent = 'Select an audio clip or enter a project audio path.';
+          $('studio-audio-path').focus();
+          return;
+        }
+        if (tool === 'ai_critic') {
+          params.action = 'evaluate';
+          if (path) params.wav_path = path;
+          else params.audio_ref_id = clip.audio_ref_id;
+        } else if (tool === 'audio_elastic') {
+          params.action = 'audio_to_midi';
+          if (path) params.relative_path = path;
+          else params.clip_id = clip.id;
+        }
+      }
+
+      for (const control of studioButtons) control.disabled = true;
+      studioResult.textContent = `${button.textContent}…`;
+      try {
+        const result = await api(tool, params, { timeoutMs: 600000 });
+        if (getProject()?.id !== project.id || !result) return;
+        if (tool === 'auto_produce') {
+          setLastWav(result.final_render_path);
+          studioResult.textContent = `Score ${result.draft1_score} → ${result.final_score} · ${result.final_verdict}\n${result.final_render_path}`;
+        } else if (tool === 'ai_critic') {
+          const fixes = (result.faults || []).slice(0, 3).map(f => f.suggested_fix || f.detail || f.code);
+          studioResult.textContent = [`${result.score}/100 · ${result.verdict}`, ...fixes].join('\n');
+        } else if (tool === 'master_action') {
+          studioResult.textContent = `Master profile applied · ${result.profile} · ${result.ceiling_dbtp} dBTP`;
+        } else {
+          studioResult.textContent = `Transcribed ${result.note_count} notes to a new MIDI track.`;
+        }
+        if (tool === 'auto_produce' || tool === 'ai_critic') {
+          const lines = [studioResult.textContent];
+          if (typeof result.full_song_evaluated === 'boolean') {
+            lines.push(result.full_song_evaluated ? 'Full song evaluated' : 'Partial evaluation · Full song not evaluated');
+          }
+          if (Number.isFinite(result.evaluated_duration_s)) lines.push(`Evaluated duration · ${result.evaluated_duration_s} s`);
+          for (const warning of [result.warnings].flat()) {
+            const message = typeof warning === 'string' ? warning : warning?.message || warning?.detail || warning?.code;
+            if (message) lines.push(`Warning · ${message}`);
+          }
+          studioResult.textContent = lines.join('\n');
+        }
+      } catch (err) {
+        if (getProject()?.id === project.id) studioResult.textContent = err.message;
+      } finally {
+        for (const control of studioButtons) control.disabled = false;
+      }
+    });
+  }
 
   $('chord-form')?.addEventListener('submit', async (event) => {
     event.preventDefault();
@@ -694,12 +794,12 @@ export function wireLabs({ getProject, getTrack, api, reload, insertChordEvents,
     event.preventDefault();
     const out = $('meter-detail');
     const wavPath = ($('meter-wav-path')?.value || '').trim();
-    if (!/\.wav$/i.test(wavPath)) {
-      out.textContent = 'Provide a WAV file from Export Mix or Game SFX.';
+    if (!/\.(?:wav|flac|mp3|ogg)$/i.test(wavPath)) {
+      out.textContent = 'Enter a project WAV, FLAC, MP3 or OGG path.';
       return;
     }
     $('btn-meter-analyze').disabled = true;
-    out.textContent = 'Analyzing PCM WAV samples…';
+    out.textContent = 'Analyzing audio…';
     try {
       const res = await api('audio_meter', { wav_path: wavPath });
       for (const [id, value, unit, digits] of [

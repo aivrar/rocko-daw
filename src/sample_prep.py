@@ -20,6 +20,7 @@ from typing import Any
 import uuid
 import wave
 
+import audio_meter
 import backends
 import db
 import music_theory as mt
@@ -156,22 +157,20 @@ def _checked_data_file(app_dir: Path, relative_path: str) -> Path:
 
 
 def read_wav_stereo_float(path: Path) -> tuple[list[float], list[float], int]:
-    """Read PCM 8/16/24/32-bit WAV file into stereo float lists in [-1.0, 1.0]."""
+    """Read integer PCM or IEEE float WAV into stereo floats, retaining float overs."""
     try:
-        with wave.open(str(path), "rb") as wf:
-            ch = wf.getnchannels()
-            sw = wf.getsampwidth()
-            sr = wf.getframerate()
-            nframes = wf.getnframes()
+        with audio_meter.open_wav(path) as wf:
+            ch, sw, sr, nframes = wf.channels, wf.width, wf.rate, wf.frames
             if ch not in (1, 2):
                 raise SamplePrepError("sample.bad_wav", f"Unsupported channel count {ch}; expected mono or stereo")
-            if sw not in (1, 2, 3, 4):
-                raise SamplePrepError("sample.bad_wav", f"Unsupported PCM sample width {sw}")
             if not (8000 <= sr <= 192000):
                 raise SamplePrepError("sample.bad_wav", f"Unsupported sample rate {sr}")
             if nframes <= 0 or nframes > MAX_SAMPLE_FRAMES:
                 raise SamplePrepError("sample.bad_wav", f"WAV frame count {nframes} out of bounds")
             raw = wf.readframes(nframes)
+            if wf.is_float:
+                left, right = audio_meter.decode_float_stereo(raw, sw, ch)
+                return left, right, sr
     except SamplePrepError:
         raise
     except Exception as exc:
@@ -277,11 +276,11 @@ def convert_import(source: Path, target: Path, max_bytes: int, *, deadline=None)
     if backends.is_c_drive_path(target):
         raise SamplePrepError("sample.unsafe_path", "Sample output requires a non-system drive")
     try:
-        with wave.open(str(source), "rb") as wf:
-            ch, sw, sr, frames = wf.getparams()[:4]
-            if ch not in (1, 2) or sw not in (1, 2, 3, 4) or not 8000 <= sr <= 192000 or frames <= 0:
+        with audio_meter.open_wav(source) as wf:
+            ch, sw, sr, frames = wf.channels, wf.width, wf.rate, wf.frames
+            if ch not in (1, 2) or not 8000 <= sr <= 192000 or frames <= 0:
                 raise SamplePrepError("sample.bad_wav", "Unsupported WAV format or empty audio")
-            width = 3 if sw == 3 else 2
+            width = 3 if sw >= 3 else 2
             if frames * 2 * width + 44 > max_bytes:
                 raise SamplePrepError("daw.too_large", "Converted stereo WAV exceeds the import limit")
             peaks = []
@@ -304,7 +303,10 @@ def convert_import(source: Path, target: Path, max_bytes: int, *, deadline=None)
                         peaks.append(round(peak * 100 / 32768))
                         out.writeframesraw(raw)
                     else:
-                        left, right, _ = _decode_pcm(raw, n, ch, sw, sr)
+                        if wf.is_float:
+                            left, right = audio_meter.decode_float_stereo(raw, sw, ch)
+                        else:
+                            left, right, _ = _decode_pcm(raw, n, ch, sw, sr)
                         peaks.extend(compute_waveform_peaks(left, right, 1))
                         encode = _stereo_pcm24 if width == 3 else _stereo_pcm16
                         out.writeframesraw(encode(left, right, n))
@@ -643,6 +645,10 @@ def _synth_techno_loop(
 
     root_pc = mt.ROOT_TO_PC.get(root, 5)  # Default F
     scale_ivs = mt.SCALES.get(scale, mt.SCALES["phrygian"])
+    # These two presets require six degrees. For a five-note scale the
+    # sixth is the next octave's root. Keep the shared scale catalog intact.
+    if preset in ("phrygian_stab", "dark_drone") and len(scale_ivs) == 5:
+        scale_ivs = (*scale_ivs, scale_ivs[0] + 12)
     base_hz = 440.0 * (2.0 ** (((2 * 12 + root_pc) - 69) / 12.0))  # Low octave ~35-65 Hz
     mid_hz = base_hz * 4.0  # Mid synth octave
 
@@ -1552,8 +1558,8 @@ def prepare_sample(
         src_path = _checked_data_file(app_dir, source_rel or "")
         left, right, sr = read_wav_stereo_float(src_path)
         if bit_depth is None:
-            with wave.open(str(src_path), "rb") as source:
-                bit_depth = 24 if source.getsampwidth() == 3 else 16
+            with audio_meter.open_wav(src_path) as source:
+                bit_depth = 24 if source.width >= 3 else 16
         req_sr = args.get("sample_rate")
         if req_sr is not None:
             if isinstance(req_sr, bool) or not isinstance(req_sr, int) or req_sr not in (44100, 48000):
@@ -2016,7 +2022,7 @@ def split_audio_to_stems(
             _check_split_deadline(deadline)
             staged = stems_dir / f".stage-{safe_base}-{uuid.uuid4().hex}.wav"
             _check_output(app_dir, staged)
-            info = write_wav_stereo_pcm16(staged, sl, srr, sr)
+            info = write_wav_stereo_pcm24(staged, sl, srr, sr)
             final_p = stems_dir / f"{safe_base}-{info['sha256'][:12]}.wav"
             rel_out = final_p.relative_to(app_dir).as_posix()
             actual_bars = round((info["frames"] / float(sr)) / (4.0 * 60.0 / bpm), 4)
@@ -2070,6 +2076,7 @@ def split_audio_to_stems(
                 placement = {key: clip[key] for key in (
                     "length_ticks", "offset_ticks", "loop_enabled", "loop_length_ticks",
                     "reverse", "gain_db", "fade_in_ticks", "fade_out_ticks",
+                    "fade_in_curve", "fade_out_curve",
                 ) if key in clip}
                 clip["muted"] = True
                 con.execute(

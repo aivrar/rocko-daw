@@ -36,19 +36,26 @@ def _unit(x):
 def _read_prefix(path, seconds):
     # Include the two real seam frames in the decode budget even at 192 kHz.
     max_frames = 2_880_000
-    with wave.open(str(path), "rb") as wav:
-        channels, width, rate, frames = wav.getparams()[:4]
-        if channels not in (1, 2) or width not in (1, 2, 3, 4) or not 8000 <= rate <= 192000:
-            raise AudioAnalysisError("analysis.bad_wav", "Expected mono or stereo PCM at 8–192 kHz")
+    with audio_meter.open_wav(path) as wav:
+        channels, width, rate, frames = wav.channels, wav.width, wav.rate, wav.frames
+        if channels not in (1, 2) or not 8000 <= rate <= 192000:
+            raise AudioAnalysisError("analysis.bad_wav", "Expected mono or stereo PCM or float WAV at 8–192 kHz")
         if frames <= 0:
             raise AudioAnalysisError("analysis.bad_wav", "Empty WAV")
         limit = min(frames, seconds * rate, max_frames)
         if frames > limit:
             limit = min(limit, max_frames - 2)
-        left, right, _ = sample_prep._decode_pcm(wav.readframes(limit), limit, channels, width, rate)
+
+        def decode(count):
+            raw = wav.readframes(count)
+            if wav.is_float:
+                return audio_meter.decode_float_stereo(raw, width, channels)
+            return sample_prep._decode_pcm(raw, count, channels, width, rate)[:2]
+
+        left, right = decode(limit)
         if frames > limit:
             wav.setpos(frames - 2)
-            end_l, end_r, _ = sample_prep._decode_pcm(wav.readframes(2), 2, channels, width, rate)
+            end_l, end_r = decode(2)
             return left, right, rate, frames, channels, end_l, end_r
     return left, right, rate, frames, channels, left[-2:], right[-2:]
 

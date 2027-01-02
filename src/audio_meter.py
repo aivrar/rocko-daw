@@ -1,4 +1,4 @@
-"""Streaming PCM loudness and mastering headroom, with optional FFmpeg decoding."""
+"""Streaming PCM and IEEE float loudness, with optional FFmpeg decoding."""
 from __future__ import annotations
 
 from contextlib import contextmanager
@@ -14,6 +14,8 @@ import wave
 import backends
 
 MAX_WAV_BYTES = 4 * 1024 * 1024 * 1024
+_WAV_BITS = {1: (8, 16, 24, 32), 3: (32, 64)}
+_FLOAT32_MAX = 3.4028234663852886e38
 CHUNK_FRAMES = 32_768
 SILENCE_DBFS = -120.0
 SILENCE_LINEAR = 1e-6
@@ -169,6 +171,104 @@ def resolve_meter_wav_path(
     return target, display_path
 
 
+class _WavReader:
+    """Seekable little-endian RIFF audio. Never allocate from a chunk's declared size."""
+
+    def __init__(self, stream):
+        self.stream = stream
+        size = stream.seek(0, 2)
+        if not 12 <= size <= MAX_WAV_BYTES:
+            raise wave.Error("WAV file size out of bounds")
+        stream.seek(0)
+        riff, length, kind = struct.unpack("<4sI4s", self._read(12))
+        end = 8 + length
+        if riff != b"RIFF" or kind != b"WAVE" or end > size:
+            raise wave.Error("Invalid or truncated RIFF/WAVE header")
+        self._stride = 0
+        for _ in range(65536):  # Bound work even for a file full of empty chunks.
+            if stream.tell() + 8 > end:
+                break
+            name, length = struct.unpack("<4sI", self._read(8))
+            start = stream.tell()
+            if start + length > end:
+                raise wave.Error("WAV chunk exceeds RIFF bounds")
+            if name == b"fmt ":
+                self._read_format(length)
+            elif name == b"data":
+                if not self._stride or not length or length % self._stride:
+                    raise wave.Error("Missing WAV format or incomplete audio frames")
+                self.frames = length // self._stride
+                self._offset, self._pos = start, 0
+                return
+            stream.seek(start + length + (length & 1))
+        raise wave.Error("Missing WAV data or too many RIFF chunks")
+
+    def _read_format(self, length: int) -> None:
+        if self._stride or length < 16 or length == 17:
+            raise wave.Error("Invalid WAV format chunk")
+        fmt = self._read(min(length, 40))
+        tag, channels, rate, byte_rate, stride, bits = struct.unpack_from("<HHIIHH", fmt)
+        extra = struct.unpack_from("<H", fmt, 16)[0] if length >= 18 else 0
+        if extra and extra + 18 > length:
+            raise wave.Error("Truncated WAV format extension")
+        if tag == 0xFFFE:
+            # KSDATAFORMAT_SUBTYPE_PCM and IEEE_FLOAT differ only in Data1.
+            if extra < 22 or fmt[28:40] != bytes.fromhex("00001000800000aa00389b71"):
+                raise wave.Error("Invalid extensible WAV subtype")
+            tag = struct.unpack_from("<I", fmt, 24)[0]
+            valid = struct.unpack_from("<H", fmt, 18)[0]
+            if valid > bits or (tag == 3 and valid not in (0, bits)):
+                raise wave.Error("Invalid WAV valid bit count")
+        if bits not in _WAV_BITS.get(tag, ()):
+            raise wave.Error("Unsupported WAV encoding or sample width")
+        if (not 1 <= channels <= 64 or not rate or stride != channels * (bits // 8)
+                or byte_rate != rate * stride):
+            raise wave.Error("Invalid WAV channel count, rate or block alignment")
+        self.is_float = tag == 3
+        self.channels, self.width, self.rate = channels, bits // 8, rate
+        self._stride = stride
+
+    def _read(self, size: int) -> bytes:
+        data = self.stream.read(size)
+        if len(data) != size:
+            raise wave.Error("Truncated WAV payload")
+        return data
+
+    def setpos(self, frame: int) -> None:
+        if not 0 <= frame <= self.frames:
+            raise wave.Error("WAV position out of bounds")
+        self.stream.seek(self._offset + frame * self._stride)
+        self._pos = frame
+
+    def readframes(self, count: int) -> bytes:
+        count = max(0, min(count, self.frames - self._pos))
+        data = self._read(count * self._stride)
+        self._pos += count
+        return data
+
+
+@contextmanager
+def open_wav(path: Path):
+    """Open a bounded, seekable PCM or float WAV without an external decoder."""
+    with Path(path).open("rb") as stream:
+        yield _WavReader(stream)
+
+
+def decode_float_samples(raw: bytes, width: int) -> list[float]:
+    """Keep floating-point overs, but reject non-finite or unrepresentable DSP inputs."""
+    samples = [x for x, in struct.iter_unpack("<f" if width == 4 else "<d", raw)]
+    if not all(abs(x) <= _FLOAT32_MAX for x in samples):
+        raise wave.Error("Invalid IEEE float WAV sample")
+    return samples
+
+
+def decode_float_stereo(raw: bytes, width: int, channels: int) -> tuple[list[float], list[float]]:
+    samples = decode_float_samples(raw, width)
+    if channels == 1:
+        return samples, list(samples)
+    return samples[::channels], samples[1::channels]
+
+
 class _WavePipe:
     """Supply tell() so wave can skip metadata on a forward-only FFmpeg pipe."""
 
@@ -196,8 +296,8 @@ def _pcm_reader(app_dir: Path, target: Path):
     Its frame count is a placeholder, so count the decoded frames through EOF.
     """
     if target.suffix.lower() == ".wav":
-        with wave.open(str(target), "rb") as wav:
-            yield wav, wav.getnframes()
+        with open_wav(target) as wav:
+            yield wav, wav.frames
         return
     ffmpeg = shutil.which("ffmpeg")
     if not ffmpeg:
@@ -417,7 +517,7 @@ def analyze_wav(
     *,
     workspace_dir: Path | str | None = None,
 ) -> dict[str, Any]:
-    """Analyze bounded chunks of PCM with continuous filters and true-peak history."""
+    """Analyze bounded chunks of audio with continuous filters and true-peak history."""
     target, display_path = resolve_meter_wav_path(
         app_dir,
         args.get("wav_path"),
@@ -443,21 +543,14 @@ def analyze_wav(
 
     try:
         with _pcm_reader(app_dir, target) as (wf, nframes):
-            if wf.getcomptype() != "NONE":
-                raise AudioMeterError(
-                    "audio_meter.invalid_wav",
-                    f"Unsupported compressed WAV codec: {wf.getcomptype()}",
-                )
-            sample_rate = int(wf.getframerate())
-            channels = int(wf.getnchannels())
-            sample_width = int(wf.getsampwidth())
+            if isinstance(wf, _WavReader):
+                channels, sample_width, sample_rate = wf.channels, wf.width, wf.rate
+                is_float = wf.is_float
+            else:
+                channels, sample_width, sample_rate = wf.getparams()[:3]
+                is_float = False  # FFmpeg pipe is always PCM24.
             if sample_rate <= 0 or channels <= 0 or nframes == 0:
                 raise AudioMeterError("audio_meter.invalid_wav", "WAV file contains zero audio frames")
-            if sample_width not in (1, 2, 3, 4):
-                raise AudioMeterError(
-                    "audio_meter.invalid_wav",
-                    f"Unsupported PCM sample width: {sample_width} bytes",
-                )
 
             peak_linear = 0.0
             sum_sq = 0.0
@@ -476,7 +569,9 @@ def analyze_wav(
                     raise AudioMeterError("audio_meter.invalid_wav", "Incomplete PCM frame")
 
                 scale = 1.0 / (1 << (8 * sample_width - 1))
-                if sample_width == 1:
+                if is_float:
+                    samples = decode_float_samples(raw, sample_width)
+                elif sample_width == 1:
                     samples = [(b - 128) * scale for b in raw]
                 elif sample_width == 3:
                     samples = [int.from_bytes(raw[i:i + 3], "little", signed=True) * scale
@@ -499,12 +594,11 @@ def analyze_wav(
     except AudioMeterError:
         raise
     except (wave.Error, struct.error, OSError, EOFError, RuntimeError, ValueError, OverflowError) as exc:
-        raise AudioMeterError("audio_meter.invalid_wav", f"Invalid PCM WAV file: {exc}") from None
+        raise AudioMeterError("audio_meter.invalid_wav", f"Invalid WAV file: {exc}") from None
 
     if not total_samples or total_samples != nframes * channels:
         raise AudioMeterError("audio_meter.invalid_wav", "Truncated PCM data")
 
-    peak_linear = min(1.0, peak_linear)
     true_peak = max(peak_linear, meter.peak)
     rms_linear = math.sqrt(sum_sq / total_samples)
     peak_dbfs = round(20.0 * math.log10(peak_linear), 2) if peak_linear > SILENCE_LINEAR else SILENCE_DBFS

@@ -213,6 +213,7 @@ def _performance(project, sr):
             continue
         notes = by_clip[clip["id"]]
         end = max(end, (clip.get("start_tick") or 0) + (clip.get("length_ticks") or 0))
+        # clip_note_events applies note_triggers before expanding repeats, as in SMF export.
         for note, tick, length in midi_io.clip_note_events(clip, notes):
             if len(gates) >= 20000:
                 raise InstrumentError("instrument.too_many_notes", "Too many expanded notes")
@@ -376,15 +377,16 @@ def _sampler(hits, assets, sr):
             raise InstrumentError("sample.bad_trim", "Empty sampler pad after trimming")
         step = rate / sr * 2**(hit["shift"]/12)
         length = max(1, round((limit-begin)/step))
-        # Legacy drum hits are one-shots. An explicit release or a chromatic
-        # mapping switches to a MIDI gate, including pedal extension.
-        release = pad.get("release_s", .05 if pad.get("chromatic") else None)
-        gate = length if release is None else hit["stop"] - hit["start"]
-        if release is not None:
+        # Without an explicit mode, retain the legacy release/chromatic gate convention.
+        default_mode = "gate" if "release_s" in pad or pad.get("chromatic") else "one_shot"
+        gated = pad.get("play_mode", default_mode) == "gate"
+        release = pad.get("release_s", .05) if gated else 0
+        gate = hit["stop"] - hit["start"] if gated else length
+        if gated:
             length = min(length, gate + round(release*sr))
         if "choke" in hit:
             length = min(length, hit["choke"] - hit["start"])
-        hit.update(begin=begin, limit=limit, step=step, length=length, gate=gate, release=release or 0)
+        hit.update(begin=begin, limit=limit, step=step, length=length, gate=gate, release=release)
         end = max(end, hit["start"] + length)
     out_l, out_r = _stereo(end)
     for hit in hits:
@@ -790,12 +792,18 @@ def _edit(con, args):
         track["kind"] = "sampler" if inst["engine"] == "sampler" else "midi"
         details = dict(instrument=inst)
     else:
-        raw = args.get("pad", args)
+        raw = args.get("pad", {})
         if not isinstance(raw, dict):
             raise InstrumentError("instrument.bad_field", "Expected a pad object")
-        note = midi_tools._number(raw, "note", args.get("note"), 0, 127, integer=True)
+        raw = {**args, **raw}
+        note = midi_tools._number(raw, "note", None, 0, 127, integer=True)
         pads = {p["note"]: p for p in midi_tools.normalize_sampler_pads(track.get("drum_pads", []))}
         pad = {**pads.get(note, {}), **{k: raw[k] for k in midi_tools.PAD_FIELDS if k in raw}}
+        # A new level replaces the previous value, including a default kit's gain=1.
+        if "gain_db" in raw and "gain" not in raw:
+            pad.pop("gain", None)
+        elif "gain" in raw and "gain_db" not in raw:
+            pad.pop("gain_db", None)
         pads[note] = pad = midi_tools.validate_sampler_pad(pad, note)
         for rid in set(_pad_ids(pad)):
             if not con.execute("SELECT 1 FROM daw_records WHERE project_id=? AND section='audio_refs' AND id=?",

@@ -28,6 +28,60 @@ from timemap import PPQ, TimeMap
 
 _BPM_PROMPT_RE = re.compile(r"\b(\d{2,3})\s*bpm\b", re.IGNORECASE)
 
+UNSUPPORTED_GENRE_RE = re.compile(
+    r"\b(?:blues|reggae|country|bossa|rnb|r and b|folk|polka|kazoo|flamenco|"
+    r"bluegrass|salsa|cumbia|gospel|opera|mariachi|zydeco|skiffle|baroque|medieval|"
+    r"afrobeat|reggaeton|disco|drill|k pop|kpop|trance|ska|"
+    r"gamelan|grime|shoegaze|amapiano|samba|bachata|bhangra|fado|klezmer|"
+    r"gregorian|calypso|merengue|tango)\b"
+)
+# Specific unsupported genre names whose words overlap a broader supported catalog keyword
+# (e.g. "k pop" contains "pop", "drill" is aliased under trap_808 without a dedicated drill pack).
+_UNSUPPORTED_OVERRIDES_RE = re.compile(r"\b(?:k pop|kpop|drill)\b")
+
+
+def resolve_explicit_genre(args: dict[str, Any]) -> str | None:
+    """Return normalized explicit style/genre, or raise daw.bad_field if both are provided and conflict."""
+    raw_style = args.get("style")
+    raw_genre = args.get("genre")
+    norm_style = raw_style.strip().lower() if isinstance(raw_style, str) else raw_style
+    norm_genre = raw_genre.strip().lower() if isinstance(raw_genre, str) else raw_genre
+    if norm_style is not None and norm_genre is not None and norm_style != norm_genre:
+        raise ComposerError(
+            "daw.bad_field",
+            f"Conflicting style ({raw_style!r}) and genre ({raw_genre!r}); provide matching values or only one.",
+        )
+    return norm_genre if norm_genre is not None else norm_style
+
+
+def prompt_words(prompt: str) -> str:
+    return " ".join(re.sub(r"[_\-]", " ", str(prompt or "").lower()).replace("&", " and ").split())
+
+
+def check_unsupported_genre(prompt: str) -> str | None:
+    """Return the matched unsupported genre token when prompt asks for an unsupported genre."""
+    words = prompt_words(prompt)
+    if not words:
+        return None
+    override = _UNSUPPORTED_OVERRIDES_RE.search(words)
+    if override is not None:
+        stripped = _UNSUPPORTED_OVERRIDES_RE.sub(" ", words)
+        if genres.match_genre_from_prompt(stripped) is None:
+            return override.group(0)
+    if genres.match_genre_from_prompt(prompt) is None:
+        match = UNSUPPORTED_GENRE_RE.search(words)
+        if match is not None:
+            return match.group(0)
+    return None
+
+
+def unsupported_genre_message(matched: str = "") -> str:
+    prefix = f"Requested genre {matched!r} in prompt" if matched else "Requested genre in prompt"
+    return (
+        f"{prefix} is not yet covered by native templates "
+        f"({', '.join(genres.GENRE_PACKS)}); specify an explicit style or compose with MIDI/instruments."
+    )
+
 _SECTION_VARIATIONS: dict[str, tuple[str, ...]] = {
     "intro": ("fragment", "original", "displacement"),
     "verse": ("antecedent_consequent", "original", "sequence"),
@@ -1236,6 +1290,20 @@ def _new_id(prefix: str) -> str:
     return f"{prefix}-{uuid.uuid4().hex[:16]}"
 
 
+def _read_existing_timeline(con: sqlite3.Connection, pid: str) -> dict[str, Any] | None:
+    row = con.execute(
+        "SELECT record_json FROM daw_records WHERE project_id=? AND section='meta' AND id='timeline'",
+        (pid,),
+    ).fetchone()
+    if row is None:
+        return None
+    try:
+        doc = json.loads(row[0])
+        return doc if isinstance(doc, dict) else None
+    except ValueError:
+        return None
+
+
 def commit_composition(app_dir: Path, con: sqlite3.Connection, project: dict[str, Any], args: dict[str, Any]) -> dict[str, Any]:
     """Atomically commit a multi-section MIDI composition into SQLite (revision-checked & idempotent)."""
     import db
@@ -1251,9 +1319,15 @@ def commit_composition(app_dir: Path, con: sqlite3.Connection, project: dict[str
         _, _, replay = main._check_action(con, action_args, tool_name)
         if replay is not None:
             return replay
+        existing_tl_pre = _read_existing_timeline(con, pid)
 
     prompt = str(args.get("prompt") or "")
-    genre_id = args.get("genre") or args.get("style") or genres.match_genre_from_prompt(prompt) or "dark_minimal_techno"
+    explicit_genre = resolve_explicit_genre(args)
+    if explicit_genre is None:
+        unsupported = check_unsupported_genre(prompt)
+        if unsupported is not None:
+            raise ComposerError("composer.unsupported_style", unsupported_genre_message(unsupported))
+    genre_id = explicit_genre or genres.match_genre_from_prompt(prompt) or "dark_minimal_techno"
     if not isinstance(genre_id, str) or genre_id.strip().lower() not in genres.GENRE_PACKS:
         raise ComposerError("composer.unknown_genre", f"Unknown genre {genre_id!r}")
     genre_id = genre_id.strip().lower()
@@ -1265,9 +1339,27 @@ def commit_composition(app_dir: Path, con: sqlite3.Connection, project: dict[str
         raise ComposerError("composer.bad_field", "seed must be an integer in 0..4294967295")
 
     bars = args.get("bars", 32)
+    explicit_bpm = args.get("bpm") is not None
+    explicit_meter = args.get("meter") is not None
     bpm = args.get("bpm")
-    if bpm is None and project and project.get("clips"):
-        bpm = int(project["bpm"])
+    if bpm is None:
+        ex_tmap = (existing_tl_pre or {}).get("tempo_map")
+        if isinstance(ex_tmap, list) and ex_tmap and isinstance(ex_tmap[0], dict) and ex_tmap[0].get("bpm") is not None:
+            try:
+                bpm = max(20, min(320, int(round(float(ex_tmap[0]["bpm"])))))
+            except (TypeError, ValueError):
+                bpm = None
+        if bpm is None and project and project.get("clips"):
+            bpm = int(project["bpm"])
+
+    meter_arg = args.get("meter")
+    if meter_arg is None and genres.infer_meter_from_prompt(prompt) is None:
+        ex_mmap = (existing_tl_pre or {}).get("meter_map")
+        if isinstance(ex_mmap, list) and ex_mmap and isinstance(ex_mmap[0], dict):
+            num0 = ex_mmap[0].get("numerator")
+            den0 = ex_mmap[0].get("denominator")
+            if type(num0) is int and type(den0) is int:
+                meter_arg = (num0, den0)
 
     comp = plan_composition(
         genre_id,
@@ -1275,7 +1367,7 @@ def commit_composition(app_dir: Path, con: sqlite3.Connection, project: dict[str
         scale=args.get("scale"),
         bpm=bpm,
         bars=bars,
-        meter=args.get("meter"),
+        meter=meter_arg,
         prompt=prompt,
         seed=seed,
         max_foreground_melodies=args.get("max_foreground_melodies"),
@@ -1283,6 +1375,7 @@ def commit_composition(app_dir: Path, con: sqlite3.Connection, project: dict[str
 
     def apply(con_tx: sqlite3.Connection, _a: dict[str, Any]) -> dict[str, Any]:
         existing_tracks = main._tracks_by_id(con_tx, pid)
+        existing_tl = _read_existing_timeline(con_tx, pid)
         base_order = len(existing_tracks)
 
         track_id_map: dict[str, str] = {}
@@ -1290,6 +1383,10 @@ def commit_composition(app_dir: Path, con: sqlite3.Connection, project: dict[str
         for tr in comp["tracks"]:
             if tr["id"] == master.MASTER_ID:
                 existing_master = existing_tracks.get(master.MASTER_ID)
+                if existing_master and existing_master.get("fx_chain"):
+                    # Preserve user's existing t-master FX rack intact!
+                    track_id_map[tr["id"]] = master.MASTER_ID
+                    continue
                 if existing_master:
                     rec = dict(existing_master, fx_chain=tr["fx_chain"], master_profile=tr["master_profile"])
                 else:
@@ -1355,10 +1452,55 @@ def commit_composition(app_dir: Path, con: sqlite3.Connection, project: dict[str
             main._put_record(con_tx, pid, "automation", valid_lane)
             lanes_created += 1
 
+        preserved_user_tempo = False
         for meta_rec in comp["meta"]:
-            main._put_record(con_tx, pid, "meta", meta_rec)
+            if meta_rec.get("id") == "timeline" and existing_tl is not None:
+                merged_tl = deepcopy(existing_tl)
+                ex_tempo = merged_tl.get("tempo_map")
+                ex_meter = merged_tl.get("meter_map")
+                has_user_tempo = isinstance(ex_tempo, list) and len(ex_tempo) > 0
+                has_multi_tempo = isinstance(ex_tempo, list) and len(ex_tempo) > 1
+                has_user_meter = isinstance(ex_meter, list) and len(ex_meter) > 0
+                has_multi_meter = isinstance(ex_meter, list) and len(ex_meter) > 1
 
-        con_tx.execute("UPDATE daw_projects SET bpm=? WHERE id=?", (int(comp["bpm"]), pid))
+                if explicit_bpm:
+                    if has_multi_tempo:
+                        updated_tempo = deepcopy(ex_tempo)
+                        if isinstance(updated_tempo[0], dict) and int(updated_tempo[0].get("tick", 0)) == 0:
+                            updated_tempo[0]["bpm"] = int(comp["bpm"])
+                        else:
+                            updated_tempo.insert(0, {"tick": 0, "bpm": int(comp["bpm"]), "curve": "step"})
+                        merged_tl["tempo_map"] = updated_tempo
+                    else:
+                        merged_tl["tempo_map"] = deepcopy(meta_rec["tempo_map"])
+                elif has_user_tempo:
+                    preserved_user_tempo = True
+                else:
+                    merged_tl["tempo_map"] = deepcopy(meta_rec["tempo_map"])
+
+                if explicit_meter:
+                    if has_multi_meter:
+                        updated_meter = deepcopy(ex_meter)
+                        if isinstance(updated_meter[0], dict) and int(updated_meter[0].get("tick", 0)) == 0:
+                            updated_meter[0]["numerator"] = int(comp["meter"][0])
+                            updated_meter[0]["denominator"] = int(comp["meter"][1])
+                        else:
+                            updated_meter.insert(
+                                0,
+                                {"tick": 0, "numerator": int(comp["meter"][0]), "denominator": int(comp["meter"][1])},
+                            )
+                        merged_tl["meter_map"] = updated_meter
+                    else:
+                        merged_tl["meter_map"] = deepcopy(meta_rec["meter_map"])
+                elif not has_user_meter:
+                    merged_tl["meter_map"] = deepcopy(meta_rec["meter_map"])
+
+                main._put_record(con_tx, pid, "meta", merged_tl)
+            else:
+                main._put_record(con_tx, pid, "meta", meta_rec)
+
+        if explicit_bpm or not preserved_user_tempo:
+            con_tx.execute("UPDATE daw_projects SET bpm=? WHERE id=?", (int(comp["bpm"]), pid))
         main._validate_integrity(con_tx, pid)
 
         return {

@@ -231,6 +231,9 @@ def validate_clip_record(clip: dict[str, Any]) -> dict[str, Any]:
         out["fade_in_ticks"] = _bounded_int(out["fade_in_ticks"], "clip.fade_in_ticks", 0, MAX_TIMELINE_TICK)
     if "fade_out_ticks" in out and out["fade_out_ticks"] is not None:
         out["fade_out_ticks"] = _bounded_int(out["fade_out_ticks"], "clip.fade_out_ticks", 0, MAX_TIMELINE_TICK)
+    for name in ("fade_in_curve", "fade_out_curve"):
+        if name in out and out[name] is not None:
+            out[name] = _finite_number(out[name], f"clip.{name}", -1.0, 1.0)
     if "hp_hz" in out and out["hp_hz"] is not None:
         out["hp_hz"] = round(_finite_number(out["hp_hz"], "clip.hp_hz", 20.0, 12000.0), 2)
     if "lp_hz" in out and out["lp_hz"] is not None:

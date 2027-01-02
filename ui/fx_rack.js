@@ -65,6 +65,15 @@ export const FX_LABELS = {
   limiter: 'Brick Lim',
 };
 
+// Only the original inserts fit the bridge's structured chain schema.
+const legacyTypes = new Set(Object.keys(EFFECTS));
+export function fxChainPayload(chain) {
+  // VST3 owns params_json itself. Never wrap the plugin's settings inside it.
+  const simple = chain.every(fx => legacyTypes.has(fx.type)
+    && Object.keys(fx.params || {}).every(key => Object.hasOwn(EFFECTS[fx.type], key)));
+  return simple ? { chain } : { chain_json: JSON.stringify(chain) };
+}
+
 // Wave 2 parameters mirror the backend pro-effect schema. The sixth item
 // supplies enumerated values for the drawer's select controls.
 const choices = (values, label) => [values[0], null, null, null, label, values];

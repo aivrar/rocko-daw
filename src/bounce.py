@@ -13,6 +13,7 @@ import wave
 import arrangement_render as render
 import automation
 import db
+from timemap import TimeMap
 
 MAX_STEMS = 24
 # Inserts that treat a sum like the sum of its parts. Only these let a bus be split between its members.
@@ -32,11 +33,11 @@ def _track(proj, track_id):
     raise BounceError("daw.not_found", f"Track {track_id!r} not found")
 
 
-def _clock(proj, rate):
+def _clock(proj):
     try:
-        return render._Clock(proj, rate)
-    except render.ArrangementRenderError as exc:
-        raise BounceError(exc.code, str(exc)) from exc
+        return TimeMap.from_project(proj)
+    except ValueError as exc:
+        raise BounceError("render.bad_field", f"Invalid tempo or meter map: {exc}") from exc
 
 
 def _timeline(proj):
@@ -62,8 +63,7 @@ def _timeline(proj):
     for track in proj["tracks"]:
         if render._frozen(track):
             ref = refs.get(track["frozen_audio_ref_id"], {})
-            # At one frame per second, frames are seconds.
-            ends[track["id"]] = ref.get("length_ticks") or round(_clock(proj, 1).tick(ref.get("duration_s", 0)))
+            ends[track["id"]] = ref.get("length_ticks") or round(_clock(proj).seconds_to_tick(ref.get("duration_s", 0)))
     return ends
 
 
@@ -109,7 +109,7 @@ def _staged(app_dir, proj, track_id, kind, *, ticks=None, depth=24, rate=44100, 
         opts = {**dict(options), "sample_rate": rate, "bit_depth": depth, "master_gain": 1.0,
                 "output_name": "print-" + uuid.uuid4().hex}
         if ticks:
-            opts["end_seconds"] = _clock(proj, rate).seconds(ticks)
+            opts["end_seconds"] = _clock(proj).tick_to_seconds(ticks)
         tap = {"pre_fader": kind != "stems", "through_buses": through_buses}
         result = render.render_track(app_dir, proj, track_id, opts, **tap)
         staged = app_dir / result["relative_path"]
@@ -188,17 +188,20 @@ def _print_track(app_dir, con, proj, track_id, kind):
     name = str(track.get("name") or track_id)
     # Include insert tails after a short clip while the rest of the song plays.
     ticks = max(_timeline(proj).values(), default=0)
+    clock = _clock(proj)
     with _staged(app_dir, proj, track_id, kind, ticks=ticks) as (staged, final, audio):
         with wave.open(str(staged), "rb") as wav:
             frames = wav.getnframes()
-            length = max(1, round(_clock(proj, wav.getframerate()).tick(frames)))
+            length = max(1, round(clock.seconds_to_tick(frames / wav.getframerate())))
+        bar = clock.tick_to_bar_beat(length)[0] - 1
+        start, span = clock.bar_ticks(bar)
         ref = {k: audio[k] for k in ("relative_path", "sha256", "bytes", "sample_rate",
                                      "sample_width", "channels", "duration_s")}
         if "playback_gain" in audio:
             ref["playback_gain"] = audio["playback_gain"]
         aid = f"aref-{kind}-" + uuid.uuid4().hex[:12]
         ref.update(id=aid, name=name, role="other", frames=frames, length_ticks=length,
-                   bpm=proj["bpm"], bars=round(length / (4 * render.PPQ), 4),
+                   bpm=clock.bpm_at_tick(0), bars=round(bar + (length - start) / span, 4),
                    peaks=_peaks(staged), dsp_applied=[kind])
         with _edit(con, proj, kind) as result:
             _put(con, pid, "audio_refs", ref)

@@ -215,26 +215,43 @@ def _normalize_chain(chain: list[dict[str, Any]]) -> list[dict[str, Any]]:
         raise ReviseError("revise.fx_invalid", str(exc)) from exc
 
 
-def _upsert_effect_before_limiter(track: dict[str, Any], kind: str, params: dict[str, Any]) -> None:
+def _mark_skipped_full_rack(fixes: list[str], track_id: str) -> None:
+    tag = f"skipped_full_rack:{track_id}"
+    if tag not in fixes:
+        fixes.append(tag)
+
+
+def _mark_eq_skip(fixes: list[str], track: dict[str, Any]) -> None:
+    tid = str(track["id"])
+    chain = track.get("fx_chain") or []
+    has_eq = any(isinstance(s, dict) and s.get("type") == "eq_pro" for s in chain)
+    if not has_eq and len(chain) >= fx.MAX_CHAIN:
+        _mark_skipped_full_rack(fixes, tid)
+    else:
+        tag = f"skipped_full_eq:{tid}"
+        if tag not in fixes:
+            fixes.append(tag)
+
+
+def _upsert_effect_before_limiter(track: dict[str, Any], kind: str, params: dict[str, Any]) -> bool:
     chain = deepcopy(list(track.get("fx_chain") or []))
     for slot in chain:
         if isinstance(slot, dict) and slot.get("type") == kind:
             slot["params"] = {**(slot.get("params") or {}), **params}
             slot.pop("enabled", None)
             track["fx_chain"] = _normalize_chain(chain)
-            return
+            return True
+    if len(chain) >= fx.MAX_CHAIN:
+        # NEVER evict or delete an existing user insert when the 12-slot rack is full.
+        return False
     new_slot = {"type": kind, "params": dict(params)}
     lim_idx = next((i for i in range(len(chain) - 1, -1, -1) if chain[i].get("type") == "limiter_tp"), None)
-    if len(chain) >= fx.MAX_CHAIN:
-        # Replace a non-limiter slot rather than blowing MAX_CHAIN.
-        drop_idx = next((i for i in range(len(chain) - 1, -1, -1) if chain[i].get("type") != "limiter_tp"), 0)
-        chain.pop(drop_idx)
-        lim_idx = next((i for i in range(len(chain) - 1, -1, -1) if chain[i].get("type") == "limiter_tp"), None)
     if lim_idx is not None:
         chain.insert(lim_idx, new_slot)
     else:
         chain.append(new_slot)
     track["fx_chain"] = _normalize_chain(chain)
+    return True
 
 
 def _upsert_eq_pro_band(
@@ -248,13 +265,13 @@ def _upsert_eq_pro_band(
     match_range: tuple[float, float] | None = None,
     match_types: tuple[str, ...] | None = None,
     prepend: bool = False,
-) -> None:
+) -> bool:
     chain = deepcopy(list(track.get("fx_chain") or []))
     eq_slot = next((s for s in chain if isinstance(s, dict) and s.get("type") == "eq_pro"), None)
     if eq_slot is None:
         if len(chain) >= fx.MAX_CHAIN:
-            drop_idx = next((i for i in range(len(chain) - 1, -1, -1) if chain[i].get("type") != "limiter_tp"), 0)
-            chain.pop(drop_idx)
+            # NEVER evict an existing user insert when the 12-slot rack is full.
+            return False
         eq_slot = {"type": "eq_pro", "params": {"bands": []}}
         chain.insert(0, eq_slot)
     eq_slot.pop("enabled", None)
@@ -273,35 +290,42 @@ def _upsert_eq_pro_band(
             break
     if not replaced:
         if len(bands) >= fx.MAX_BANDS:
-            # Replace the most neutral band (gain closest to 0) if rack is full.
-            drop_idx = min(range(len(bands)), key=lambda i: abs(float(bands[i].get("gain", 0.0))))
-            bands.pop(drop_idx)
+            # NEVER evict an existing user filter band (especially highpass/lowpass) when all 8 bands are full.
+            return False
         if prepend:
             bands.insert(0, new_band)
         else:
             bands.append(new_band)
     params["bands"] = bands
     track["fx_chain"] = _normalize_chain(chain)
+    return True
 
 
-def _ensure_master_limiter(track: dict[str, Any], ceiling_dbtp: float = -1.0) -> None:
-    chain = [
-        deepcopy(s)
-        for s in (track.get("fx_chain") or [])
-        if isinstance(s, dict) and s.get("type") != "limiter_tp"
-    ]
+def _ensure_master_limiter(track: dict[str, Any], ceiling_dbtp: float = -1.0) -> bool:
+    chain = [deepcopy(s) for s in (track.get("fx_chain") or []) if isinstance(s, dict)]
+    lim_params = {
+        "ceiling_dbtp": float(ceiling_dbtp),
+        "lookahead_ms": 5.0,
+        "release_ms": 60.0,
+        "oversample": 4,
+    }
+    last_lim_idx = next(
+        (i for i in range(len(chain) - 1, -1, -1) if chain[i].get("type") == "limiter_tp"),
+        None,
+    )
+    if last_lim_idx is not None:
+        # Update the LAST existing limiter_tp in-place; NEVER pop/delete inserts or shrink a 12-slot rack.
+        slot = chain[last_lim_idx]
+        slot["params"] = {**(slot.get("params") or {}), **lim_params}
+        slot.pop("enabled", None)
+        track["fx_chain"] = _normalize_chain(chain)
+        return True
     if len(chain) >= fx.MAX_CHAIN:
-        chain = chain[: fx.MAX_CHAIN - 1]
-    chain.append({
-        "type": "limiter_tp",
-        "params": {
-            "ceiling_dbtp": float(ceiling_dbtp),
-            "lookahead_ms": 5.0,
-            "release_ms": 60.0,
-            "oversample": 4,
-        },
-    })
+        # NEVER drop an existing user insert to make room for limiter_tp on a full rack.
+        return False
+    chain.append({"type": "limiter_tp", "params": lim_params})
     track["fx_chain"] = _normalize_chain(chain)
+    return True
 
 
 def _tame_eq_band_boosts(
@@ -423,7 +447,8 @@ def plan_targeted_fixes(
     fault_codes = {str(f["code"]) for f in fault_list}
     metrics = (eval_cur.get("metrics") or {}) if isinstance(eval_cur, dict) else {}
 
-    # 0. Optional reference-matched mastering on iteration 1.
+    # 0. Optional reference-matched mastering on iteration 1 (merge ONLY eq_pro, ms_imager & limiter_tp;
+    # NEVER replace or drop existing user inserts on t-master!).
     if reference_wav_path and iteration == 1 and app_dir is not None:
         ref_prof = master.analyze_reference_profile(app_dir, reference_wav_path)
         mix_prof = master.analyze_reference_profile(app_dir, cur_render_path) if cur_render_path else None
@@ -434,10 +459,61 @@ def plan_targeted_fixes(
             ceiling_dbtp=master.DEFAULT_CEILING_DBTP,
         )
         m_track = _get_or_create_master(tracks_by_id)
-        m_track["fx_chain"] = matched_chain
-        m_track["master_profile"] = master_profile if master_profile in master.PROFILES else "streaming_balanced"
-        dirty_tracks.add(m_track["id"])
-        fixes.append("master.match_reference(t-master)")
+        matched_eq = next((s for s in matched_chain if isinstance(s, dict) and s.get("type") == "eq_pro"), None)
+        matched_ms = next((s for s in matched_chain if isinstance(s, dict) and s.get("type") == "ms_imager"), None)
+        matched_lim = next((s for s in matched_chain if isinstance(s, dict) and s.get("type") == "limiter_tp"), None)
+
+        ref_applied = False
+        ref_full_rack = False
+        if matched_eq is not None:
+            has_existing_eq = any(
+                isinstance(s, dict) and s.get("type") == "eq_pro" for s in (m_track.get("fx_chain") or [])
+            )
+            if has_existing_eq:
+                for b in (matched_eq.get("params") or {}).get("bands") or []:
+                    b_type = str(b.get("type", "peak"))
+                    b_freq = float(b.get("freq", 1000.0))
+                    ok_b = _upsert_eq_pro_band(
+                        m_track,
+                        band_type=b_type,
+                        freq=b_freq,
+                        gain=float(b.get("gain", 0.0)),
+                        q=float(b.get("q", 0.9)),
+                        mode=str(b.get("mode", "stereo")),
+                        match_range=(max(20.0, b_freq * 0.65), min(20000.0, b_freq * 1.45)),
+                        match_types=(b_type,),
+                        prepend=(b_type == "highpass"),
+                    )
+                    if ok_b:
+                        ref_applied = True
+            else:
+                if _upsert_effect_before_limiter(m_track, "eq_pro", matched_eq.get("params") or {}):
+                    ref_applied = True
+                else:
+                    ref_full_rack = True
+
+        if matched_ms is not None:
+            if _upsert_effect_before_limiter(m_track, "ms_imager", matched_ms.get("params") or {}):
+                ref_applied = True
+            else:
+                ref_full_rack = True
+
+        if matched_lim is not None:
+            ceil_val = float((matched_lim.get("params") or {}).get("ceiling_dbtp", master.DEFAULT_CEILING_DBTP))
+            if _ensure_master_limiter(m_track, ceiling_dbtp=ceil_val):
+                ref_applied = True
+            else:
+                ref_full_rack = True
+
+        if ref_full_rack:
+            _mark_skipped_full_rack(fixes, m_track["id"])
+        if ref_applied:
+            m_track.setdefault(
+                "master_profile",
+                master_profile if master_profile in master.PROFILES else "streaming_balanced",
+            )
+            dirty_tracks.add(m_track["id"])
+            fixes.append("master.match_reference(t-master)")
 
     # 1. muddy_lowmid_buildup: carve 260-340 Hz (-2.5..-4.5 dB, Q=1.1) on melodic/pad/bass + master HPF/carve.
     if "muddy_lowmid_buildup" in fault_codes:
@@ -448,8 +524,8 @@ def plan_targeted_fixes(
         for tid, tr in list(tracks_by_id.items()):
             if not _is_source_track(tr) or _is_drum_track(tr):
                 continue
-            _tame_eq_band_boosts(tr, lo_hz=110.0, hi_hz=500.0, replacement_db=track_cut, tame_eq3_mid=True)
-            _upsert_eq_pro_band(
+            tamed = _tame_eq_band_boosts(tr, lo_hz=110.0, hi_hz=500.0, replacement_db=track_cut, tame_eq3_mid=True)
+            ok_peak = _upsert_eq_pro_band(
                 tr,
                 band_type="peak",
                 freq=freq,
@@ -459,8 +535,9 @@ def plan_targeted_fixes(
                 match_range=(140.0, 480.0),
                 match_types=("peak",),
             )
-            if not _is_bass_track(tr):
-                _upsert_eq_pro_band(
+            ok_hp = True
+            if ok_peak and not _is_bass_track(tr):
+                ok_hp = _upsert_eq_pro_band(
                     tr,
                     band_type="highpass",
                     freq=110.0,
@@ -471,11 +548,14 @@ def plan_targeted_fixes(
                     match_types=("highpass",),
                     prepend=True,
                 )
-            dirty_tracks.add(tid)
-            touched += 1
+            if not ok_peak or not ok_hp:
+                _mark_eq_skip(fixes, tr)
+            if tamed or ok_peak:
+                dirty_tracks.add(tid)
+                touched += 1
         m_track = _get_or_create_master(tracks_by_id)
-        _tame_eq_band_boosts(m_track, lo_hz=110.0, hi_hz=500.0, replacement_db=master_cut, tame_eq3_mid=True)
-        _upsert_eq_pro_band(
+        m_tamed = _tame_eq_band_boosts(m_track, lo_hz=110.0, hi_hz=500.0, replacement_db=master_cut, tame_eq3_mid=True)
+        m_hp = _upsert_eq_pro_band(
             m_track,
             band_type="highpass",
             freq=28.0,
@@ -486,7 +566,7 @@ def plan_targeted_fixes(
             match_types=("highpass",),
             prepend=True,
         )
-        _upsert_eq_pro_band(
+        m_pk = _upsert_eq_pro_band(
             m_track,
             band_type="peak",
             freq=290.0 if iteration == 1 else 320.0,
@@ -496,8 +576,12 @@ def plan_targeted_fixes(
             match_range=(140.0, 480.0),
             match_types=("peak",),
         )
-        dirty_tracks.add(m_track["id"])
-        fixes.append(f"eq_pro low-mid carve ({track_cut:+.1f}dB@{int(freq)}Hz) on {touched} tracks + t-master")
+        if not m_hp or not m_pk:
+            _mark_eq_skip(fixes, m_track)
+        if m_tamed or m_hp or m_pk:
+            dirty_tracks.add(m_track["id"])
+        if touched or m_tamed or m_hp or m_pk:
+            fixes.append(f"eq_pro low-mid carve ({track_cut:+.1f}dB@{int(freq)}Hz) on {touched} tracks + t-master")
 
     # 2. harsh_resonant_spike: deesser (6500 Hz) + eq_pro cut (-3.0 dB @ resonance_hz / 4200 Hz) on lead/hats/master.
     if "harsh_resonant_spike" in fault_codes:
@@ -523,7 +607,7 @@ def plan_targeted_fixes(
                 clamp_lp_q=1.2,
             )
             if _is_lead_or_top_track(tr) or tamed:
-                _upsert_eq_pro_band(
+                ok_eq = _upsert_eq_pro_band(
                     tr,
                     band_type="peak",
                     freq=target_hz,
@@ -533,16 +617,22 @@ def plan_targeted_fixes(
                     match_range=(2400.0, 8200.0),
                     match_types=("peak",),
                 )
+                ok_ds = True
                 if _is_lead_or_top_track(tr):
-                    _upsert_effect_before_limiter(
+                    ok_ds = _upsert_effect_before_limiter(
                         tr,
                         "deesser",
                         {"freq_hz": 6500.0, "threshold_db": -24.0, "ratio": 4.0, "range_db": 9.0},
                     )
-                dirty_tracks.add(tid)
-                touched += 1
+                if not ok_eq:
+                    _mark_eq_skip(fixes, tr)
+                if not ok_ds:
+                    _mark_skipped_full_rack(fixes, tid)
+                if tamed or ok_eq or (ok_ds and _is_lead_or_top_track(tr)):
+                    dirty_tracks.add(tid)
+                    touched += 1
         m_track = _get_or_create_master(tracks_by_id)
-        _tame_eq_band_boosts(
+        m_tamed = _tame_eq_band_boosts(
             m_track,
             lo_hz=2000.0,
             hi_hz=12000.0,
@@ -551,7 +641,7 @@ def plan_targeted_fixes(
             tame_eq3_high=True,
             clamp_lp_q=1.2,
         )
-        _upsert_eq_pro_band(
+        m_eq = _upsert_eq_pro_band(
             m_track,
             band_type="peak",
             freq=target_hz,
@@ -561,13 +651,19 @@ def plan_targeted_fixes(
             match_range=(2400.0, 8200.0),
             match_types=("peak",),
         )
-        _upsert_effect_before_limiter(
+        m_ds = _upsert_effect_before_limiter(
             m_track,
             "deesser",
             {"freq_hz": 6500.0, "threshold_db": -22.0, "ratio": 3.5, "range_db": 6.0},
         )
-        dirty_tracks.add(m_track["id"])
-        fixes.append(f"deesser(6500Hz) + eq_pro({cut_db:+.1f}dB@{int(target_hz)}Hz) on {touched} tracks + t-master")
+        if not m_eq:
+            _mark_eq_skip(fixes, m_track)
+        if not m_ds:
+            _mark_skipped_full_rack(fixes, m_track["id"])
+        if m_tamed or m_eq or m_ds:
+            dirty_tracks.add(m_track["id"])
+        if touched or m_tamed or m_eq or m_ds:
+            fixes.append(f"deesser(6500Hz) + eq_pro({cut_db:+.1f}dB@{int(target_hz)}Hz) on {touched} tracks + t-master")
 
     # 3. phase_inversion_mono_loss: ms_imager(width=0.95, mono_below_hz=140) on bass & t-master.
     if "phase_inversion_mono_loss" in fault_codes:
@@ -584,48 +680,86 @@ def plan_targeted_fixes(
                 for e in (tr.get("fx_chain") or [])
             )
             if _is_bass_track(tr) or has_wide:
-                _upsert_effect_before_limiter(
+                ok_ms = _upsert_effect_before_limiter(
                     tr,
                     "ms_imager",
                     {"width": target_w, "mono_below_hz": mono_hz, "side_gain_db": 0.0},
                 )
-                dirty_tracks.add(tid)
-                touched += 1
+                if ok_ms:
+                    dirty_tracks.add(tid)
+                    touched += 1
+                else:
+                    _mark_skipped_full_rack(fixes, tid)
         m_track = _get_or_create_master(tracks_by_id)
-        _upsert_effect_before_limiter(
+        m_ms = _upsert_effect_before_limiter(
             m_track,
             "ms_imager",
             {"width": target_w, "mono_below_hz": mono_hz, "side_gain_db": 0.0},
         )
-        dirty_tracks.add(m_track["id"])
-        fixes.append(f"ms_imager(width={target_w}, mono_below_hz={int(mono_hz)}) on {touched} tracks + t-master")
+        if m_ms:
+            dirty_tracks.add(m_track["id"])
+        else:
+            _mark_skipped_full_rack(fixes, m_track["id"])
+        if touched or m_ms:
+            fixes.append(f"ms_imager(width={target_w}, mono_below_hz={int(mono_hz)}) on {touched} tracks + t-master")
 
     # 4. clipping_true_peak: limiter_tp(-1.0 dBTP, 4x) on t-master + pull down hot track gains -2 dB.
     if "clipping_true_peak" in fault_codes:
         m_track = _get_or_create_master(tracks_by_id)
-        _ensure_master_limiter(m_track, ceiling_dbtp=-1.0)
+        m_lim = _ensure_master_limiter(m_track, ceiling_dbtp=-1.0)
+        if not m_lim:
+            _mark_skipped_full_rack(fixes, m_track["id"])
+        m_changed = m_lim
         if float(m_track.get("gain", 1.0)) > 1.0:
             m_track["gain"] = round(min(1.0, float(m_track["gain"]) * (10.0 ** (-2.0 / 20.0))), 4)
+            m_changed = True
         for slot in m_track.get("fx_chain") or []:
             if slot.get("type") == "comp_pro" and float((slot.get("params") or {}).get("makeup_db", 0.0)) > 2.0:
                 slot["params"]["makeup_db"] = round(float(slot["params"]["makeup_db"]) - 2.0, 2)
-        m_track["fx_chain"] = _normalize_chain(m_track["fx_chain"])
-        dirty_tracks.add(m_track["id"])
+                m_changed = True
+        if m_changed:
+            m_track["fx_chain"] = _normalize_chain(m_track.get("fx_chain") or [])
+            dirty_tracks.add(m_track["id"])
 
         att = 10.0 ** (-2.0 / 20.0)
-        source_tracks = [tr for tr in tracks_by_id.values() if _is_source_track(tr) and not tr.get("mute") and not tr.get("muted")]
+        source_tracks = [
+            tr
+            for tr in tracks_by_id.values()
+            if _is_source_track(tr)
+            and not tr.get("mute")
+            and not tr.get("muted")
+            and float(tr.get("gain", 1.0)) > 0.0
+        ]
         hot_tracks = [tr for tr in source_tracks if float(tr.get("gain", 1.0)) > 0.75] or source_tracks
+        attenuated = 0
         for tr in hot_tracks:
-            tr["gain"] = round(max(0.15, float(tr.get("gain", 1.0)) * att), 4)
-            dirty_tracks.add(str(tr["id"]))
+            cur_gain = float(tr.get("gain", 1.0))
+            if cur_gain <= 0.0:
+                continue
+            new_gain = round(min(cur_gain, cur_gain * att), 4)
+            if new_gain < cur_gain:
+                tr["gain"] = new_gain
+                dirty_tracks.add(str(tr["id"]))
+                attenuated += 1
         for c in clips:
             if float(c.get("gain_db") or 0.0) > 2.0:
                 c["gain_db"] = round(float(c["gain_db"]) - 2.0, 2)
                 dirty_clips[str(c["id"])] = c
-        fixes.append(f"limiter_tp(-1.0dBTP, 4x) on t-master + pulled down {len(hot_tracks)} hot tracks by -2dB")
+        if m_lim and attenuated:
+            fixes.append(f"limiter_tp(-1.0dBTP, 4x) on t-master + pulled down {attenuated} hot tracks by -2dB")
+        elif m_lim:
+            fixes.append("limiter_tp(-1.0dBTP, 4x) on t-master")
+        elif attenuated:
+            fixes.append(f"pulled down {attenuated} hot tracks by -2dB")
 
-    # 5. out_of_key_clash: scale_snap all non-drum MIDI tracks to (root, scale).
+    # 5. out_of_key_clash: surgical scale_snap ONLY on sustained/prominent genuinely clashing notes,
+    # NEVER destroying short chromatic passing tones or legitimate jazz/blues/experimental color.
     if "out_of_key_clash" in fault_codes:
+        root_pc = theory.ROOT_TO_PC.get(root, 0)
+        scale_ivs = theory.SCALES.get(scale, theory.SCALES["major"])
+        scale_pcs = {(root_pc + iv) % 12 for iv in scale_ivs}
+        chromatic_genre = str(genre or "").strip().lower() in ("jazz", "funk_soul", "blues", "experimental")
+
         notes_by_clip: dict[str, list[dict[str, Any]]] = {}
         for n in notes:
             notes_by_clip.setdefault(str(n.get("clip_id") or ""), []).append(n)
@@ -635,12 +769,50 @@ def plan_targeted_fixes(
             if not _is_source_track(tr) or _is_drum_track(tr):
                 continue
             track_clips = [c for c in clips if str(c.get("track_id") or "") == tid and not c.get("muted")]
-            track_notes = [n for c in track_clips for n in notes_by_clip.get(str(c["id"]), [])]
-            if not track_notes:
+            prominent_total = 0
+            offending: list[dict[str, Any]] = []
+            for c in track_clips:
+                c_notes = sorted(
+                    notes_by_clip.get(str(c["id"]), []),
+                    key=lambda x: (int(x.get("start_tick") or 0), int(x.get("pitch") or 0)),
+                )
+                for idx, n in enumerate(c_notes):
+                    dur = int(n.get("length_ticks") or 0)
+                    vel = int(n.get("velocity") or 0)
+                    if dur < 240 or vel < 50:
+                        continue
+                    prominent_total += 1
+                    pitch = int(n.get("pitch") or 0)
+                    if (pitch % 12) in scale_pcs:
+                        continue
+                    # Preserve chromatic passing/approach tones bridging scale tones within 1 beat.
+                    if dur <= 360:
+                        st = int(n.get("start_tick") or 0)
+                        prev_in_scale = any(
+                            (int(o.get("pitch") or 0) % 12) in scale_pcs
+                            and abs(int(o.get("pitch") or 0) - pitch) == 1
+                            and 0 < st - int(o.get("start_tick") or 0) <= PPQ
+                            for o in c_notes[:idx]
+                        )
+                        next_in_scale = any(
+                            (int(o.get("pitch") or 0) % 12) in scale_pcs
+                            and abs(int(o.get("pitch") or 0) - pitch) == 1
+                            and 0 < int(o.get("start_tick") or 0) - st <= PPQ
+                            for o in c_notes[idx + 1 :]
+                        )
+                        if prev_in_scale or next_in_scale:
+                            continue
+                    offending.append(n)
+
+            if not offending:
                 continue
-            updated = midi_tools.transform_notes(track_notes, "scale_snap", {"root": root, "scale": scale})
+            if chromatic_genre and prominent_total > 0 and (len(offending) / float(prominent_total)) < 0.25:
+                # Normal jazz/funk/blues/experimental chromatic color; do not damage.
+                continue
+
+            updated = midi_tools.transform_notes(offending, "scale_snap", {"root": root, "scale": scale})
             changed_here = 0
-            for old, new in zip(track_notes, updated):
+            for old, new in zip(offending, updated):
                 if old != new:
                     _save_record(con, pid, "notes", new)
                     changed_here += 1
@@ -650,7 +822,8 @@ def plan_targeted_fixes(
         if snapped_notes:
             fixes.append(f"scale_snap({snapped_notes} notes across {snapped_tracks} tracks -> {root} {scale})")
 
-    # 6. monotonous_static_loop: expressive section-contour automation + gentle MIDI humanize.
+    # 6. monotonous_static_loop: expressive section-contour automation (NEVER overwriting existing user lanes)
+    # + gentle MIDI humanize.
     if "monotonous_static_loop" in fault_codes:
         total_ticks = _project_total_ticks(clips, notes)
         if total_ticks >= 4 * PPQ:
@@ -659,66 +832,111 @@ def plan_targeted_fixes(
             t2 = int(round(total_ticks * 0.55))
             t3 = int(round(total_ticks * 0.80))
             t4 = total_ticks
+            existing_lane_keys = {
+                (str(lane["track_id"]), str(lane["param"]))
+                for lane in lanes
+                if isinstance(lane, dict) and lane.get("track_id") and lane.get("param") and lane.get("points")
+            }
             lanes_added = 0
             for tid, tr in tracks_by_id.items():
                 if not _is_source_track(tr) or tr.get("mute") or tr.get("muted"):
                     continue
                 if _is_drum_track(tr) or _is_bass_track(tr):
-                    _upsert_automation_lane(
-                        con,
-                        pid,
-                        tid,
-                        "gain_db",
-                        [
-                            {"tick": t0, "value": -2.5, "curve": "linear"},
-                            {"tick": t1, "value": 0.0, "curve": "linear"},
-                            {"tick": t2, "value": 1.2, "curve": "linear"},
-                            {"tick": t3, "value": 0.0, "curve": "linear"},
-                            {"tick": t4, "value": -3.0, "curve": "linear"},
-                        ],
-                    )
-                    lanes_added += 1
+                    candidates = [
+                        (
+                            "gain_db",
+                            [
+                                {"tick": t0, "value": -2.5, "curve": "linear"},
+                                {"tick": t1, "value": 0.0, "curve": "linear"},
+                                {"tick": t2, "value": 1.2, "curve": "linear"},
+                                {"tick": t3, "value": 0.0, "curve": "linear"},
+                                {"tick": t4, "value": -3.0, "curve": "linear"},
+                            ],
+                        ),
+                        (
+                            "reverb_wet",
+                            [
+                                {"tick": t0, "value": 0.04, "curve": "linear"},
+                                {"tick": t1, "value": 0.06, "curve": "linear"},
+                                {"tick": t2, "value": 0.10, "curve": "linear"},
+                                {"tick": t3, "value": 0.08, "curve": "linear"},
+                                {"tick": t4, "value": 0.05, "curve": "linear"},
+                            ],
+                        ),
+                        (
+                            "lowpass_hz",
+                            [
+                                {"tick": t0, "value": 4200.0, "curve": "linear"},
+                                {"tick": t1, "value": 9000.0, "curve": "linear"},
+                                {"tick": t2, "value": 16000.0, "curve": "linear"},
+                                {"tick": t3, "value": 12000.0, "curve": "linear"},
+                                {"tick": t4, "value": 5200.0, "curve": "linear"},
+                            ],
+                        ),
+                    ]
+                    # For drum/bass, add only ONE unused contour lane (preferring gain_db, falling back if occupied).
+                    added_here = 0
+                    skipped_existing = False
+                    for param_name, pts in candidates:
+                        if (tid, param_name) in existing_lane_keys:
+                            skipped_existing = True
+                            continue
+                        _upsert_automation_lane(con, pid, tid, param_name, pts)
+                        existing_lane_keys.add((tid, param_name))
+                        lanes_added += 1
+                        added_here += 1
+                        break
+                    if added_here == 0 and skipped_existing:
+                        tag = f"preserved_user_automation:{tid}"
+                        if tag not in fixes:
+                            fixes.append(tag)
                 else:
-                    _upsert_automation_lane(
-                        con,
-                        pid,
-                        tid,
-                        "lowpass_hz",
-                        [
-                            {"tick": t0, "value": 2200.0, "curve": "linear"},
-                            {"tick": t1, "value": 6800.0, "curve": "linear"},
-                            {"tick": t2, "value": 15500.0, "curve": "linear"},
-                            {"tick": t3, "value": 12500.0, "curve": "linear"},
-                            {"tick": t4, "value": 3000.0, "curve": "linear"},
-                        ],
-                    )
-                    _upsert_automation_lane(
-                        con,
-                        pid,
-                        tid,
-                        "gain_db",
-                        [
-                            {"tick": t0, "value": -5.0, "curve": "linear"},
-                            {"tick": t1, "value": -1.5, "curve": "linear"},
-                            {"tick": t2, "value": 1.5, "curve": "linear"},
-                            {"tick": t3, "value": 0.0, "curve": "linear"},
-                            {"tick": t4, "value": -5.0, "curve": "linear"},
-                        ],
-                    )
-                    _upsert_automation_lane(
-                        con,
-                        pid,
-                        tid,
-                        "reverb_wet",
-                        [
-                            {"tick": t0, "value": 0.26, "curve": "linear"},
-                            {"tick": t1, "value": 0.14, "curve": "linear"},
-                            {"tick": t2, "value": 0.18, "curve": "linear"},
-                            {"tick": t3, "value": 0.22, "curve": "linear"},
-                            {"tick": t4, "value": 0.32, "curve": "linear"},
-                        ],
-                    )
-                    lanes_added += 3
+                    candidates = [
+                        (
+                            "lowpass_hz",
+                            [
+                                {"tick": t0, "value": 2200.0, "curve": "linear"},
+                                {"tick": t1, "value": 6800.0, "curve": "linear"},
+                                {"tick": t2, "value": 15500.0, "curve": "linear"},
+                                {"tick": t3, "value": 12500.0, "curve": "linear"},
+                                {"tick": t4, "value": 3000.0, "curve": "linear"},
+                            ],
+                        ),
+                        (
+                            "gain_db",
+                            [
+                                {"tick": t0, "value": -5.0, "curve": "linear"},
+                                {"tick": t1, "value": -1.5, "curve": "linear"},
+                                {"tick": t2, "value": 1.5, "curve": "linear"},
+                                {"tick": t3, "value": 0.0, "curve": "linear"},
+                                {"tick": t4, "value": -5.0, "curve": "linear"},
+                            ],
+                        ),
+                        (
+                            "reverb_wet",
+                            [
+                                {"tick": t0, "value": 0.26, "curve": "linear"},
+                                {"tick": t1, "value": 0.14, "curve": "linear"},
+                                {"tick": t2, "value": 0.18, "curve": "linear"},
+                                {"tick": t3, "value": 0.22, "curve": "linear"},
+                                {"tick": t4, "value": 0.32, "curve": "linear"},
+                            ],
+                        ),
+                    ]
+                    added_here = 0
+                    skipped_existing = False
+                    for param_name, pts in candidates:
+                        if (tid, param_name) in existing_lane_keys:
+                            skipped_existing = True
+                            continue
+                        _upsert_automation_lane(con, pid, tid, param_name, pts)
+                        existing_lane_keys.add((tid, param_name))
+                        lanes_added += 1
+                        added_here += 1
+                    if added_here == 0 and skipped_existing:
+                        tag = f"preserved_user_automation:{tid}"
+                        if tag not in fixes:
+                            fixes.append(tag)
 
             # Humanize MIDI note velocity & micro-timing for organic life.
             clip_bounds: dict[str, tuple[int, int]] = {}
@@ -740,7 +958,8 @@ def plan_targeted_fixes(
                     if old != new:
                         _save_record(con, pid, "notes", new)
                         humanized += 1
-            fixes.append(f"section-contour automation ({lanes_added} lanes) + humanized {humanized} MIDI notes")
+            if lanes_added or humanized:
+                fixes.append(f"section-contour automation ({lanes_added} lanes) + humanized {humanized} MIDI notes")
 
     # 7. dead_silence_dropout: lift severe gain dips and bridge uncovered timeline gaps.
     if "dead_silence_dropout" in fault_codes:
@@ -792,18 +1011,7 @@ def plan_targeted_fixes(
                 for i in range(len(intervals) - 1)
                 if intervals[i + 1][0] - intervals[i][1] >= PPQ
             ]
-            # Also check leading silence before first clip if >= 2 beats.
-            if intervals[0][0] >= 2 * PPQ:
-                first_clip = active_clips[0]
-                shift = intervals[0][0]
-                first_clip["start_tick"] = 0
-                first_clip["length_ticks"] = int(first_clip["length_ticks"]) + shift
-                if first_clip.get("kind") == "audio" or first_clip.get("audio_ref_id"):
-                    first_clip["loop_enabled"] = True
-                    first_clip.setdefault("loop_length_ticks", max(PPQ, int(first_clip["length_ticks"]) - shift))
-                dirty_clips[str(first_clip["id"])] = first_clip
-                bridged += 1
-
+            # NEVER move any existing clip's start_tick (preserves parallel track sync and musical lead-in).
             for gap_start, gap_end in gaps:
                 # Prefer unmuting a muted clip covering the gap, else extend a preceding pad/melodic clip.
                 muted_bridge = next(
@@ -849,7 +1057,7 @@ def plan_targeted_fixes(
     # 8. boundary_click_dc_offset: 25 Hz highpass on t-master + >= 24 tick fades on audio clips.
     if "boundary_click_dc_offset" in fault_codes:
         m_track = _get_or_create_master(tracks_by_id)
-        _upsert_eq_pro_band(
+        m_hp = _upsert_eq_pro_band(
             m_track,
             band_type="highpass",
             freq=25.0,
@@ -860,7 +1068,10 @@ def plan_targeted_fixes(
             match_types=("highpass",),
             prepend=True,
         )
-        dirty_tracks.add(m_track["id"])
+        if m_hp:
+            dirty_tracks.add(m_track["id"])
+        else:
+            _mark_eq_skip(fixes, m_track)
         faded = 0
         for c in clips:
             is_audio = c.get("kind") == "audio" or bool(c.get("audio_ref_id"))
@@ -875,7 +1086,72 @@ def plan_targeted_fixes(
                 c["fade_out_ticks"] = max(cur_out, target_fade)
                 dirty_clips[str(c["id"])] = c
                 faded += 1
-        fixes.append(f"highpass(25Hz) on t-master + >=24-tick fades on {faded} audio clip(s)")
+        if m_hp and faded:
+            fixes.append(f"highpass(25Hz) on t-master + >=24-tick fades on {faded} audio clip(s)")
+        elif m_hp:
+            fixes.append("highpass(25Hz) on t-master")
+        elif faded:
+            fixes.append(f">=24-tick fades on {faded} audio clip(s)")
+
+    # 8b. loudness_out_of_target: stage t-master comp_pro makeup, limiter_tp(-1.0 dBTP), and target_lufs.
+    if "loudness_out_of_target" in fault_codes:
+        m_track = _get_or_create_master(tracks_by_id)
+        pack_target = float((genres.GENRE_PACKS.get(genre) or {}).get("target_lufs", -14.0))
+        raw_target = metrics.get("target_lufs")
+        target_lufs_val = (
+            float(raw_target)
+            if isinstance(raw_target, (int, float)) and not isinstance(raw_target, bool) and math.isfinite(float(raw_target))
+            else pack_target
+        )
+        target_lufs_val = round(max(-60.0, min(-5.0, target_lufs_val)), 2)
+        raw_int = metrics.get("integrated_lufs")
+        cur_lufs = (
+            float(raw_int)
+            if isinstance(raw_int, (int, float)) and not isinstance(raw_int, bool) and math.isfinite(float(raw_int))
+            else target_lufs_val - 10.0
+        )
+        delta_lu = target_lufs_val - cur_lufs
+        comp_slot = next(
+            (s for s in (m_track.get("fx_chain") or []) if isinstance(s, dict) and s.get("type") == "comp_pro"),
+            None,
+        )
+        cur_makeup = float((comp_slot.get("params") or {}).get("makeup_db", 0.0)) if comp_slot else 0.0
+        step_db = max(-6.0, min(12.0, delta_lu * 0.65))
+        new_makeup = round(max(-12.0, min(24.0, cur_makeup + step_db)), 2)
+        comp_params = (
+            {"makeup_db": new_makeup}
+            if comp_slot is not None
+            else {
+                "mode": "vca",
+                "threshold": -18.0,
+                "ratio": 1.8,
+                "knee": 8.0,
+                "attack": 0.025,
+                "release": 0.16,
+                "sc_hpf_hz": 90.0,
+                "rms_mix": 0.6,
+                "makeup_db": new_makeup,
+            }
+        )
+        ok_comp = _upsert_effect_before_limiter(m_track, "comp_pro", comp_params)
+        ok_lim = _ensure_master_limiter(m_track, ceiling_dbtp=-1.0)
+        if not ok_comp or not ok_lim:
+            _mark_skipped_full_rack(fixes, m_track["id"])
+        gain_trimmed = False
+        if delta_lu < -6.0 and float(m_track.get("gain", 1.0)) > 1.0:
+            m_track["gain"] = 1.0
+            gain_trimmed = True
+        m_track["target_lufs"] = target_lufs_val
+        dirty_tracks.add(m_track["id"])
+        stage_parts = [f"t-master target={target_lufs_val:.1f}LUFS"]
+        if ok_comp:
+            stage_parts.append(f"comp_pro makeup={new_makeup:+.1f}dB")
+        if ok_lim:
+            stage_parts.append("limiter_tp=-1.0dBTP")
+        if gain_trimmed:
+            stage_parts.append("gain=1.0")
+        if ok_comp or ok_lim or gain_trimmed:
+            fixes.append(f"loudness_stage({', '.join(stage_parts)})")
 
     # 9. Gentle polish fallback if critic says needs revision with no explicit fault codes yet.
     if not fixes and eval_cur.get("verdict") != "release_ready":
@@ -888,9 +1164,11 @@ def plan_targeted_fixes(
             dirty_tracks.add(m_track["id"])
             fixes.append(f"applied baseline master profile ({prof}) on t-master")
         elif metrics.get("true_peak_dbtp") is not None and float(metrics["true_peak_dbtp"]) > -0.8:
-            _ensure_master_limiter(m_track, ceiling_dbtp=-1.0)
-            dirty_tracks.add(m_track["id"])
-            fixes.append("enforced limiter_tp(-1.0dBTP) headroom on t-master")
+            if _ensure_master_limiter(m_track, ceiling_dbtp=-1.0):
+                dirty_tracks.add(m_track["id"])
+                fixes.append("enforced limiter_tp(-1.0dBTP) headroom on t-master")
+            else:
+                _mark_skipped_full_rack(fixes, m_track["id"])
 
     # Persist all mutated tracks and clips with full validation.
     for tid in sorted(dirty_tracks):
@@ -924,7 +1202,9 @@ def _render_candidate(
     sample_rate: int,
     bit_depth: int,
     output_name: str,
-) -> tuple[str, float]:
+    target_lufs: float | None = None,
+    full_song: bool = False,
+) -> tuple[str, float, bool]:
     proj_state = main._load(work_con, pid, sections=main.SECTIONS)
     duration_s = _resolve_project_duration_s(proj_state)
     if duration_s <= 0.0:
@@ -935,7 +1215,10 @@ def _render_candidate(
         "bit_depth": bit_depth,
         "output_name": output_name,
     }
-    if duration_s > MAX_PREVIEW_SECONDS:
+    if target_lufs is not None:
+        render_args["target_lufs"] = round(max(-60.0, min(-5.0, float(target_lufs))), 2)
+    truncated = (not full_song) and (duration_s > MAX_PREVIEW_SECONDS)
+    if truncated:
         render_args["start_seconds"] = 0.0
         render_args["end_seconds"] = MAX_PREVIEW_SECONDS
     try:
@@ -945,7 +1228,7 @@ def _render_candidate(
     rel = str(res.get("relative_path") or "")
     if not rel:
         raise ReviseError("revise.render_failed", "Arrangement render did not produce a WAV path")
-    return rel, duration_s
+    return rel, duration_s, truncated
 
 
 def _stored_producer_meta(con: sqlite3.Connection, pid: str) -> dict[str, Any]:
@@ -976,6 +1259,15 @@ def _resolve_audio_ref_relpath(con: sqlite3.Connection, pid: str, ref_id: str) -
     return rel
 
 
+def _reference_profile_distance(mix_prof: dict[str, Any], ref_prof: dict[str, Any]) -> float:
+    """Weighted L1 spectral-band (dB) + stereo-width distance from mix to reference."""
+    mb = mix_prof.get("bands") or {}
+    rb = ref_prof.get("bands") or {}
+    band_err = sum(abs(float(mb.get(k, 0.0)) - float(rb.get(k, 0.0))) for k in rb) / max(1, len(rb))
+    width_err = abs(float(mix_prof.get("stereo_width", 0.0)) - float(ref_prof.get("stereo_width", 0.0))) * 10.0
+    return round(band_err + width_err, 4)
+
+
 def _trim_result_to_budget(result: dict[str, Any]) -> dict[str, Any]:
     """Ensure the returned JSON strictly stays under MAX_RESPONSE_BYTES (< 24 KB)."""
     if len(json.dumps(result, separators=(",", ":")).encode("utf-8")) <= MAX_RESPONSE_BYTES:
@@ -986,6 +1278,13 @@ def _trim_result_to_budget(result: dict[str, Any]) -> dict[str, Any]:
             item["fixes_applied"] = [str(s)[:100] for s in item["fixes_applied"][:8]]
         if isinstance(item, dict) and isinstance(item.get("rollback_reason"), str):
             item["rollback_reason"] = item["rollback_reason"][:100]
+    if len(json.dumps(trimmed, separators=(",", ":")).encode("utf-8")) > MAX_RESPONSE_BYTES:
+        if isinstance(trimmed.get("final_faults"), list):
+            trimmed["final_faults"] = [
+                {k: f[k] for k in ("code", "severity", "window_s") if k in f}
+                for f in trimmed["final_faults"][:16]
+                if isinstance(f, dict)
+            ]
     return trimmed
 
 
@@ -1054,6 +1353,14 @@ def auto_produce(app_dir: Path, con: sqlite3.Connection, project: dict | None, a
     if not isinstance(skip_compose, bool):
         raise ReviseError("daw.bad_field", "skip_compose must be a boolean")
 
+    preview_only = args.get("preview_only", False)
+    if not isinstance(preview_only, bool):
+        raise ReviseError("daw.bad_field", "preview_only must be a boolean")
+
+    target_lufs_arg = args.get("target_lufs")
+    if target_lufs_arg is not None:
+        target_lufs_arg = _bounded_float(target_lufs_arg, "target_lufs", -60.0, -5.0)
+
     bpm_arg = args.get("bpm")
     if bpm_arg is not None:
         bpm_arg = _bounded_int(bpm_arg, "bpm", 20, 320)
@@ -1102,19 +1409,28 @@ def auto_produce(app_dir: Path, con: sqlite3.Connection, project: dict | None, a
         if ref_id_str:
             ref_path_str = _resolve_audio_ref_relpath(con, pid, ref_id_str)
 
+    ref_prof: dict[str, Any] | None = None
     if ref_path_str:
         try:
             audio_meter.resolve_meter_wav_path(root_dir, ref_path_str)
-        except audio_meter.AudioMeterError as exc:
+            ref_prof = master.analyze_reference_profile(root_dir, ref_path_str)
+        except (audio_meter.AudioMeterError, master.MasterError) as exc:
             raise ReviseError(exc.code, str(exc)) from None
 
     # Resolve genre, root, scale, master_profile, target_lufs.
     stored_brief = stored_meta.get("musical_brief") if isinstance(stored_meta.get("musical_brief"), dict) else {}
-    raw_genre = args.get("genre") or args.get("style")
+    try:
+        raw_genre = composer.resolve_explicit_genre(args)
+    except composer.ComposerError as exc:
+        raise ReviseError(exc.code, str(exc)) from None
     if raw_genre is None:
-        if skip_compose:
-            raw_genre = stored_meta.get("genre") or stored_meta.get("style") or genres.match_genre_from_prompt(prompt) or "dark_minimal_techno"
+        stored_genre = (stored_meta.get("genre") or stored_meta.get("style")) if skip_compose else None
+        if stored_genre:
+            raw_genre = stored_genre
         else:
+            unsupported = composer.check_unsupported_genre(prompt)
+            if unsupported is not None:
+                raise ReviseError("producer.unsupported_style", composer.unsupported_genre_message(unsupported))
             raw_genre = genres.match_genre_from_prompt(prompt) or "dark_minimal_techno"
     if not isinstance(raw_genre, str) or raw_genre.strip().lower() not in genres.GENRE_PACKS:
         raise ReviseError("daw.bad_field", f"Unknown genre/style {raw_genre!r}")
@@ -1137,7 +1453,12 @@ def auto_produce(app_dir: Path, con: sqlite3.Connection, project: dict | None, a
         raise ReviseError("daw.bad_field", "synth_kit requires bars >= 16 (use engine='midi_composer' or 'auto')")
 
     master_profile = str(pack.get("master_profile") or "streaming_balanced")
-    target_lufs = float(pack.get("target_lufs", -14.0))
+    if target_lufs_arg is not None:
+        target_lufs = float(target_lufs_arg)
+    elif ref_prof is not None and not ref_prof.get("is_silent"):
+        target_lufs = round(max(-24.0, min(-6.0, float(ref_prof["integrated_lufs"]))), 2)
+    else:
+        target_lufs = float(pack.get("target_lufs", -14.0))
 
     run_tag = uuid.uuid4().hex[:10]
     created_renders: list[Path] = []
@@ -1177,13 +1498,15 @@ def auto_produce(app_dir: Path, con: sqlite3.Connection, project: dict | None, a
                 except (composer.ComposerError, producer.ProducerError, backends.BackendError) as exc:
                     raise ReviseError(getattr(exc, "code", "revise.compose_failed"), str(exc)) from None
 
-            draft1_rel, _dur_s = _render_candidate(
+            draft1_rel, _dur_s, draft1_truncated = _render_candidate(
                 root_dir,
                 work_con,
                 pid,
                 sample_rate=sample_rate,
                 bit_depth=bit_depth,
                 output_name=f"{pid}-ap-{run_tag}-draft1",
+                target_lufs=target_lufs,
+                full_song=False,
             )
             created_renders.append((root_dir / draft1_rel).resolve())
 
@@ -1207,8 +1530,10 @@ def auto_produce(app_dir: Path, con: sqlite3.Connection, project: dict | None, a
             draft1_fault_count = len(eval_draft1.get("faults") or [])
             best_eval = eval_draft1
             best_render_rel = draft1_rel
+            best_was_truncated = draft1_truncated
             best_snap = _snapshot_project(work_con, pid)
             iterations: list[dict[str, Any]] = []
+            ref_matched_closer = False
 
             # --- Step 3: Iterative Surgical Revision Loop ---
             for iteration in range(1, max_iterations + 1):
@@ -1234,13 +1559,15 @@ def auto_produce(app_dir: Path, con: sqlite3.Connection, project: dict | None, a
                 if not fixes_applied:
                     break
 
-                cand_rel, _ = _render_candidate(
+                cand_rel, _, cand_truncated = _render_candidate(
                     root_dir,
                     work_con,
                     pid,
                     sample_rate=sample_rate,
                     bit_depth=bit_depth,
                     output_name=f"{pid}-ap-{run_tag}-iter{iteration}",
+                    target_lufs=target_lufs,
+                    full_song=False,
                 )
                 created_renders.append((root_dir / cand_rel).resolve())
 
@@ -1269,6 +1596,43 @@ def auto_produce(app_dir: Path, con: sqlite3.Connection, project: dict | None, a
                     if isinstance(f, dict) and f.get("code")
                 ]
 
+                # Tie-breaker keep gates (ONLY when compare_ab returned "tie", never overriding a rejection):
+                # (a) Loudness-compliance resolution with zero perceptual regression and zero new faults.
+                # (b) Explicit reference_profile match moving spectral/width distance closer with zero new faults.
+                keep_note = ""
+                if not keep_b and ab.get("winner") == "tie" and not ab.get("new_faults"):
+                    best_matched = float((best_eval.get("metrics") or {}).get("matched_score", cur_score))
+                    cand_matched = float((cand_eval.get("metrics") or {}).get("matched_score", cand_score))
+                    if cand_matched >= best_matched - 0.5:
+                        best_high = sum(
+                            1 for f in (best_eval.get("faults") or [])
+                            if isinstance(f, dict) and f.get("severity") == "high"
+                        )
+                        cand_high = sum(
+                            1 for f in (cand_eval.get("faults") or [])
+                            if isinstance(f, dict) and f.get("severity") == "high"
+                        )
+                        resolved_list = ab.get("resolved_faults") or []
+                        if (
+                            "loudness_out_of_target" in resolved_list
+                            and cand_high < best_high
+                            and cand_score > cur_score
+                        ):
+                            keep_b = True
+                            keep_note = f"resolved loudness_out_of_target ({cur_score:.2f} -> {cand_score:.2f})"
+                        elif ref_path_str and iteration == 1 and ref_prof is not None:
+                            try:
+                                before_prof = master.analyze_reference_profile(root_dir, best_render_rel)
+                                after_prof = master.analyze_reference_profile(root_dir, cand_rel)
+                                dist_before = _reference_profile_distance(before_prof, ref_prof)
+                                dist_after = _reference_profile_distance(after_prof, ref_prof)
+                                if dist_after < dist_before - 0.05:
+                                    keep_b = True
+                                    ref_matched_closer = True
+                                    keep_note = f"reference distance improved ({dist_before:.2f} -> {dist_after:.2f})"
+                            except (master.MasterError, audio_meter.AudioMeterError, OSError):
+                                pass
+
                 iter_entry: dict[str, Any] = {
                     "iteration": iteration,
                     "score": cand_score,
@@ -1278,6 +1642,8 @@ def auto_produce(app_dir: Path, con: sqlite3.Connection, project: dict | None, a
                     "kept": keep_b,
                     "delta_score": delta_score,
                 }
+                if keep_note:
+                    iter_entry["keep_reason"] = keep_note
                 if not keep_b:
                     reason = str(ab.get("summary") or "Candidate did not improve upon current best")[:160]
                     iter_entry["rollback_reason"] = reason
@@ -1286,6 +1652,7 @@ def auto_produce(app_dir: Path, con: sqlite3.Connection, project: dict | None, a
                 if keep_b:
                     best_eval = cand_eval
                     best_render_rel = cand_rel
+                    best_was_truncated = cand_truncated
                     best_snap = _snapshot_project(work_con, pid)
                 else:
                     # Atomic rollback to exact pre-iteration snapshot and halt blind retries.
@@ -1293,14 +1660,49 @@ def auto_produce(app_dir: Path, con: sqlite3.Connection, project: dict | None, a
                     best_snap = pre_snap
                     break
 
+            # --- Step 3b: Full-song winning render AND evaluation when song exceeds preview window ---
+            if best_was_truncated and not preview_only:
+                full_rel, _, _ = _render_candidate(
+                    root_dir,
+                    work_con,
+                    pid,
+                    sample_rate=sample_rate,
+                    bit_depth=bit_depth,
+                    output_name=f"{pid}-ap-{run_tag}-final",
+                    target_lufs=target_lufs,
+                    full_song=True,
+                )
+                created_renders.append((root_dir / full_rel).resolve())
+                best_render_rel = full_rel
+                try:
+                    best_eval = critic_mod.evaluate_audio(
+                        root_dir,
+                        full_rel,
+                        genre=genre,
+                        root=root_val,
+                        scale=scale_val,
+                        prompt=prompt,
+                        mode=critic_mode,
+                        target_lufs=target_lufs,
+                        read_only=False,
+                    )
+                except Exception as exc:
+                    raise ReviseError(getattr(exc, "code", "revise.critic_failed"), str(exc)) from None
+                best_was_truncated = False
+
             # --- Step 4: Final Atomic Commit to live SQLite database ---
             final_score = round(float(best_eval["score"]), 2)
             final_verdict = str(best_eval.get("verdict") or "")
-            final_fault_count = len(best_eval.get("faults") or [])
+            final_faults = deepcopy(best_eval.get("faults") or [])
+            final_metrics = deepcopy(best_eval.get("metrics") or {})
+            final_fault_count = len(final_faults)
+            full_song_evaluated = (not preview_only) and (not best_was_truncated)
+            evaluated_duration_s = round(float(final_metrics.get("duration_s") or 0.0), 3)
             kept_any = any(bool(it["kept"]) for it in iterations)
             improved = bool(
                 final_score > draft1_score
                 or (kept_any and final_fault_count < draft1_fault_count)
+                or (kept_any and ref_matched_closer)
             )
             ears_mode = str(best_eval.get("ears_mode") or critic_mode or "deterministic")
 
@@ -1315,6 +1717,8 @@ def auto_produce(app_dir: Path, con: sqlite3.Connection, project: dict | None, a
                 "final_verdict": final_verdict,
                 "iterations_run": len(iterations),
                 "improved": improved,
+                "full_song_evaluated": full_song_evaluated,
+                "evaluated_duration_s": evaluated_duration_s,
                 "final_render_path": best_render_rel,
             })
             prov["auto_produce_runs"] = history
@@ -1364,6 +1768,10 @@ def auto_produce(app_dir: Path, con: sqlite3.Connection, project: dict | None, a
                     "draft1_score": draft1_score,
                     "final_score": final_score,
                     "final_verdict": final_verdict,
+                    "final_faults": final_faults,
+                    "final_metrics": final_metrics,
+                    "full_song_evaluated": full_song_evaluated,
+                    "evaluated_duration_s": evaluated_duration_s,
                     "improved": improved,
                     "iterations_run": len(iterations),
                     "iterations": iterations,

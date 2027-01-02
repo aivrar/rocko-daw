@@ -1,6 +1,7 @@
 """Tiered stem separation. Only a complete neural split enters the project transaction."""
 from __future__ import annotations
 
+from contextlib import nullcontext
 import hashlib
 import json
 import os
@@ -16,6 +17,7 @@ import backends
 import db
 import instrument_packs
 import sample_prep
+import worker
 
 
 class SeparationError(Exception):
@@ -222,9 +224,28 @@ def _hf_home_for_demucs(app: Path, env: dict[str, str], model: str = "htdemucs")
     return None
 
 
+def _demucs_gpu_roles() -> dict:
+    """Resolve worker GPU roles for Demucs without spawning nvidia-smi on CPU-only hosts."""
+    try:
+        if (
+            getattr(worker.assign_gpu_roles, "__module__", "") != "worker"
+            or getattr(worker.discover_gpus, "__module__", "") != "worker"
+        ):
+            return worker.assign_gpu_roles()
+        smi = shutil.which("nvidia-smi")
+        if not smi or not Path(smi).is_file():
+            return worker.assign_gpu_roles([])
+        return worker.assign_gpu_roles()
+    except Exception:
+        return worker.assign_gpu_roles([])
+
+
 def _run_cli(app, mode, cli, source, work, env, deadline, *, auto):
     out = work / "output"
     out.mkdir()
+    gpu_lease_ctx = nullcontext()
+    # Reserve time for the next engine and DSP in automatic mode.
+    engine_deadline = min(deadline, time.monotonic() + 100) if auto else deadline
     if _ENGINES[mode][0] == "demucs":
         model = mode.removeprefix("studio_")
         # XDG_CACHE_HOME is already portable (backends.runtime_tmp_env).
@@ -238,6 +259,19 @@ def _run_cli(app, mode, cli, source, work, env, deadline, *, auto):
             env["HF_HOME"] = str(hf_root)
             env["HF_HUB_CACHE"] = str(hf_root / "hub")
             env["HUGGINGFACE_HUB_CACHE"] = str(hf_root / "hub")
+        # Pin Demucs to aux_12g (e.g. RTX 3060) via worker GPU UUID roles so it never
+        # collides with ACE-Step/Omni on primary_24g (e.g. RTX 3090), falling back cleanly on single-GPU/CPU.
+        devices = _demucs_gpu_roles()
+        aux_uuid = (devices.get("roles") or {}).get("aux_12g")
+        if aux_uuid:
+            env.update(devices["cuda_env"]["aux_12g"])
+            gpu_lease_ctx = worker.gpu_lease(
+                app,
+                "aux_12g",
+                owner="demucs",
+                timeout_s=max(1.0, _remaining(engine_deadline)),
+                device_uuid=aux_uuid,
+            )
         # Demucs picks CUDA itself when its own Torch build supports it, else the CPU.
         # Forcing "-d cuda" would crash CPU-only installs.
         cmd = [cli, "-n", model, "-o", str(out), "--int24", str(source)]
@@ -248,22 +282,23 @@ def _run_cli(app, mode, cli, source, work, env, deadline, *, auto):
         env["AUDIO_SEPARATOR_MODEL_DIR"] = str(models)
         cmd = [cli, str(source), "--model_filename", _ROFORMER, "--model_file_dir", str(models),
                "--output_dir", str(out), "--output_format", "WAV"]
-    # Reserve time for the next engine and DSP in automatic mode.
-    engine_deadline = min(deadline, time.monotonic() + 100) if auto else deadline
 
     def invoke(command):
         return subprocess.run(command, cwd=work, env=env, timeout=_remaining(engine_deadline),
                               capture_output=True, text=True, encoding="utf-8", errors="replace", check=False)
 
     try:
-        proc = invoke(cmd)
-        if proc.returncode and "--int24" in cmd:
-            reason = (proc.stderr or proc.stdout or "").lower()
-            if "--int24" in reason and re.search(r"unrecognized|unknown|no such option|unsupported|unexpected", reason):
-                proc = invoke([arg for arg in cmd if arg != "--int24"])
+        with gpu_lease_ctx:
+            proc = invoke(cmd)
+            if proc.returncode and "--int24" in cmd:
+                reason = (proc.stderr or proc.stdout or "").lower()
+                if "--int24" in reason and re.search(r"unrecognized|unknown|no such option|unsupported|unexpected", reason):
+                    proc = invoke([arg for arg in cmd if arg != "--int24"])
     except subprocess.TimeoutExpired as exc:
         code = "separation.engine_failed" if auto else "separation.timeout"
         raise SeparationError(code, f"{mode} timed out") from exc
+    except worker.WorkerError as exc:
+        raise SeparationError("separation.engine_failed", f"{mode} GPU lease failed: {exc}") from exc
     except (OSError, subprocess.SubprocessError) as exc:
         raise SeparationError("separation.engine_failed", f"{mode} could not run: {exc}") from exc
     _remaining(deadline)

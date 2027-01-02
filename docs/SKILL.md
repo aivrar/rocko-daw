@@ -9,13 +9,13 @@ Use the native tools throughout the session. The core requires only Python stdli
 
 Read the project ID and revision before edits, and use a unique request_id for each logical revision-checked operation. Retry the identical request after an ambiguous timeout. On a revision conflict, reread the project and merge the change before issuing a new request_id. Some legacy write tools accept only expected_revision or implicitly use the current revision, as indicated in their signatures.
 
-## Universal-Genre Autonomous Production Playbook (v1.8.0 — 19 Genres)
+## Universal-Genre Autonomous Production Playbook (v2.1.0 — 19 Genres)
 
 Rocko DAW composes, arranges, mixes, and masters **any of 19 authentic genres** (`dark_minimal_techno`, `melodic_techno`, `dub_techno`, `house`, `dnb`, `dubstep`, `trap_808`, `boom_bap`, `lofi_hiphop`, `synthwave`, `rock`, `metal`, `jazz`, `funk_soul`, `orchestral`, `pop`, `ambient`, `cinematic`, `experimental`) — never defaulting non-techno styles to Berlin techno.
 
 1. Call `project_create` with a name and genre-appropriate BPM (or call `producer_session(action="status")` to inspect all 19 genres, engines, and separators).
 2. Call `producer_session` with `action="plan"`, `project_id`, your chosen `style`/`genre` (or natural-language `prompt`, optional `root`, `scale` from 18 scales, `meter` like `4/4`, `3/4`, `6/8`, `5/4`, `7/8`, `bars`, `seed`, and `engine="midi_composer"` for multi-section editable MIDI tracks). Inspect `musical_brief`, `tracks`, `markers`, and `provenance`.
-3. Call `producer_session` with `action="commit"` (plus `expected_revision` and unique `request_id`). For acoustic/band/jazz/orchestral/hip-hop/rock/metal/dnb/pop/experimental genres (or any genre with `compose_mode="midi"`), this composes **distinct multi-section MIDI tracks** with voice-led harmony (`SATB`, jazz rootless A/B, drop-2, power chords, orchestral divisi, guitar voicings), genre-accurate pockets (MPC swing, Dilla drunk, jazz triplet, funk 16th, odd meters, drummer limb limits & phrase fills), CC1/CC11/CC64 expression curves, `TimeMap`, Wave 2 C99 pro FX chains, and a Master Bus (`t-master`) profile.
+3. Call `producer_session` with `action="commit"` (plus `expected_revision` and unique `request_id`). For acoustic/band/jazz/orchestral/hip-hop/rock/metal/dnb/pop/experimental genres (or any genre with `compose_mode="midi"`), this composes **distinct multi-section MIDI tracks** with voice-led harmony (`SATB`, jazz rootless A/B, drop-2, power chords, orchestral divisi, guitar voicings), genre-accurate pockets (MPC swing, Dilla drunk, jazz triplet, funk 16th, odd meters, drummer limb limits & phrase fills), CC1/CC11/CC64 expression curves, `TimeMap`, C99 pro FX chains, and a Master Bus (`t-master`) profile.
 4. Enrich or customize parts with `midi_transform` (`generate_chords`, `generate_bass`, `generate_drums`, `generate_motif`, `arpeggiate`, `apply_groove`, `strum`, `legato`, `cc_ramp`), `instrument_action` (`native_va` 18 PolyBLEP presets, `fluidsynth`, optional off-`C:` `sfz` Salamander/VSCO2/Virtuosity, `surge_xt`, `vst3`, Pro `sampler`), `sfx_generate` (12 stereo 24-bit cinematic/acoustic Foley presets), `stem_split` (`studio_htdemucs_6s` 6-stem or `studio_htdemucs_ft`), or `ace_flash_render` (`text2music`/`cover`/`repaint`/`lego`/`extract`/`complete` with `ai-ace-base`).
 5. Call `producer_session(action="audition", ...)` and `revise` if needed, tune the Master Bus with `master_action`, and export via `arrangement_render` (`wav` 16/24/32-bit float or `flac` 16/24-bit, with 4× lookahead true-peak limiting `<= -1.0 dBTP`).
 
@@ -77,7 +77,7 @@ Read one section at a consistent revision. Each record is a JSON-encoded string.
 
 ### project_edit
 
-Atomically put or delete complete records. For put, record is a JSON string containing the full object including its ID. Preserve unrelated fields; validate referenced tracks, clips, notes, sources, buses and sends.
+Atomically put or delete complete records. For put, record is a JSON string containing the full object including its ID. Preserve unrelated fields and validate referenced tracks, clips, notes, sources, buses and sends. Setting `bpm` on `meta/project` updates the timeline at tick zero and preserves later tempo changes. An explicit `meta/timeline` in the same batch takes precedence.
 
 **Effect** Project or app write.
 
@@ -113,7 +113,7 @@ Transform existing MIDI notes (`quantize`, `humanize`, `transpose`, `scale_snap`
 
 ### midi_import
 
-Import a Standard MIDI File into a track in base64 chunks. Start at offset zero; follow acknowledged offsets/revisions; mark done only on the final chunk.
+Import a Standard MIDI File into a track in base64 chunks. Start at offset zero, follow acknowledged offsets and revisions, and set `done` on the final chunk. Dense controller, pitch bend and pressure data can span multiple aligned clips. Check `warnings` and `clips_imported`. Keep the main `clip_id` and its numbered expression clips together when moving the performance.
 
 **Effect** Project or app write.
 
@@ -122,7 +122,7 @@ Import a Standard MIDI File into a track in base64 chunks. Start at offset zero;
 
 ### midi_export
 
-Export MIDI as base64 pages. Assemble in offset order; verify done and revision consistency.
+Export notes and expression from MIDI and sampler tracks as base64 pages. Assemble in offset order and verify `done` and revision consistency.
 
 **Effect** Read-only.
 
@@ -131,7 +131,7 @@ Export MIDI as base64 pages. Assemble in offset order; verify done and revision 
 
 ### midi_render
 
-Write a stereo WAV of project MIDI. FluidSynth uses an available GM SoundFont, builtin uses native synthesis, auto can fall back. Return render receipt.
+Write a stereo WAV of project MIDI using the project tempo map. FluidSynth uses an available GM SoundFont. The built-in synth also serves as the fallback for `auto`. It limits each render to 600 seconds including release tails, 50,000 note events and a processing budget of 7,200 summed voice seconds. Check `truncated` and `warnings` before using the file as a complete render.
 
 **Effect** Render/file write.
 
@@ -252,12 +252,12 @@ Generate voiced chord labels and playable MIDI events from the root/scale, a pre
 
 **Effect** Read-only.
 
-`{root?:C|C#|Db|D|D#|Eb|E|F|F#|Gb|G|G#|Ab|A|A#|Bb|B, scale?:major|minor|dorian|mixolydian|phrygian|lydian, preset?:pop_I_V_vi_IV|jazz_ii_V_I|cinematic_i_VI_III_VII|techno_i_bVII_bVI_V|ambient_I_iii_vi_IV|custom, numerals?:[text<=12]<=16, octave?:integer 1..6, voicing?:close|open|seventh|bass_and_triad, beats_per_chord?:number 0.5..16, velocity?:integer 1..127, ppq?:integer 96..960}`
+`{root?:C|C#|Db|D|D#|Eb|E|F|F#|Gb|G|G#|Ab|A|A#|Bb|B, scale?:major|minor|dorian|mixolydian|phrygian|lydian|harmonic_minor|melodic_minor|pentatonic_minor|pentatonic_major|blues|whole_tone|diminished_hw|diminished_wh|hirajoshi|double_harmonic|locrian|lydian_dominant, preset?:pop_I_V_vi_IV|jazz_ii_V_I|cinematic_i_VI_III_VII|techno_i_bVII_bVI_V|ambient_I_iii_vi_IV|custom, numerals?:[text<=12]<=16, octave?:integer 1..6, voicing?:close|open|seventh|bass_and_triad, beats_per_chord?:number 0.5..16, velocity?:integer 1..127, ppq?:integer 96..960}`
 
 
 ### audio_meter
 
-Measure PCM WAV peak, true peak, integrated LUFS, RMS, crest, stereo correlation, clipping and headroom. Reads project data or an authorized off-C: workspace.
+Measure peak, true peak, integrated LUFS, RMS, crest, stereo correlation, clipping and headroom on integer PCM or IEEE float WAV audio. Reads project data or an authorized off-C: workspace.
 
 **Effect** Read-only.
 
@@ -270,7 +270,7 @@ Provide exactly one source (audio_ref_id, relative_path or synth_preset). Trim, 
 
 **Effect** Project or app write.
 
-`{project_id:text<=64, audio_ref_id?:text<=120, relative_path?:text<=260, synth_preset?:techno_kick_4x4|sub_rumble|minimal_hats|industrial_perc|phrygian_stab|acid_ostinato|dark_drone|noise_riser|sub_impact|trap_808_sub|breakbeat_kit|house_clap_shaker|reese_bass|fm_pluck_arp|deep_sub_pulse|shimmer_pad|vinyl_foley_air|metallic_bell_hit|reverse_cymbal_swell|tape_stop_downer, name?:text<=80, role?:kick|rumble|hats|perc|bass|synth|pad|chord|riser|impact|fx|other, bpm?:integer 20..320, target_bars?:number 0.25..64, root?:text<=4, scale?:major|minor|dorian|mixolydian|phrygian|lydian, seed?:integer 0..4294967295, sample_rate?:44100|48000, trim_start_s?:number 0..inf, trim_end_s?:number 0.001..inf, pitch_semitones?:number -24..24, reverse?:boolean, highpass_hz?:number 20..12000, lowpass_hz?:number 20..20000, seamless_loop_ms?:number 0..500, fade_in_ms?:number 0..5000, fade_out_ms?:number 0..5000, normalize_peak_db?:number -24..0, place_on_track_id?:text<=120, loop_crossfade_ms?:number 0..500, trim_silence?:boolean}`
+`{project_id:text<=64, audio_ref_id?:text<=120, relative_path?:text<=260, synth_preset?:techno_kick_4x4|sub_rumble|minimal_hats|industrial_perc|phrygian_stab|acid_ostinato|dark_drone|noise_riser|sub_impact|trap_808_sub|breakbeat_kit|house_clap_shaker|reese_bass|fm_pluck_arp|deep_sub_pulse|shimmer_pad|vinyl_foley_air|metallic_bell_hit|reverse_cymbal_swell|tape_stop_downer, name?:text<=80, role?:kick|rumble|hats|perc|bass|synth|pad|chord|riser|impact|fx|other, bpm?:integer 20..320, target_bars?:number 0.25..64, root?:text<=4, scale?:major|minor|dorian|mixolydian|phrygian|lydian|harmonic_minor|melodic_minor|pentatonic_minor|pentatonic_major|blues|whole_tone|diminished_hw|diminished_wh|hirajoshi|double_harmonic|locrian|lydian_dominant, seed?:integer 0..4294967295, sample_rate?:44100|48000, trim_start_s?:number 0..inf, trim_end_s?:number 0.001..inf, pitch_semitones?:number -24..24, reverse?:boolean, highpass_hz?:number 20..12000, lowpass_hz?:number 20..20000, seamless_loop_ms?:number 0..500, fade_in_ms?:number 0..5000, fade_out_ms?:number 0..5000, normalize_peak_db?:number -24..0, place_on_track_id?:text<=120, loop_crossfade_ms?:number 0..500, trim_silence?:boolean}`
 
 
 ### media_analyze
@@ -288,7 +288,7 @@ Native brief-driven producer. See action reference below.
 
 **Effect** Action-dependent.
 
-`{project_id?:text<=64, expected_revision?:integer 1..inf, request_id?:text<=128, action:status|plan|commit|generate_takes|promote_take|audition|revise, style?:dark_minimal_techno|dub_techno|house|synthwave|ambient|cinematic|trap_808, prompt?:text<=1000, bpm?:integer 20..320, root?:text<=4, scale?:text<=16, bars?:integer 2..128, engine?:auto|ace_step|synth_kit, preset?:text<=64, num_takes?:integer 2..4, duration_seconds?:integer 8..120, base_seed?:integer 0..4294967295, target_track_id?:text<=120, start_tick?:integer 0..48000000, track_id?:text<=120, active_clip_id?:text<=120, audio_ref_id?:text<=120, max_foreground_melodies?:integer 1..3, render_preview?:boolean}`
+`{project_id?:text<=64, expected_revision?:integer 1..inf, request_id?:text<=128, action:status|plan|commit|generate_takes|promote_take|audition|revise, style?:dark_minimal_techno|melodic_techno|dub_techno|house|dnb|dubstep|trap_808|boom_bap|lofi_hiphop|synthwave|rock|metal|jazz|funk_soul|orchestral|pop|ambient|cinematic|experimental, genre?:dark_minimal_techno|melodic_techno|dub_techno|house|dnb|dubstep|trap_808|boom_bap|lofi_hiphop|synthwave|rock|metal|jazz|funk_soul|orchestral|pop|ambient|cinematic|experimental, prompt?:text<=1000, bpm?:integer 20..320, root?:text<=4, scale?:text<=16, bars?:integer 2..128, engine?:auto|ace_step|synth_kit|midi_composer, meter?:text<=16, compose_mode?:auto|midi|synth, seed?:integer 0..4294967295, preset?:text<=64, num_takes?:integer 2..4, duration_seconds?:integer 8..120, base_seed?:integer 0..4294967295, target_track_id?:text<=120, start_tick?:integer 0..48000000, track_id?:text<=120, active_clip_id?:text<=120, audio_ref_id?:text<=120, max_foreground_melodies?:integer 1..3, render_preview?:boolean}`
 
 
 ### stem_split
@@ -324,7 +324,7 @@ Read-only, paginated long-form plan (0.5 to 240 minutes). Provide a sample_bank 
 
 **Effect** Read-only.
 
-`{project_id:text<=64, genre?:dark_minimal_techno|hypnotic_techno|dub_techno|industrial_techno|ambient_electronic|house, duration_minutes?:number 0.5..240, bpm?:integer 20..320, root?:text<=4, scale?:major|minor|dorian|mixolydian|phrygian|lydian, seed?:integer 0..4294967295, section_offset?:integer 0..inf, section_limit?:integer 1..40, sample_bank?:[{audio_ref_id:text<=120, role?:text<=32, bars?:number 0.001..inf, name?:text<=80}]<=128, prompt?:text<=1000, brief?:{density?:minimal|balanced|dense, darkness?:number, drive?:number, harmonic_mode?:pedal|modal|progressive, max_foreground_melodies?:integer, root?:text, scale?:text, style?:text, bpm?:integer, bars?:integer, kick_entry_bar?:integer, avoid?:[text]}, max_foreground_melodies?:integer 1..3}`
+`{project_id:text<=64, genre?:dark_minimal_techno|melodic_techno|dub_techno|house|dnb|dubstep|trap_808|boom_bap|lofi_hiphop|synthwave|rock|metal|jazz|funk_soul|orchestral|pop|ambient|cinematic|experimental, duration_minutes?:number 0.5..240, bpm?:integer 20..320, root?:text<=4, scale?:major|minor|dorian|mixolydian|phrygian|lydian|harmonic_minor|melodic_minor|pentatonic_minor|pentatonic_major|blues|whole_tone|diminished_hw|diminished_wh|hirajoshi|double_harmonic|locrian|lydian_dominant, seed?:integer 0..4294967295, section_offset?:integer 0..inf, section_limit?:integer 1..40, sample_bank?:[{audio_ref_id:text<=120, role?:text<=32, bars?:number 0.001..inf, name?:text<=80}]<=128, prompt?:text<=1000, brief?:{density?:minimal|balanced|dense, darkness?:number, drive?:number, harmonic_mode?:pedal|modal|progressive, max_foreground_melodies?:integer, root?:text, scale?:text, style?:text, bpm?:integer, bars?:integer, kick_entry_bar?:integer, avoid?:[text]}, max_foreground_melodies?:integer 1..3}`
 
 
 ### arrangement_apply
@@ -333,16 +333,16 @@ Apply the complete deterministic plan atomically in one revision-checked request
 
 **Effect** Project or app write.
 
-`{project_id:text<=64, expected_revision:integer 1..inf, request_id:text<=128, genre?:dark_minimal_techno|hypnotic_techno|dub_techno|industrial_techno|ambient_electronic|house, duration_minutes?:number 0.5..240, bpm?:integer 20..320, root?:text<=4, scale?:major|minor|dorian|mixolydian|phrygian|lydian, seed?:integer 0..4294967295, replace_generated?:boolean, sample_bank?:[{audio_ref_id:text<=120, role?:text<=32, bars?:number 0.001..inf, name?:text<=80}]<=128, prompt?:text<=1000, brief?:{density?:minimal|balanced|dense, darkness?:number, drive?:number, harmonic_mode?:pedal|modal|progressive, max_foreground_melodies?:integer, root?:text, scale?:text, style?:text, bpm?:integer, bars?:integer, kick_entry_bar?:integer, avoid?:[text]}, max_foreground_melodies?:integer 1..3}`
+`{project_id:text<=64, expected_revision:integer 1..inf, request_id:text<=128, genre?:dark_minimal_techno|melodic_techno|dub_techno|house|dnb|dubstep|trap_808|boom_bap|lofi_hiphop|synthwave|rock|metal|jazz|funk_soul|orchestral|pop|ambient|cinematic|experimental, duration_minutes?:number 0.5..240, bpm?:integer 20..320, root?:text<=4, scale?:major|minor|dorian|mixolydian|phrygian|lydian|harmonic_minor|melodic_minor|pentatonic_minor|pentatonic_major|blues|whole_tone|diminished_hw|diminished_wh|hirajoshi|double_harmonic|locrian|lydian_dominant, seed?:integer 0..4294967295, replace_generated?:boolean, sample_bank?:[{audio_ref_id:text<=120, role?:text<=32, bars?:number 0.001..inf, name?:text<=80}]<=128, prompt?:text<=1000, brief?:{density?:minimal|balanced|dense, darkness?:number, drive?:number, harmonic_mode?:pedal|modal|progressive, max_foreground_melodies?:integer, root?:text, scale?:text, style?:text, bpm?:integer, bars?:integer, kick_entry_bar?:integer, avoid?:[text]}, max_foreground_melodies?:integer 1..3}`
 
 
 ### arrangement_render
 
-Render current arrangement/mix including routes, MIDI, loops, FX and automation to WAV or FLAC. Optionally render a time range or start a bounded resumable job with max_wall_seconds. Continue with job_id until done; cancel via job_id and cancel=true. Completed receipt includes relative_path, bytes, file_size_bytes, SHA-256, duration and peak.
+Render the arrangement with routing, MIDI, loops, effects and automation to WAV or FLAC. Use 32-bit float only with WAV. To resume a job started with `max_wall_seconds`, pass `job_id` until `done`, or add `cancel=true` to stop. The completed receipt includes `relative_path`, file size, SHA-256, duration, `final_integrated_lufs` and `final_true_peak_dbtp`. When you set `target_lufs`, check the measured result and warnings. Limiting can prevent a mix from reaching its target.
 
 **Effect** Render/file write.
 
-`{project_id:text<=64, format?:wav|flac, bit_depth?:16|24, sample_rate?:44100|48000, start_seconds?:number 0..inf, end_seconds?:number 0.001..inf, master_gain?:number 0..1.5, output_name?:text<=80, max_wall_seconds?:number 0.2..540, job_id?:text<=64, cancel?:boolean, tail_seconds?:number 0..12}`
+`{project_id:text<=64, format?:wav|flac, bit_depth?:16|24|32, sample_rate?:44100|48000, start_seconds?:number 0..inf, end_seconds?:number 0.001..inf, master_gain?:number 0..1.5, output_name?:text<=80, max_wall_seconds?:number 0.2..540, job_id?:text<=64, cancel?:boolean, tail_seconds?:number 0..12, target_lufs?:number -36..-4, true_peak_ceiling_dbtp?:number -12..-0.1, dither?:boolean, bypass_master_limiter?:boolean, strict_midi_engine?:boolean}`
 
 
 ### audio_elastic
@@ -374,20 +374,26 @@ Read (`get_chain`, read-only) or replace (`set_chain`) the dedicated Master Bus 
 
 ### ai_critic
 
-Full-song deterministic + optional GPU perceptual listening critic (`evaluate`), loudness-matched blind A/B comparator (`compare_ab`), UUID-pinned dual-GPU worker & neural ears inventory (`status`), and planted-fault qualification harness (`qualify`, verifying `>= 85%` recall across all 8 fault classes with `< 10%` false alarms). `status`, `evaluate`, and `compare_ab` are read-only.
+Use `evaluate` for full-song analysis with optional perceptual checks across multiple windows. Use `compare_ab` for loudness-matched blind comparisons, `status` for local engine availability and `qualify` to test detection against planted faults.
 
-**Effect** Action-dependent (`status`, `evaluate`, `compare_ab` are read-only; `qualify` stages temporary off-`C:` test audio).
+For Whisper word-level timestamp alignment, call `ai_critic(action="align_lyrics")` with a vocal `wav_path`, `relative_path`, or `project_id` and `audio_ref_id`. Supply the expected `lyrics` and set `language` (default `en`). Check `available` and `details` first.
 
-`{action:status|evaluate|compare_ab|qualify, project_id?:text<=64, wav_path?:text<=260, relative_path?:text<=260, audio_ref_id?:text<=120, wav_path_a?:text<=260, relative_path_a?:text<=260, audio_ref_id_a?:text<=120, wav_path_b?:text<=260, relative_path_b?:text<=260, audio_ref_id_b?:text<=120, genre?:..., root?:text<=4, scale?:..., prompt?:text<=1000, mode?:auto|deterministic, target_lufs?:number -36..-4, pairs_per_fault?:integer 1..200}`
+The aligner matches words in order and ignores bracketed section labels. Inspect `aligned_words` for `matched`, `start_s` and `end_s`. Unmatched words have null times. When Whisper supplies only segment timing, the aligner estimates individual word times within each segment. Use `aligned_lines` for line timing and coverage. Overall lyric coverage (`word_coverage`, also returned as `coverage`) is the fraction of expected words matched, from 0 to 1.
+
+**Effect** Action-dependent (`status`, `evaluate`, `compare_ab`, `align_lyrics` are read-only; `qualify` stages temporary off-`C:` test audio).
+
+`{action:status|evaluate|compare_ab|qualify|align_lyrics, project_id?:text<=64, wav_path?:text<=260, relative_path?:text<=260, audio_ref_id?:text<=120, wav_path_a?:text<=260, relative_path_a?:text<=260, audio_ref_id_a?:text<=120, wav_path_b?:text<=260, relative_path_b?:text<=260, audio_ref_id_b?:text<=120, genre?:..., root?:text<=4, scale?:..., prompt?:text<=1000, lyrics?:text<=8000, language?:text<=16, mode?:auto|deterministic, target_lufs?:number -36..-4, pairs_per_fault?:integer 1..200}`
 
 
 ### auto_produce
 
-Closed-loop autonomous producer & mix master: composes any of 19 genres (or audits an existing project when `skip_compose=true`), renders audio, listens across the entire song via `ai_critic`, diagnoses musical/tonal/phase/loudness/form faults, executes surgical DAW repairs (and optional `reference_wav_path` mastering), re-renders, and runs a loudness-matched A/B gate (`compare_ab`) that keeps improvements or atomically rolls back any regression.
+Compose in any of the 19 genres or audit the current project with `skip_compose=true`. The producer renders candidates, diagnoses musical, tonal, phase and loudness issues, applies repairs and compares the results at matched loudness. It keeps improvements and rolls back rejected changes. Supply a reference for optional mastering.
+
+For full-song evaluation, leave `preview_only=false`. Iterations can use short previews. If the winning preview was shortened, the producer renders the complete song and evaluates it again before committing. Check `full_song_evaluated` and `evaluated_duration_s` alongside `final_render_path`. The final score, verdict, `final_faults` and `final_metrics` describe that evaluation. Select `preview_only=true` to keep the bounded audition and skip the full-song pass.
 
 **Effect** Project or app write (`expected_revision` and `request_id` required).
 
-`{project_id:text<=64, expected_revision:integer 1..inf, request_id:text<=128, prompt?:text<=1000, style?:..., genre?:..., root?:text<=4, scale?:..., bpm?:integer 20..320, meter?:text<=16, bars?:integer 4..128, seed?:integer 0..4294967295, engine?:auto|midi_composer|synth_kit, max_iterations?:integer 0..4, target_score?:number 50..100, critic_mode?:auto|deterministic, sample_rate?:44100|48000, bit_depth?:16|24, reference_wav_path?:text<=260, reference_audio_ref_id?:text<=120, skip_compose?:boolean}`
+`{project_id:text<=64, expected_revision:integer 1..inf, request_id:text<=128, prompt?:text<=1000, style?:..., genre?:..., root?:text<=4, scale?:..., bpm?:integer 20..320, meter?:text<=16, bars?:integer 4..128, seed?:integer 0..4294967295, engine?:auto|midi_composer|synth_kit, max_iterations?:integer 0..4, target_score?:number 50..100, critic_mode?:auto|deterministic, sample_rate?:44100|48000, bit_depth?:16|24, reference_wav_path?:text<=260, reference_audio_ref_id?:text<=120, skip_compose?:boolean, preview_only?:boolean, target_lufs?:number -36..-5}`
 
 
 ### audio_read

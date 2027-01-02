@@ -336,8 +336,12 @@ def build_default_drum_pads(audio_refs: list[dict]) -> list[dict]:
 PAD_FIELDS = frozenset({
     "note", "name", "role", "audio_ref_id", "velocity_layers", "round_robin", "choke_group",
     "attack_s", "hold_s", "decay_s", "sustain", "release_s", "pitch_semitones", "filter_hz",
-    "filter_q", "drive", "pan", "gain", "start_s", "end_s", "chromatic",
+    "filter_q", "drive", "pan", "gain", "gain_db", "play_mode", "start_s", "end_s", "chromatic",
 })
+
+
+def pad_gain_from_db(gain_db: float) -> float:
+    return min(4.0, round(10.0 ** (gain_db / 20.0), 6))
 
 
 def _sample_id(value):
@@ -364,12 +368,17 @@ def validate_sampler_pad(pad: dict, note: int | None = None) -> dict:
             raise MidiToolsError(f"Pad {key} must be a string")
     if "chromatic" in pad and type(pad["chromatic"]) is not bool:
         raise MidiToolsError("chromatic must be boolean")
+    if "play_mode" in pad:
+        _choice(pad, "play_mode", None, ("one_shot", "gate"))
+    if "gain_db" in pad:
+        gain_db = _number(pad, "gain_db", None, -48, 24)
+        result.setdefault("gain", pad_gain_from_db(gain_db))
     _number(pad, "choke_group", 0, 0, 16, integer=True)
     for key, low, high in (
         ("attack_s", 0, 60), ("hold_s", 0, 3600), ("decay_s", 0, 60),
         ("sustain", 0, 1), ("release_s", 0, 60), ("pitch_semitones", -24, 24),
         ("filter_hz", 0, 96000), ("filter_q", 0.05, 24), ("drive", 0, 24),
-        ("gain", 0, 2), ("pan", -1, 1), ("start_s", 0, 86400),
+        ("gain", 0, 4), ("pan", -1, 1), ("start_s", 0, 86400),
     ):
         if key in pad:
             _number(pad, key, None, low, high)

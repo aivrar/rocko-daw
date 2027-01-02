@@ -60,6 +60,7 @@ import kernel
 import master
 import midi_io
 import midi_render
+import midi_tools
 import sample_prep as sp
 
 try:
@@ -118,12 +119,14 @@ class _Clock:
     def __init__(self, project: dict, sr: int) -> None:
         self.sr = sr
         self.bpm = int(project["bpm"])
+        self.timeline = None
         self.tempo = None
         if timemap is not None:
             try:
                 tempo = timemap.TimeMap.from_project(project)
             except ValueError as exc:
                 raise ArrangementRenderError("render.bad_field", f"Invalid tempo or meter map: {exc}") from exc
+            self.timeline = tempo
             bpms = {event["bpm"] for event in tempo.tempo_events()}
             self.bpm = tempo.bpm_at_tick(0)
             if len(bpms) > 1:
@@ -761,7 +764,7 @@ def _decode_pcm(raw: bytes, width: int, channels: int) -> tuple[Any, Any]:
 
 
 class _WavSource:
-    """Seekable PCM source. Pages use absolute output coordinates, including in reverse.
+    """Seekable WAV source. Pages use absolute output coordinates, including in reverse.
 
     A speed other than 1 transposes by varispeed, like a sampler pad.
     """
@@ -770,17 +773,11 @@ class _WavSource:
         self.path, self.sr, self.reverse = path, sr, reverse
         self.hp, self.lp = hp, lp
         try:
-            with wave.open(str(path), "rb") as wav:
-                self.rate = wav.getframerate()
-                self.channels = wav.getnchannels()
-                self.width = wav.getsampwidth()
-                self.frames = wav.getnframes()
-                if (self.channels not in (1, 2) or self.width not in (1, 2, 3, 4)
-                        or not 8000 <= self.rate <= 192000 or self.frames <= 0):
-                    raise ArrangementRenderError("sample.bad_wav", "Invalid WAV channels, width, rate or length")
-                wav.setpos(self.frames - 1)
-                if len(wav.readframes(1)) != self.channels * self.width:
-                    raise ArrangementRenderError("sample.bad_wav", "WAV PCM payload is truncated")
+            with audio_meter.open_wav(path) as wav:
+                self.rate, self.channels = wav.rate, wav.channels
+                self.width, self.frames, self.is_float = wav.width, wav.frames, wav.is_float
+                if self.channels not in (1, 2) or not 8000 <= self.rate <= 192000:
+                    raise ArrangementRenderError("sample.bad_wav", "Invalid WAV channels or rate")
         except (OSError, EOFError, wave.Error) as exc:
             raise ArrangementRenderError("sample.bad_wav", f"Failed to open WAV: {exc}") from exc
         # Input frames per output frame. A small denominator keeps the sinc phase bank small.
@@ -841,14 +838,18 @@ class _WavSource:
         raw_start, raw_end = self._raw_span(start, end)
         count = raw_end - raw_start
         try:
-            with wave.open(str(self.path), "rb") as wav:
+            with audio_meter.open_wav(self.path) as wav:
+                if (wav.channels, wav.width, wav.frames, wav.rate, wav.is_float) != (
+                        self.channels, self.width, self.frames, self.rate, self.is_float):
+                    raise wave.Error("WAV format changed during render")
                 wav.setpos(raw_start)
                 raw = wav.readframes(count)
+                if wav.is_float:
+                    left, right = audio_meter.decode_float_stereo(raw, self.width, self.channels)
+                else:
+                    left, right = _decode_pcm(raw, self.width, self.channels)
         except (OSError, EOFError, wave.Error) as exc:
             raise ArrangementRenderError("sample.bad_wav", f"Failed to read WAV: {exc}") from exc
-        if len(raw) != count * self.channels * self.width:
-            raise ArrangementRenderError("sample.bad_wav", "WAV PCM payload is truncated")
-        left, right = _decode_pcm(raw, self.width, self.channels)
         left = self._convert(left, raw_start, start, end)
         right = left if self.channels == 1 else self._convert(right, raw_start, start, end)
         if not (self.hp or self.lp):
@@ -969,6 +970,8 @@ def _mix_clip_span(
     matrix = c.get("matrix")
     c_fi = c["fade_in"]
     c_fo = c["fade_out"]
+    fi_power = c.get("fade_in_power", 1.0)
+    fo_power = c.get("fade_out_power", 1.0)
     c_gain = c["gain"]
     dst0 = ov0 - abs_f0
     dst1 = dst0 + n
@@ -989,12 +992,12 @@ def _mix_clip_span(
         if c_fi > 0:
             fi_mask = rel < c_fi
             if _np.any(fi_mask):
-                env[fi_mask] *= rel[fi_mask] / float(c_fi)
+                env[fi_mask] *= (rel[fi_mask] / float(c_fi)) ** fi_power
         if c_fo > 0:
             rem = (c_len - 1.0) - rel
             fo_mask = rem < c_fo
             if _np.any(fo_mask):
-                env[fo_mask] *= _np.maximum(0.0, rem[fo_mask] / float(c_fo))
+                env[fo_mask] *= _np.maximum(0.0, rem[fo_mask] / float(c_fo)) ** fo_power
         for start, end, incoming in c.get("crossfades", ()):
             mask = (rel >= start) & (rel < end)
             angle = (rel[mask] - start) * (math.pi / 2 / max(1, end - start - 1))
@@ -1036,9 +1039,9 @@ def _mix_clip_span(
             continue
         env = c_gain
         if c_fi > 0 and rel_f < c_fi:
-            env *= rel_f / float(c_fi)
+            env *= (rel_f / float(c_fi)) ** fi_power
         if c_fo > 0 and (c_len - 1 - rel_f) < c_fo:
-            env *= max(0.0, (c_len - 1 - rel_f) / float(c_fo))
+            env *= max(0.0, (c_len - 1 - rel_f) / float(c_fo)) ** fo_power
         for start, end, incoming in crossfades:
             if start <= rel_f < end:
                 angle = (rel_f - start) * (math.pi / 2 / max(1, end - start - 1))
@@ -1204,8 +1207,9 @@ def _compile_pads(track: dict, midi_clips: list[dict], audio_refs: dict, clock: 
             pad = pads.get(note["pitch"])
             if pad is None:
                 pan = _safe_level(record.get("pan"), -1, 1, 0.0)
+                default_gain = midi_tools.pad_gain_from_db(_safe_level(record.get("gain_db"), -48, 24, 0))
                 pad = pads[note["pitch"]] = {
-                    "gain": _safe_level(record.get("gain"), 0, 4, 1.0), "matrix": _pad_matrix(pan, True),
+                    "gain": _safe_level(record.get("gain"), 0, 4, default_gain), "matrix": _pad_matrix(pan, True),
                     "fade": max(1, round(0.005 * clock.sr)),
                 }
                 aid = record.get("audio_ref_id")
@@ -1482,7 +1486,7 @@ def _master_options(args: dict) -> dict[str, Any]:
     """Validate the settings of the master stage, in a form that a render job can store."""
     return {
         "true_peak_ceiling_dbtp": _level_arg(args, "true_peak_ceiling_dbtp", -24, 0, -1.0),
-        "target_lufs": _level_arg(args, "target_lufs", -60, -5, None),
+        "target_lufs": _level_arg(args, "target_lufs", -36, -4, None),
         "dither": _flag_arg(args, "dither", True),
         "bypass_master_limiter": _flag_arg(args, "bypass_master_limiter", False),
         "strict_midi_engine": _flag_arg(args, "strict_midi_engine", False),
@@ -1786,16 +1790,21 @@ class _Loudness:
         self.states = [[0.0] * 4, [0.0] * 4]
         self.partial = []
         self.hops = []
+        self.peak = 0.0
 
     def snapshot(self) -> dict:
-        return {"states": self.states, "partial": list(map(float, self.partial)), "hops": self.hops}
+        return {"states": self.states, "partial": list(map(float, self.partial)), "hops": self.hops,
+                "peak": self.peak}
 
     def restore(self, state: dict) -> None:
         self.states, self.partial, self.hops = state["states"], state["partial"], state["hops"]
+        self.peak = state.get("peak", 0.0)
 
     def add(self, left: Any, right: Any) -> None:
         energy = None
         for ch, samples in enumerate((left, right)):
+            peak = float(abs(samples).max()) if _np is not None else max(map(abs, samples))
+            self.peak = max(self.peak, peak)
             weighted = self._weight(samples, self.states[ch])
             if _np is not None:
                 square = weighted * weighted
@@ -1839,6 +1848,56 @@ class _Loudness:
         gate = sum(audible) / len(audible) * 0.1
         gated = [b for b in audible if b > gate]
         return -0.691 + 10 * math.log10(sum(gated) / len(gated))
+
+
+class _OutputMeter(_Loudness):
+    """Measure the exact PCM sent to WAV or FLAC, including rounding and dither."""
+
+    def __init__(self, sr: int) -> None:
+        super().__init__(sr)
+        self.history = [[], []]
+
+    def snapshot(self) -> dict:
+        return dict(super().snapshot(), history=self.history)
+
+    def restore(self, state: dict) -> None:
+        super().restore(state)
+        self.history = state["history"]
+
+    def add_pcm(self, raw: bytes, width: int, final: bool) -> None:
+        if not raw:
+            return
+        if width == 4:
+            channels = audio_meter.decode_float_stereo(raw, width, 2)
+        else:
+            channels = _decode_pcm(raw, width, 2)
+        if _np is not None:
+            channels = tuple(_np.asarray(x, dtype=_np.float64) for x in channels)
+        self.add(*channels)
+        # Match audio_meter's 4x interpolation, holding only the file edges.
+        # Carry the last 15 samples through chunk boundaries and checkpoints.
+        for ch, samples in enumerate(channels):
+            before = self.history[ch] or [samples[0]] * 7
+            after = [samples[-1]] * 7 if final else []
+            buf = _join(before, samples, after)
+            self.history[ch] = _stored(buf[-15:])
+            if len(buf) < 16:
+                continue
+            if _np is not None:
+                for taps in audio_meter._PHASES:
+                    self.peak = max(self.peak, float(abs(_np.convolve(buf, taps[::-1], "valid")).max()))
+            else:
+                for i in range(len(buf) - 15):
+                    span = buf[i:i + 16]
+                    for taps in audio_meter._PHASES:
+                        self.peak = max(self.peak, abs(math.sumprod(span, taps)))
+
+    def result(self) -> dict:
+        level = self.integrated()
+        return {
+            "final_integrated_lufs": round(level, 2) if level is not None else -70.0,
+            "final_true_peak_dbtp": round(20 * math.log10(max(audio_meter.SILENCE_LINEAR, self.peak)), 2),
+        }
 
 
 @lru_cache(maxsize=2)
@@ -2230,8 +2289,8 @@ def render_arrangement(
     Supports both single-shot rendering (default) and bounded-time resumable multi-step
     jobs (`max_wall_seconds` + `job_id` + `cancel`) with exact DSP state checkpoints.
 
-    Master options in args: `true_peak_ceiling_dbtp` (-1.0), `target_lufs` (off, needs a second
-    pass), `dither` (on, 16-bit only) and `bypass_master_limiter`. `bit_depth` 32 writes a float
+    Master options in args: `true_peak_ceiling_dbtp` (-1.0), `target_lufs` (off, needs one to
+    three measurement passes), `dither` (on, 16-bit only) and `bypass_master_limiter`. `bit_depth` 32 writes a float
     WAV. `strict_midi_engine` refuses to replace FluidSynth with the built-in oscillators.
     """
     renders_dir = _prepare_renders_dir(app_dir)
@@ -2275,12 +2334,26 @@ def render_track(app_dir: Path, project: dict, track_id: str, args: dict, *, pre
                    through_buses=through_buses)
 
 
+_SAMPLER_CONTROLS = frozenset({
+    "velocity_layers", "round_robin", "chromatic", "filter_hz", "filter_q", "drive", "play_mode",
+    "attack_s", "hold_s", "decay_s", "sustain", "release_s", "start_s", "end_s",
+})
+
+
 def _named_engine(track: dict) -> str | None:
-    """The instrument engine that a track asks for. Without one it keeps its General MIDI voice."""
+    """Use the instrument host for advanced sampler pads, even on unassigned racks."""
     instrument = track.get("instrument")
     if isinstance(instrument, dict):
         instrument = instrument.get("engine")
-    return instrument if isinstance(instrument, str) and instrument else None
+    if isinstance(instrument, str) and instrument:
+        return instrument
+    if track.get("kind") == "sampler":
+        pads = track.get("drum_pads", track.get("pads", []))
+        if isinstance(pads, dict):
+            pads = pads.values()
+        if any(not _SAMPLER_CONTROLS.isdisjoint(p) for p in pads):
+            return "sampler"
+    return None
 
 
 def _named_instrument_wav(app_dir: Path, project: dict, track: dict, sr: int, strict: bool) -> Path | None:
@@ -2308,6 +2381,8 @@ def _instrument_wav(app_dir: Path, project: dict, track: dict, clips: list[dict]
     path, problem = None, "FluidSynth or its SoundFont is not installed"
     engine, midi = _named_engine(track), track.get("kind", "midi") == "midi"
     if engine:
+        if engine == "sampler" and not track.get("instrument"):
+            isolated["tracks"][0]["instrument"] = {"engine": engine}
         path = _named_instrument_wav(app_dir, isolated, isolated["tracks"][0], sr, strict)
         if path is None and notes:
             warnings.append({"track_id": str(track["id"]), "type": engine, "code": "engine.fallback",
@@ -2420,13 +2495,14 @@ def _render(app_dir: Path, project: dict, args: dict, jobs_dir: Path, jid: str |
     active_clips_by_id: dict[str, dict[str, Any]] = {}
     audio_clips_by_track: dict[str, list[dict[str, Any]]] = {}
     notes_by_clip: dict[str, list[dict[str, Any]]] = {}
+    note_ends: dict[str, int] = {}
     max_tick = 0
 
     for c in clips:
         if not isinstance(c, dict) or not c.get("id"):
             continue
         tid = str(c.get("track_id") or "")
-        if tid not in active_track_ids or tid in frozen or c.get("muted"):
+        if tid not in active_track_ids or tid in frozen or c.get("mute") or c.get("muted"):
             continue
         cid = str(c["id"])
         active_clips_by_id[cid] = c
@@ -2439,7 +2515,7 @@ def _render(app_dir: Path, project: dict, args: dict, jobs_dir: Path, jid: str |
             audio_clips_by_track.setdefault(tid, []).append(c)
 
     for n in notes:
-        if not isinstance(n, dict):
+        if not isinstance(n, dict) or n.get("mute") or n.get("muted"):
             continue
         cid = str(n.get("clip_id") or "")
         clip = active_clips_by_id.get(cid)
@@ -2447,6 +2523,10 @@ def _render(app_dir: Path, project: dict, args: dict, jobs_dir: Path, jid: str |
             continue
         rel_start = max(0, int(n.get("start_tick") or 0))
         n_len = max(1, int(n.get("length_ticks") or 120))
+        # Skips must not shorten an inferred clip or change the spacing of loop repeats.
+        note_ends[cid] = max(note_ends.get(cid, 0), rel_start + n_len)
+        if not midi_io.note_triggers(n):
+            continue
         midi = max(0, min(127, int(n.get("pitch", 60))))
         velocity = max(0.0, min(1.0, float(n.get("velocity", 90)) / 127.0))
         freq = 440.0 * (2.0 ** ((midi - 69) / 12.0))
@@ -2460,29 +2540,30 @@ def _render(app_dir: Path, project: dict, args: dict, jobs_dir: Path, jid: str |
         })
 
     midi_clips_by_track: dict[str, list[dict[str, Any]]] = {}
-    for cid, c_notes in notes_by_clip.items():
+    for cid, max_note_end in note_ends.items():
         clip = active_clips_by_id[cid]
         tid = str(clip["track_id"])
         c_start = max(0, int(clip.get("start_tick") or 0))
         c_len = int(clip.get("length_ticks") or 0)
-        max_note_end = max((n["start_tick"] + n["length_ticks"] for n in c_notes), default=0)
         offset = max(0, int(clip.get("offset_ticks") or 0))
         c_end = c_start + (c_len if c_len > 0 else max(0, max_note_end - offset))
         if c_end > max_tick:
             max_tick = c_end
+        if cid not in notes_by_clip:
+            continue
         loop_on = bool(clip.get("loop_enabled", False))
         raw_loop = clip.get("loop_length_ticks")
         if raw_loop and int(raw_loop) > 0:
             loop_ticks = int(raw_loop)
         else:
-            loop_ticks = max(PPQ * 4, int(math.ceil(max_note_end / float(PPQ * 4))) * (PPQ * 4)) if max_note_end > 0 else PPQ * 4
+            loop_ticks = midi_io.inferred_loop_ticks(c_start, max_note_end, clock.timeline)
         midi_clips_by_track.setdefault(tid, []).append({
             "start_tick": c_start,
             "end_tick": c_end,
             "offset_ticks": offset,
             "loop_enabled": loop_on,
             "loop_ticks": loop_ticks,
-            "notes": c_notes,
+            "notes": notes_by_clip[cid],
         })
 
     for tid, track in frozen.items():
@@ -2681,6 +2762,8 @@ def _render(app_dir: Path, project: dict, args: dict, jobs_dir: Path, jid: str |
                 "offset_f": offset_f,
                 "fade_in": fade_in_f,
                 "fade_out": fade_out_f,
+                "fade_in_power": 2.0 ** (-2.0 * _safe_level(c.get("fade_in_curve"), -1, 1, 0)),
+                "fade_out_power": 2.0 ** (-2.0 * _safe_level(c.get("fade_out_curve"), -1, 1, 0)),
                 "gain": gain_lin * _safe_level(audio_refs[aid].get("playback_gain"), 0, 1e6, 1),
                 "window": window,
                 "buf_len": buf_len,
@@ -2897,14 +2980,18 @@ def _render(app_dir: Path, project: dict, args: dict, jobs_dir: Path, jid: str |
 
         return mix
 
-    limiter = None
-    if capture is None and not options["bypass_master_limiter"]:
-        limiter = _TruePeakLimiter(sr, options["true_peak_ceiling_dbtp"], start_frame_abs - preroll_start_abs,
-                                   end_frame_abs - preroll_start_abs)
-    stage = _MasterStage(sr, depth, stage_gain, start_frame_abs, limiter, options["dither"])
-    # A loudness target first needs a whole pass that only measures.
-    two_pass = capture is None and options["target_lufs"] is not None
-    loudness = _Loudness(sr) if two_pass else None
+    def _new_limiter() -> _TruePeakLimiter | None:
+        if capture is not None or options["bypass_master_limiter"]:
+            return None
+        return _TruePeakLimiter(sr, options["true_peak_ceiling_dbtp"], start_frame_abs - preroll_start_abs,
+                                end_frame_abs - preroll_start_abs)
+
+    stage = _MasterStage(sr, depth, stage_gain, start_frame_abs, _new_limiter(), options["dither"])
+    target_lufs = options["target_lufs"] if capture is None else None
+    loudness = _Loudness(sr) if target_lufs is not None else None
+    output_meter = _OutputMeter(sr) if capture is None else None
+    limit_pass = 0
+    refinement_db = 0.0
     rendered = 0
     chunks_written = 0
 
@@ -2915,32 +3002,59 @@ def _render(app_dir: Path, project: dict, args: dict, jobs_dir: Path, jid: str |
         while position < start_frame_abs:
             step = min(chunk_frames_cap, start_frame_abs - position)
             left, right = _process_chunk(position, step)
-            if loudness is None:
+            if loudness is None or limit_pass:
                 stage.preroll(left, right)
             position += step
 
     def _advance() -> bytes:
         """Render the next chunk of the current pass and return its finished PCM."""
-        nonlocal rendered, chunks_written, loudness
+        nonlocal rendered, chunks_written, loudness, limit_pass, refinement_db
         cf = min(chunk_frames_cap, total_frames - rendered)
         left, right = _process_chunk(start_frame_abs + rendered, cf)
         rendered += cf
         if loudness is None:
             chunks_written += 1
-            return stage.process(left, right, rendered == total_frames)
-        loudness.add(left * stage_gain if _np is not None else [x * stage_gain for x in left],
-                     right * stage_gain if _np is not None else [x * stage_gain for x in right])
+            pcm = stage.process(left, right, rendered == total_frames)
+            if output_meter is not None:
+                output_meter.add_pcm(pcm, width, rendered == total_frames)
+            return pcm
+        left, right = stage._scaled(left, right)
+        if limit_pass:
+            left, right = stage.limiter.process(left, right, final=rendered == total_frames)
+        if len(left):
+            loudness.add(left, right)
         if rendered == total_frames:
             measured = loudness.integrated()
-            if measured is not None:
-                stage.gain *= 10.0 ** ((options["target_lufs"] - measured) / 20.0)
-            loudness = None
+            if limit_pass:
+                # Recheck substantial losses once. Apply both corrections *before*
+                # fresh limiting, with a shared 6 dB budget for unreachable targets.
+                error = target_lufs - measured if measured is not None else 0.0
+                next_db = max(-6.0, min(6.0, refinement_db + error))
+                if abs(error) > 0.75 and next_db != refinement_db:
+                    stage.gain *= 10.0 ** ((next_db - refinement_db) / 20.0)
+                    refinement_db = next_db
+                    limit_pass = 2 if limit_pass == 1 and abs(next_db) < 6 else 0
+                else:
+                    limit_pass = 0
+                stage.limiter = _new_limiter()
+            elif measured is not None:
+                gain = 10.0 ** ((target_lufs - measured) / 20.0)
+                stage.gain *= gain
+                # A slice can inherit reduction from pre-roll outside its measured window.
+                if stage.limiter is not None and (
+                        start_frame_abs > 0 or loudness.peak * gain * _TP_MAX_RISE > stage.limiter.ceiling):
+                    limit_pass = 1
+            loudness = _Loudness(sr) if limit_pass else None
             rendered = 0
             _rewind()
         return b""
 
     def _finished(sha256_hex: str, total_bytes: int) -> dict[str, Any]:
         rms = math.sqrt(stage.energy / float(max(1, total_frames * 2)))
+        levels = output_meter.result() if output_meter is not None else {}
+        if target_lufs is not None and abs(levels["final_integrated_lufs"] - target_lufs) > 0.75:
+            warnings.append({"code": "render.lufs_target_missed",
+                             "message": f"Measured {levels['final_integrated_lufs']} LUFS at a target of {target_lufs:g} LUFS."})
         return {
             "project_id": pid,
             "revision": rev,
@@ -2967,9 +3081,10 @@ def _render(app_dir: Path, project: dict, args: dict, jobs_dir: Path, jid: str |
             "rms_dbfs": round(20.0 * math.log10(max(1e-7, rms)), 2),
             "clipped_samples": stage.clipped,
             "pre_limiter_overload_samples": stage.overloads,
+            **levels,
             **({"pre_fader_peak": stage.input_peak} if capture is not None else {}),
             **({"lufs_gain_db": round(20.0 * math.log10(stage.gain / stage_gain), 2) if stage.gain else 0.0}
-               if two_pass else {}),
+               if target_lufs is not None else {}),
             **({"warnings": warnings[:24]} if warnings else {}),
             "backend_accel": _backend_accel_label(),
             "dsp_kernel": kernel.status()["backend"],
@@ -2997,6 +3112,9 @@ def _render(app_dir: Path, project: dict, args: dict, jobs_dir: Path, jid: str |
             master_state = _read_dsp_checkpoint(prev_state_path, dsp_states, rendered)
             try:
                 stage.restore(master_state["stage"])
+                limit_pass = master_state["limit_pass"]
+                refinement_db = master_state["refinement_db"]
+                output_meter.restore(master_state["output_meter"])
                 for line, saved in zip(edge_delays.values(), master_state["delays"], strict=True):
                     line.restore(saved)
                 if master_state["loudness"] is None:
@@ -3026,10 +3144,12 @@ def _render(app_dir: Path, project: dict, args: dict, jobs_dir: Path, jid: str |
         if rendered < total_frames:
             # Write immutable generation-stamped DSP state file BEFORE publishing meta.json!
             # Interruption before meta.json replace leaves previous (meta, state_file) pair 100% intact!
-            new_state_name = f"{jid}.state-{'measure-' if loudness else ''}{rendered}.bin"
+            phase = f"limit-{limit_pass}-" if limit_pass else "measure-" if loudness else ""
+            new_state_name = f"{jid}.state-{phase}{rendered}.bin"
             new_state_path = jobs_dir / new_state_name
             _write_dsp_checkpoint(new_state_path, dsp_states, ordered_tids, rendered, {
                 "stage": stage.snapshot(), "loudness": loudness and loudness.snapshot(),
+                "limit_pass": limit_pass, "refinement_db": refinement_db, "output_meter": output_meter.snapshot(),
                 "delays": [line.snapshot() for line in edge_delays.values()],
             })
             saved_meta = {
@@ -3061,8 +3181,10 @@ def _render(app_dir: Path, project: dict, args: dict, jobs_dir: Path, jid: str |
                 if stale.name != new_state_name:
                     stale.unlink(missing_ok=True)
             done = rendered / float(total_frames)
-            if two_pass:
-                done = (done + (loudness is None)) / 2
+            if target_lufs is not None:
+                passes = 4 if stage.limiter else 2
+                completed = passes - 1 if loudness is None else limit_pass
+                done = (completed + done) / passes
             return {
                 "project_id": pid,
                 "revision": rev,

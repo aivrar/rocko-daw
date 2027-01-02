@@ -8,7 +8,6 @@ Manages three opt-in audio backends strictly off the C: drive under data/runtime
 from __future__ import annotations
 
 import base64
-from collections import Counter
 from contextlib import contextmanager
 from datetime import datetime, timezone
 try:
@@ -1992,14 +1991,51 @@ def _best_cuda_device() -> str | None:
     return str(-max(gpus)[2]) if proc.returncode == 0 and gpus else None
 
 
-def _select_cuda_device(env: dict[str, str]) -> None:
-    if "CUDA_VISIBLE_DEVICES" in env:
-        return
+def _assign_local_gpu_roles() -> dict:
+    import worker
+
+    if (
+        getattr(worker.assign_gpu_roles, "__module__", "") != "worker"
+        or getattr(worker.discover_gpus, "__module__", "") != "worker"
+    ):
+        return worker.assign_gpu_roles()
+    if not shutil.which("nvidia-smi"):
+        return worker.assign_gpu_roles([])
+    return worker.assign_gpu_roles()
+
+
+def _select_cuda_device(
+    env: dict[str, str],
+    *,
+    role: str = "primary_24g",
+    devices: dict | None = None,
+    resolve_lease_key: bool = True,
+) -> dict:
+    """Pin CUDA_VISIBLE_DEVICES by GPU UUID via worker.assign_gpu_roles() (preserving explicit overrides)."""
+    explicit = env.get("CUDA_VISIBLE_DEVICES")
+    if explicit:
+        if devices is not None:
+            return devices
+        first_tok = explicit.split(",", 1)[0].strip()
+        resolved: str | None = first_tok or None
+        if resolve_lease_key and first_tok.isdecimal():
+            import worker
+
+            dev_info = _assign_local_gpu_roles()
+            resolved = worker.canonical_device_uuid(explicit, gpus=dev_info.get("gpus"))
+        safe_key = resolved if (resolved and re.fullmatch(r"[a-zA-Z0-9_-]+", resolved)) else None
+        return {"roles": {role: safe_key}, "cuda_env": {role: {"CUDA_VISIBLE_DEVICES": explicit}}}
+    dev_info = _assign_local_gpu_roles() if devices is None else devices
+    role_uuid = (dev_info.get("roles") or {}).get(role)
+    if role_uuid:
+        env.update(dev_info["cuda_env"][role])
+        return dev_info
     device = _best_cuda_device()
     env["CUDA_VISIBLE_DEVICES"] = device or "0"
     if device is not None:
         # nvidia-smi numbers GPUs by PCI bus. CUDA's own default order is fastest first.
         env["CUDA_DEVICE_ORDER"] = "PCI_BUS_ID"
+    return dev_info
 
 
 def _selected_ml_environments(app: Path, shared: Path):
@@ -2021,7 +2057,7 @@ def _vocal_worker_env(app: Path):
         env[key] = str(tmp)
     env.update(PYTHONDONTWRITEBYTECODE="1", PYTHONUTF8="1", TRANSFORMERS_CACHE=env["HF_HUB_CACHE"],
                HF_HUB_OFFLINE="1", TRANSFORMERS_OFFLINE="1")
-    _select_cuda_device(env)
+    _select_cuda_device(env, resolve_lease_key=False)
     return env, tmp
 
 
@@ -2032,13 +2068,28 @@ try:
     import faster_whisper
 except ImportError:
     import whisper
-    result = whisper.load_model(model, download_root=cache).transcribe(audio, language=language, verbose=None)
+    loaded = whisper.load_model(model, download_root=cache)
+    try:
+        result = loaded.transcribe(audio, language=language, verbose=None, word_timestamps=True)
+    except TypeError:
+        result = loaded.transcribe(audio, language=language, verbose=None)
     result['engine'] = 'whisper'
 else:
     recognizer = faster_whisper.WhisperModel(model, local_files_only=True)
-    segments, _ = recognizer.transcribe(audio, language=language)
-    result = {'engine': 'faster-whisper', 'segments': [
-        {'start': s.start, 'end': s.end, 'text': s.text} for s in segments]}
+    try:
+        segments, _ = recognizer.transcribe(audio, language=language, word_timestamps=True)
+    except TypeError:
+        segments, _ = recognizer.transcribe(audio, language=language)
+    seg_rows = []
+    for s in segments:
+        row = {'start': s.start, 'end': s.end, 'text': s.text}
+        if getattr(s, 'words', None):
+            row['words'] = [
+                {'word': str(w.word), 'start': float(w.start), 'end': float(w.end)}
+                for w in s.words if getattr(w, 'word', None) is not None
+            ]
+        seg_rows.append(row)
+    result = {'engine': 'faster-whisper', 'segments': seg_rows}
 print(json.dumps(result, ensure_ascii=True))
 """
 
@@ -2078,9 +2129,104 @@ def _whisper_model(app, env):
     return "base", cache
 
 
+def _extract_whisper_words(raw_segments: list[dict], parsed_segments: list[dict]) -> list[tuple[str, str, float, float]]:
+    """Return ordered (norm_word, raw_word, start_s, end_s) tuples from Whisper segments/words."""
+    timed: list[tuple[str, str, float, float]] = []
+    for raw_item, seg in zip(raw_segments, parsed_segments):
+        seg_start = float(seg["start_s"])
+        seg_end = float(seg["end_s"])
+        raw_words = raw_item.get("words") if isinstance(raw_item, dict) else None
+        used_explicit = False
+        if isinstance(raw_words, list) and raw_words:
+            for entry in raw_words:
+                if not isinstance(entry, dict):
+                    continue
+                token_text = str(entry.get("word", entry.get("text", "")) or "")
+                toks = re.findall(r"[^\W_]+", token_text)
+                if not toks:
+                    continue
+                ws = entry.get("start", entry.get("start_s", seg_start))
+                we = entry.get("end", entry.get("end_s", seg_end))
+                try:
+                    w_start = float(ws)
+                    w_end = float(we)
+                except (TypeError, ValueError):
+                    w_start, w_end = seg_start, seg_end
+                if not (0.0 <= w_start <= w_end < math.inf):
+                    w_start, w_end = seg_start, seg_end
+                span = max(0.0, w_end - w_start)
+                k = len(toks)
+                for idx, tok in enumerate(toks):
+                    ts = w_start + span * (idx / k)
+                    te = w_start + span * ((idx + 1) / k)
+                    timed.append((tok.casefold(), tok, ts, te))
+                used_explicit = True
+        if not used_explicit:
+            toks = re.findall(r"[^\W_]+", seg["text"])
+            if not toks:
+                continue
+            weights = [max(1, len(t)) for t in toks]
+            total_w = float(sum(weights))
+            span = max(0.0, seg_end - seg_start)
+            acc = 0.0
+            for tok, wt in zip(toks, weights):
+                ts = seg_start + span * (acc / total_w)
+                acc += wt
+                te = seg_start + span * (acc / total_w)
+                timed.append((tok.casefold(), tok, ts, te))
+    return timed
+
+
+def _monotone_lcs_align(
+    lyric_words: list[tuple[int, str, str]],
+    whisper_words: list[tuple[str, str, float, float]],
+) -> dict[int, int]:
+    """Deterministic monotone LCS word-to-word alignment mapping lyric_idx -> whisper_idx."""
+    m, n = len(lyric_words), len(whisper_words)
+    if m == 0 or n == 0:
+        return {}
+    if m * n <= 2_000_000:
+        dp = [[0] * (n + 1) for _ in range(m + 1)]
+        for i in range(m - 1, -1, -1):
+            lw = lyric_words[i][2]
+            row_i = dp[i]
+            row_next = dp[i + 1]
+            for j in range(n - 1, -1, -1):
+                if lw == whisper_words[j][0]:
+                    row_i[j] = 1 + row_next[j + 1]
+                else:
+                    a = row_next[j]
+                    b = row_i[j + 1]
+                    row_i[j] = a if a >= b else b
+        mapping: dict[int, int] = {}
+        i = j = 0
+        while i < m and j < n:
+            if lyric_words[i][2] == whisper_words[j][0] and dp[i][j] == 1 + dp[i + 1][j + 1]:
+                mapping[i] = j
+                i += 1
+                j += 1
+            elif dp[i + 1][j] >= dp[i][j + 1]:
+                i += 1
+            else:
+                j += 1
+        return mapping
+
+    # Bounded greedy monotone fallback for extraordinarily long texts.
+    mapping = {}
+    j = 0
+    for i, (_, _, lw) in enumerate(lyric_words):
+        for k in range(j, min(n, j + 128)):
+            if whisper_words[k][0] == lw:
+                mapping[i] = k
+                j = k + 1
+                break
+    return mapping
+
+
 def _alignment_result(data: dict, engine: str, lyrics: str) -> dict:
+    raw_segments = list(data.get("segments", []))
     segments = []
-    for item in data.get("segments", []):
+    for item in raw_segments:
         start = float(item.get("start", item.get("start_s")))
         end = float(item.get("end", item.get("end_s")))
         if not 0 <= start <= end < math.inf:
@@ -2090,21 +2236,103 @@ def _alignment_result(data: dict, engine: str, lyrics: str) -> dict:
     if not text and not segments and "text" not in data and "segments" not in data:
         raise ValueError("Missing Whisper transcript")
 
-    def words(line):
-        return Counter(re.findall(r"[^\W_]+", re.sub(r"\[[^\]]*\]", "", line.casefold())))
+    whisper_words = _extract_whisper_words(raw_segments, segments)
+    if not whisper_words and text:
+        toks = re.findall(r"[^\W_]+", text)
+        whisper_words = [(t.casefold(), t, 0.0, 0.0) for t in toks]
 
-    expected, actual = words(lyrics), words(text)
-    # Multiset recall gives repeated words credit only as often as they were sung.
-    coverage = (expected & actual).total() / expected.total() if expected else float(bool(actual))
-    return {"available": True, "engine": data.get("engine") or engine, "text": text,
-            "segments": segments, "word_coverage": coverage, "details": "Local Whisper transcription"}
+    parsed_lines: list[tuple[int, str, list[tuple[str, str]]]] = []
+    lyric_words: list[tuple[int, str, str]] = []
+    for raw_line in str(lyrics or "").splitlines():
+        cleaned = re.sub(r"\[[^\]]*\]", "", raw_line).strip()
+        toks = re.findall(r"[^\W_]+", cleaned)
+        if not toks:
+            continue
+        line_idx = len(parsed_lines)
+        word_pairs = [(tok, tok.casefold()) for tok in toks]
+        parsed_lines.append((line_idx, cleaned, word_pairs))
+        for raw_tok, norm_tok in word_pairs:
+            lyric_words.append((line_idx, raw_tok, norm_tok))
+
+    mapping = _monotone_lcs_align(lyric_words, whisper_words)
+    aligned_words: list[dict] = []
+    line_stats: dict[int, dict] = {
+        idx: {"text": ltext, "matched": 0, "total": len(wpairs), "start_s": None, "end_s": None}
+        for idx, ltext, wpairs in parsed_lines
+    }
+    for i, (line_idx, raw_tok, _norm_tok) in enumerate(lyric_words):
+        j = mapping.get(i)
+        if j is not None:
+            _, _, ws, we = whisper_words[j]
+            ws_r, we_r = round(ws, 4), round(we, 4)
+            aligned_words.append({
+                "word": raw_tok,
+                "line_index": line_idx,
+                "matched": True,
+                "start_s": ws_r,
+                "end_s": we_r,
+            })
+            st = line_stats[line_idx]
+            st["matched"] += 1
+            st["start_s"] = ws_r if st["start_s"] is None else min(st["start_s"], ws_r)
+            st["end_s"] = we_r if st["end_s"] is None else max(st["end_s"], we_r)
+        else:
+            aligned_words.append({
+                "word": raw_tok,
+                "line_index": line_idx,
+                "matched": False,
+                "start_s": None,
+                "end_s": None,
+            })
+
+    aligned_lines = [
+        {
+            "line_index": idx,
+            "text": st["text"],
+            "matched": st["matched"] > 0,
+            "matched_words": st["matched"],
+            "total_words": st["total"],
+            "coverage": round(st["matched"] / max(1, st["total"]), 4),
+            "start_s": st["start_s"],
+            "end_s": st["end_s"],
+        }
+        for idx, st in sorted(line_stats.items())
+    ]
+
+    if lyric_words:
+        coverage = len(mapping) / len(lyric_words)
+    else:
+        coverage = float(bool(whisper_words))
+
+    return {
+        "available": True,
+        "engine": data.get("engine") or engine,
+        "text": text,
+        "segments": segments,
+        "word_coverage": coverage,
+        "coverage": coverage,
+        "aligned_words": aligned_words,
+        "aligned_lines": aligned_lines,
+        "alignment_method": "whisper_monotone_lcs",
+        "details": "Local Whisper transcription with monotone LCS lyric alignment",
+    }
 
 
 def align_vocals_lyrics(app_dir: Path, wav_path: Path, lyrics: str = "", *,
                         language: str = "en", timeout_seconds: int = 120) -> dict:
-    """Return timed vocal phrases and lyric word recall without loading ML in the DAW."""
-    unavailable = {"available": False, "engine": "", "text": "", "segments": [], "word_coverage": 0.0,
-                   "details": "No local Whisper CLI or Python Whisper environment found off C:."}
+    """Return timed vocal phrases and monotone LCS lyric alignment without loading ML in the DAW."""
+    unavailable = {
+        "available": False,
+        "engine": "",
+        "text": "",
+        "segments": [],
+        "word_coverage": 0.0,
+        "coverage": 0.0,
+        "aligned_words": [],
+        "aligned_lines": [],
+        "alignment_method": "whisper_monotone_lcs",
+        "details": "No local Whisper CLI or Python Whisper environment found off C:.",
+    }
     try:
         assert_off_c_drive(app_dir, "app_dir")
         assert_off_c_drive(wav_path, "vocal WAV")
@@ -2359,8 +2587,9 @@ def ace_flash_render(con: sqlite3.Connection, project: dict, args: dict, app_dir
                 if remaining <= 0:
                     raise BackendError("ace_step.timeout", f"acemusic timed out after {timeout_s}s")
                 cmd = [cli_bin, "run", "--model", model, "-o", str(staging), *edit_args]
+                cli_devices = None
                 if base_task:
-                    _select_cuda_device(env)
+                    cli_devices = _select_cuda_device(env, role="primary_24g")
                 if lyrics:
                     lyrics_tmp = tmp_dir / f"ace-lyrics-{os.getpid()}-{time.time_ns()}.txt"
                     lyrics_tmp.write_text(lyrics, encoding="utf-8")
@@ -2369,29 +2598,42 @@ def ace_flash_render(con: sqlite3.Connection, project: dict, args: dict, app_dir
                 if seed is not None:
                     flags["--seed"] = seed
                 # Older CLI builds reject some of these switches. Retry only explicit option errors.
-                while True:
-                    remaining = deadline - time.monotonic()
-                    if remaining <= 0:
-                        raise BackendError("ace_step.timeout", f"acemusic timed out after {timeout_s}s")
-                    switches = [item for key, value in flags.items() for item in (key, str(value))]
-                    try:
-                        proc = subprocess.run(
-                            [*cmd, *switches, "--", cli_prompt],
-                            env=env,
-                            capture_output=True,
-                            text=True,
-                            timeout=remaining,
-                            check=False,
-                        )
-                    except subprocess.TimeoutExpired:
-                        raise BackendError("ace_step.timeout", f"acemusic timed out after {timeout_s}s") from None
-                    if proc.returncode == 0 or staging.exists():
-                        break
-                    error = (proc.stderr or proc.stdout or "").lower()
-                    rejected = next((k for k in flags if k in error), None)
-                    if not rejected or not re.search(r"unknown|unrecognized|no such option|unexpected argument", error):
-                        break
-                    del flags[rejected]
+                if base_task:
+                    import worker
+                    lease_ctx = worker.gpu_lease(
+                        app_root,
+                        "primary_24g",
+                        owner="ace_step",
+                        timeout_s=max(1.0, remaining),
+                        device_uuid=(cli_devices or {}).get("roles", {}).get("primary_24g"),
+                    )
+                else:
+                    from contextlib import nullcontext
+                    lease_ctx = nullcontext()
+                with lease_ctx:
+                    while True:
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0:
+                            raise BackendError("ace_step.timeout", f"acemusic timed out after {timeout_s}s")
+                        switches = [item for key, value in flags.items() for item in (key, str(value))]
+                        try:
+                            proc = subprocess.run(
+                                [*cmd, *switches, "--", cli_prompt],
+                                env=env,
+                                capture_output=True,
+                                text=True,
+                                timeout=remaining,
+                                check=False,
+                            )
+                        except subprocess.TimeoutExpired:
+                            raise BackendError("ace_step.timeout", f"acemusic timed out after {timeout_s}s") from None
+                        if proc.returncode == 0 or staging.exists():
+                            break
+                        error = (proc.stderr or proc.stdout or "").lower()
+                        rejected = next((k for k in flags if k in error), None)
+                        if not rejected or not re.search(r"unknown|unrecognized|no such option|unexpected argument", error):
+                            break
+                        del flags[rejected]
                 if proc.returncode != 0 or not staging.is_file():
                     msg = (proc.stderr or proc.stdout).strip()[:240]
                     raise BackendError(
@@ -2415,21 +2657,33 @@ def ace_flash_render(con: sqlite3.Connection, project: dict, args: dict, app_dir
                 if source_audio is not None:
                     request["src_audio_path"] = str(source_audio)
                 try:
+                    import worker
+
                     runner_py.write_text(_OMNI_RUNNER, encoding="utf-8")
                     req_json.write_text(json.dumps(request), encoding="utf-8")
                     gpu_env = dict(env)
-                    _select_cuda_device(gpu_env)
+                    gpu_devices = _select_cuda_device(gpu_env, role="primary_24g")
                     remaining = deadline - time.monotonic()
                     if remaining <= 0:
                         raise BackendError("ace_step.timeout", "ACE-Step render deadline reached")
-                    proc = subprocess.run(
-                        [omni_py, str(runner_py), omni_srv_dir, str(req_json), str(staging)],
-                        env=gpu_env,
-                        capture_output=True,
-                        text=True,
-                        timeout=remaining,
-                        check=False,
-                    )
+                    with worker.gpu_lease(
+                        app_root,
+                        "primary_24g",
+                        owner="ace_step",
+                        timeout_s=max(1.0, remaining),
+                        device_uuid=(gpu_devices.get("roles") or {}).get("primary_24g"),
+                    ):
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0:
+                            raise BackendError("ace_step.timeout", "ACE-Step render deadline reached")
+                        proc = subprocess.run(
+                            [omni_py, str(runner_py), omni_srv_dir, str(req_json), str(staging)],
+                            env=gpu_env,
+                            capture_output=True,
+                            text=True,
+                            timeout=remaining,
+                            check=False,
+                        )
                 except subprocess.TimeoutExpired:
                     raise BackendError("ace_step.timeout", f"ACE-Step local GPU render timed out after {timeout_s}s") from None
                 finally:

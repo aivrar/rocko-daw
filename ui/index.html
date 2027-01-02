@@ -189,8 +189,8 @@
       <div class="sub-toolbar-group">
         <button id="btn-arrangement" class="tool-btn studio-tools-btn" type="button" title="Sample Bank, 20 Special Sounds, Arrangement &amp; Streaming Mixdown">Loops &amp; Mix</button>
         <button id="btn-fx" class="tool-btn" type="button">FX Rack</button>
-        <button id="btn-sfx" class="tool-btn" type="button">Game SFX</button>
-        <button id="btn-studio-tools" class="tool-btn" type="button">Chords &amp; Meter</button>
+        <button id="btn-sfx" class="tool-btn" type="button">SFX</button>
+        <button id="btn-studio-tools" class="tool-btn" type="button">Studio Tools</button>
         <button id="btn-engines" class="tool-btn engines-btn" type="button" title="ACE-Step 1.5, Overtone 48 kHz, FluidSynth, GroovaMusic">
           <span id="engines-led" class="engine-led" aria-hidden="true"></span>
           <span>AI Engines</span>
@@ -244,7 +244,7 @@
           <div class="pt-ruler-legends">
             <div class="pt-rl-row pt-rl-bars"><span>Bars|Beats</span><span class="pt-rl-hint">Drag to scrub · Shift+drag loop</span></div>
             <div class="pt-rl-row pt-rl-time"><span>Time (h·m·s)</span><span class="pt-rl-hint">Hold Shift during scrub to snap</span></div>
-            <div class="pt-rl-row pt-rl-tempo"><span>Tempo</span><span class="pt-rl-hint">4/4</span></div>
+            <div class="pt-rl-row pt-rl-tempo"><span>Tempo</span><span class="pt-rl-hint" id="timeline-meter">4/4</span></div>
             <div class="pt-rl-row pt-rl-chords"><span>Chords</span><button id="btn-add-chord-flag" class="pt-rl-btn" type="button" title="Add chord flag at playhead">+ Chord</button></div>
             <div class="pt-rl-row pt-rl-markers"><span>Markers</span><button id="btn-add-marker-flag" class="pt-rl-btn" type="button" title="Add section marker at playhead">+ Mark</button></div>
           </div>
@@ -366,9 +366,15 @@
               <option value="A">A</option><option value="Bb">Bb</option><option value="B">B</option>
             </select>
             <select class="pt-view-select" id="roll-scale" aria-label="Scale">
-              <option value="major" selected>Major</option><option value="minor">Minor</option><option value="dorian">Dorian</option>
-              <option value="phrygian">Phrygian</option><option value="lydian">Lydian</option><option value="mixolydian">Mixolydian</option>
-              <option value="harmonic_minor">Harmonic Minor</option><option value="pentatonic_minor">Minor Pentatonic</option><option value="pentatonic_major">Major Pentatonic</option>
+              <option value="major" selected>Major</option><option value="minor">Minor</option>
+              <option value="dorian">Dorian</option><option value="phrygian">Phrygian</option>
+              <option value="lydian">Lydian</option><option value="mixolydian">Mixolydian</option>
+              <option value="harmonic_minor">Harmonic Minor</option><option value="melodic_minor">Melodic Minor</option>
+              <option value="pentatonic_minor">Minor Pentatonic</option><option value="pentatonic_major">Major Pentatonic</option>
+              <option value="blues">Blues</option><option value="whole_tone">Whole Tone</option>
+              <option value="diminished_hw">Diminished (H–W)</option><option value="diminished_wh">Diminished (W–H)</option>
+              <option value="hirajoshi">Hirajoshi</option><option value="double_harmonic">Double Harmonic</option>
+              <option value="locrian">Locrian</option><option value="lydian_dominant">Lydian Dominant</option>
             </select>
             <label><input id="roll-fold-scale" type="checkbox">Fold scale</label>
             <label><input id="roll-lock-scale" type="checkbox">Scale lock</label>
@@ -380,7 +386,7 @@
             <button class="mini-btn" id="btn-scale-snap" type="button" title="Snap the active clip to scale">Scale Snap</button>
             <button class="mini-btn" id="btn-oct-down" type="button" title="Transpose clip down an octave">Oct −1</button>
             <button class="mini-btn" id="btn-oct-up" type="button" title="Transpose clip up an octave">Oct +1</button>
-            <span id="roll-status-readout" class="roll-meta-readout">Shift+drag to select · Drag to move · Delete to remove</span>
+            <span id="roll-status-readout" class="roll-meta-readout" role="status">Shift+drag to select · Drag to move · Delete to remove</span>
             <div class="row">
               <button id="btn-ghost-toggle" class="mini-btn active" type="button">Ghost Tracks</button>
               <button id="btn-clear-track" class="mini-btn" type="button">Clear Track Notes</button>
@@ -398,7 +404,8 @@
                 <canvas id="piano-keys-canvas" aria-label="Piano keyboard"></canvas>
               </div>
               <div id="roll-canvas-wrap" class="roll-canvas-wrap">
-                <canvas id="piano-roll" aria-label="Piano roll note grid"></canvas>
+                <canvas id="piano-roll" tabindex="0" aria-label="Piano roll note grid" aria-describedby="roll-key-help"
+                  aria-keyshortcuts="ArrowLeft ArrowRight Shift+[ Shift+]"></canvas>
               </div>
             </div>
           </div>
@@ -460,13 +467,16 @@
               <div class="prod-fields">
                 <label>Style
                   <select id="prod-style" class="field">
-                    <option value="dark_minimal_techno">Dark Minimal Techno</option>
-                    <option value="dub_techno">Dub Techno</option>
-                    <option value="house">House</option>
-                    <option value="synthwave">Synthwave</option>
-                    <option value="ambient">Ambient</option>
-                    <option value="cinematic">Cinematic</option>
-                    <option value="trap_808">Trap 808</option>
+                    <option value="dark_minimal_techno">Dark Minimal Techno</option><option value="melodic_techno">Melodic Techno</option>
+                    <option value="dub_techno">Dub Techno</option><option value="house">House</option>
+                    <option value="dnb">Drum &amp; Bass</option><option value="dubstep">Dubstep</option>
+                    <option value="trap_808">Trap 808</option><option value="boom_bap">Boom Bap</option>
+                    <option value="lofi_hiphop">Lo-Fi Hip Hop</option><option value="synthwave">Synthwave</option>
+                    <option value="rock">Rock</option><option value="metal">Metal</option>
+                    <option value="jazz">Jazz</option><option value="funk_soul">Funk &amp; Soul</option>
+                    <option value="orchestral">Orchestral</option><option value="pop">Pop</option>
+                    <option value="ambient">Ambient</option><option value="cinematic">Cinematic</option>
+                    <option value="experimental">Experimental</option>
                   </select>
                 </label>
                 <label>Bars<input id="prod-bars" type="number" min="16" max="128" value="32" required class="field"></label>
@@ -480,12 +490,19 @@
                 </label>
                 <label>Scale
                   <select id="prod-scale" class="field">
-                    <option value="major">Major</option><option value="minor" selected>Minor</option><option value="dorian">Dorian</option>
-                    <option value="phrygian">Phrygian</option><option value="lydian">Lydian</option><option value="mixolydian">Mixolydian</option>
+                    <option value="major">Major</option><option value="minor" selected>Minor</option>
+                    <option value="dorian">Dorian</option><option value="phrygian">Phrygian</option>
+                    <option value="lydian">Lydian</option><option value="mixolydian">Mixolydian</option>
+                    <option value="harmonic_minor">Harmonic Minor</option><option value="melodic_minor">Melodic Minor</option>
+                    <option value="pentatonic_minor">Minor Pentatonic</option><option value="pentatonic_major">Major Pentatonic</option>
+                    <option value="blues">Blues</option><option value="whole_tone">Whole Tone</option>
+                    <option value="diminished_hw">Diminished (H–W)</option><option value="diminished_wh">Diminished (W–H)</option>
+                    <option value="hirajoshi">Hirajoshi</option><option value="double_harmonic">Double Harmonic</option>
+                    <option value="locrian">Locrian</option><option value="lydian_dominant">Lydian Dominant</option>
                   </select>
                 </label>
               </div>
-              <label>Brief<input id="prod-brief" class="field" placeholder="Sparse intro, build tension into the drop"></label>
+              <label>Brief<input id="prod-brief" class="field" maxlength="1000" placeholder="Sparse intro, build tension into the drop"></label>
               <div class="row row-between">
                 <button id="btn-prod-plan" class="btn" type="button">Preview Plan</button>
                 <button id="btn-prod-commit" class="btn btn-primary" type="button">Build Studio Session</button>
@@ -652,12 +669,16 @@
         <div class="lab-fields">
           <label>Genre
             <select id="arr-genre" class="field">
-              <option value="dark_minimal_techno">Dark Minimal Techno</option>
-              <option value="hypnotic_techno">Hypnotic Techno</option>
-              <option value="dub_techno">Dub Techno</option>
-              <option value="industrial_techno">Industrial Techno</option>
-              <option value="ambient_electronic">Ambient Electronic</option>
-              <option value="house">House</option>
+              <option value="dark_minimal_techno">Dark Minimal Techno</option><option value="melodic_techno">Melodic Techno</option>
+              <option value="dub_techno">Dub Techno</option><option value="house">House</option>
+              <option value="dnb">Drum &amp; Bass</option><option value="dubstep">Dubstep</option>
+              <option value="trap_808">Trap 808</option><option value="boom_bap">Boom Bap</option>
+              <option value="lofi_hiphop">Lo-Fi Hip Hop</option><option value="synthwave">Synthwave</option>
+              <option value="rock">Rock</option><option value="metal">Metal</option>
+              <option value="jazz">Jazz</option><option value="funk_soul">Funk &amp; Soul</option>
+              <option value="orchestral">Orchestral</option><option value="pop">Pop</option>
+              <option value="ambient">Ambient</option><option value="cinematic">Cinematic</option>
+              <option value="experimental">Experimental</option>
             </select>
           </label>
           <label>Duration (minutes) <input id="arr-minutes" class="field" type="number" min="0.5" max="240" step="0.5" value="4"></label>
@@ -671,8 +692,15 @@
           </label>
           <label>Scale
             <select id="arr-scale" class="field">
-              <option value="major">Major</option><option value="minor" selected>Minor</option><option value="dorian">Dorian</option>
-              <option value="phrygian">Phrygian</option><option value="lydian">Lydian</option><option value="mixolydian">Mixolydian</option>
+              <option value="major">Major</option><option value="minor" selected>Minor</option>
+              <option value="dorian">Dorian</option><option value="phrygian">Phrygian</option>
+              <option value="lydian">Lydian</option><option value="mixolydian">Mixolydian</option>
+              <option value="harmonic_minor">Harmonic Minor</option><option value="melodic_minor">Melodic Minor</option>
+              <option value="pentatonic_minor">Minor Pentatonic</option><option value="pentatonic_major">Major Pentatonic</option>
+              <option value="blues">Blues</option><option value="whole_tone">Whole Tone</option>
+              <option value="diminished_hw">Diminished (H–W)</option><option value="diminished_wh">Diminished (W–H)</option>
+              <option value="hirajoshi">Hirajoshi</option><option value="double_harmonic">Double Harmonic</option>
+              <option value="locrian">Locrian</option><option value="lydian_dominant">Lydian Dominant</option>
             </select>
           </label>
         </div>
@@ -691,7 +719,7 @@
         <div class="lab-fields">
           <label>Format
             <select id="arr-render-fmt" class="field">
-              <option value="wav">WAV (PCM Stereo)</option>
+              <option value="wav">WAV (Stereo)</option>
               <option value="flac">FLAC (Lossless via FFmpeg)</option>
             </select>
           </label>
@@ -704,7 +732,14 @@
           <label>Bit Depth
             <select id="arr-render-depth" class="field">
               <option value="16">16-bit</option><option id="arr-depth-24" value="24">24-bit</option>
+              <option id="arr-depth-32" value="32">32-bit float (WAV)</option>
             </select>
+          </label>
+          <label>Target LUFS
+            <input id="arr-render-lufs" name="target_lufs" class="field" type="number" min="-36" max="-5" step="any" placeholder="Off">
+          </label>
+          <label>True peak (dBTP)
+            <input id="arr-render-peak" name="true_peak_ceiling_dbtp" class="field" type="number" min="-12" max="-0.1" step="any" placeholder="Master default">
           </label>
           <label>Audition Start (s, optional) <input id="arr-render-start" class="field" type="number" min="0" step="1" placeholder="0"></label>
           <label>Audition End (s, optional) <input id="arr-render-end" class="field" type="number" min="1" step="1" placeholder="Full length"></label>
@@ -720,21 +755,34 @@
 
     <aside id="drawer-sfx" class="drawer" aria-labelledby="sfx-title" hidden>
       <div class="row row-between">
-        <strong id="sfx-title">Game SFX · jsfxr</strong>
+        <strong id="sfx-title">Arcade &amp; Foley SFX</strong>
         <button id="close-sfx" class="mini-btn" type="button">Close</button>
       </div>
       <form id="sfx-form">
         <div class="lab-fields">
           <label>Preset
             <select id="sfx-preset" class="field">
-              <option>pickup</option><option>laser</option><option>explosion</option><option>powerup</option>
-              <option>hit</option><option>jump</option><option>blip</option><option>click</option><option>custom</option>
+              <optgroup label="Arcade">
+                <option value="pickup">Pickup</option><option value="laser">Laser</option>
+                <option value="explosion">Explosion</option><option value="powerup">Power-up</option>
+                <option value="hit">Hit</option><option value="jump">Jump</option>
+                <option value="blip">Blip</option><option value="click">Click</option>
+                <option value="custom">Custom</option>
+              </optgroup>
+              <optgroup label="Foley · stereo 24-bit">
+                <option value="riser_cinematic">Cinematic Riser</option><option value="impact_boom">Impact Boom</option>
+                <option value="whoosh_sweep">Whoosh Sweep</option><option value="vinyl_crackle">Vinyl Crackle</option>
+                <option value="rain_ambience">Rain Ambience</option><option value="room_tone">Room Tone</option>
+                <option value="tape_stop">Tape Stop</option><option value="sub_drop">Sub Drop</option>
+                <option value="reverse_swell">Reverse Swell</option><option value="crowd_swell">Crowd Swell</option>
+                <option value="metallic_scrape">Metallic Scrape</option><option value="heart_pulse">Heart Pulse</option>
+              </optgroup>
             </select>
           </label>
           <label>Seed <input id="sfx-seed" class="field" type="number" min="0" max="4294967295" value="0" required></label>
         </div>
         <details>
-          <summary>Oscillator and envelope overrides</summary>
+          <summary>Arcade oscillator and envelope overrides</summary>
           <div class="lab-fields sfx-fields">
             <label>Waveform
               <select id="sfx-waveform" class="field">
@@ -773,14 +821,45 @@
 
     <aside id="drawer-studio-tools" class="drawer drawer-wide" aria-labelledby="studio-tools-title" hidden>
       <div class="drawer-hdr-row">
-        <strong id="studio-tools-title">Chord Generator &amp; Loudness Meter</strong>
+        <strong id="studio-tools-title">Studio Tools</strong>
         <button id="close-studio-tools" class="mini-btn" type="button">Close</button>
       </div>
+
+      <section class="engine-panel" aria-labelledby="studio-actions-title">
+        <strong id="studio-actions-title">Production &amp; mastering</strong>
+        <div class="lab-fields">
+          <label>Production mode
+            <select id="studio-production-mode" class="field">
+              <option value="revise">Improve current mix</option>
+              <option value="compose">Compose from AI Producer</option>
+            </select>
+          </label>
+          <label>Master profile
+            <select id="studio-master-profile" class="field">
+              <option value="streaming_balanced">Streaming</option><option value="club_techno">Club Techno</option>
+              <option value="jazz_acoustic">Jazz &amp; Acoustic</option><option value="rock_metal">Rock &amp; Metal</option>
+              <option value="orchestral_wide">Wide Orchestral</option><option value="hiphop_trap">Hip Hop &amp; Trap</option>
+            </select>
+          </label>
+        </div>
+        <div class="lab-fields">
+          <button id="btn-auto-produce" data-tool="auto_produce" class="btn" type="button">Auto-Produce</button>
+          <button id="btn-auto-master" data-tool="master_action" class="btn" type="button">Auto-Master</button>
+        </div>
+        <label>Audio source for critique or transcription
+          <input id="studio-audio-path" class="field mono" type="text" maxlength="260" placeholder="Selected audio clip or enter a project path">
+        </label>
+        <div class="lab-fields">
+          <button id="btn-ai-critic" data-tool="ai_critic" class="btn" type="button">AI Critic</button>
+          <button id="btn-audio-to-midi" data-tool="audio_elastic" class="btn" type="button">Audio → MIDI</button>
+        </div>
+        <output id="studio-action-result" class="receipt mono" aria-live="polite"></output>
+      </section>
 
       <form id="chord-form" class="engine-panel">
         <div class="engine-panel-hdr">
           <strong>Chord Progression Generator</strong>
-          <span id="chord-summary-pill" class="pill tabular">12 Keys · 6 Modes</span>
+          <span id="chord-summary-pill" class="pill tabular">12 Keys · 18 Scales</span>
         </div>
         <div class="lab-fields">
           <label>Root Key
@@ -795,9 +874,15 @@
           </label>
           <label>Scale / Mode
             <select id="chord-scale" class="field">
-              <option value="major">Major (Ionian)</option><option value="minor" selected>Minor (Aeolian)</option>
-              <option value="dorian">Dorian</option><option value="mixolydian">Mixolydian</option>
-              <option value="phrygian">Phrygian</option><option value="lydian">Lydian</option>
+              <option value="major">Major</option><option value="minor" selected>Minor</option>
+              <option value="dorian">Dorian</option><option value="phrygian">Phrygian</option>
+              <option value="lydian">Lydian</option><option value="mixolydian">Mixolydian</option>
+              <option value="harmonic_minor">Harmonic Minor</option><option value="melodic_minor">Melodic Minor</option>
+              <option value="pentatonic_minor">Minor Pentatonic</option><option value="pentatonic_major">Major Pentatonic</option>
+              <option value="blues">Blues</option><option value="whole_tone">Whole Tone</option>
+              <option value="diminished_hw">Diminished (H–W)</option><option value="diminished_wh">Diminished (W–H)</option>
+              <option value="hirajoshi">Hirajoshi</option><option value="double_harmonic">Double Harmonic</option>
+              <option value="locrian">Locrian</option><option value="lydian_dominant">Lydian Dominant</option>
             </select>
           </label>
           <label>Preset
@@ -835,11 +920,11 @@
           <strong>Audio Loudness &amp; Headroom Meter</strong>
           <span id="meter-verdict-pill" class="engine-badge">IDLE</span>
         </div>
-        <label class="field">Project WAV Path
+        <label class="field">Audio path (WAV, FLAC, MP3 or OGG)
           <input id="meter-wav-path" class="field mono" type="text" placeholder="data/renders/proj-...wav" required>
         </label>
         <div class="row">
-          <button id="btn-meter-analyze" class="btn btn-primary" type="submit">Analyze WAV</button>
+          <button id="btn-meter-analyze" class="btn btn-primary" type="submit">Analyze Audio</button>
         </div>
         <canvas id="meter-peak-bar" class="meter-bar-canvas" width="400" height="26" aria-label="Peak and RMS loudness bar"></canvas>
         <div class="meter-grid">
@@ -970,6 +1055,7 @@
       <dt>G</dt><dd>Grid / Slip</dd><dt>F</dt><dd>Follow playhead</dd><dt>&lt; / &gt;</dt><dd>Nudge clips</dd>
       <dt>Shift + click / drag</dt><dd>Toggle clip / marquee clips</dd><dt>Alt + edge drag</dt><dd>Stretch audio</dd>
       <dt>Delete</dt><dd>Delete selection</dd><dt>Ctrl / Cmd + Z, Y</dt><dd>Undo / redo</dd>
+      <dt>Piano roll note grid</dt><dd id="roll-key-help">Use Left and Right to select a note. Press Shift+[ or Shift+] to decrease or increase selected note probability by 5 percentage points.</dd>
       <dt>?</dt><dd>Open this sheet</dd><dt>Escape</dt><dd>Close or cancel</dd></dl>
     <button id="shortcut-close" class="btn" type="button">Close</button>
   </dialog>

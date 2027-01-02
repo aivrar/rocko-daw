@@ -2,12 +2,103 @@
 const loudness = power => power > 0 ? -0.691 + 10 * Math.log10(power) : -Infinity;
 const mean = values => values.reduce((sum, value) => sum + value, 0) / (values.length || 1);
 
-// The midpoint is linear at zero, with continuous log/exp and inflected curves.
+// Keyed comp_pro follows rocko_comp_pro_process. Delay both program channels,
+// never the key. All state and delay storage survive render quantum boundaries.
+export class KeyedCompressor {
+  constructor(rate, p = {}) {
+    const pole = seconds => seconds > 0 ? Math.exp(-1 / (seconds * rate)) : 0;
+    this.mode = p.mode;
+    this.threshold = p.threshold ?? -24;
+    this.slope = 1 - 1 / Math.max(1, p.ratio ?? 4);
+    this.knee = Math.max(0, p.knee_db ?? p.knee ?? 6);
+    this.attack = pole(p.attack ?? 0.005);
+    this.release = pole(p.release ?? 0.15);
+    this.slow = pole(8 * (p.release ?? 0.15));
+    this.memoryPole = pole(0.4);
+    this.rmsPole = pole(0.01);
+    this.rmsMix = p.mode === 'rms' || p.rms === true ? 1 : p.mode === 'peak' ? 0 : (p.rms_mix ?? 0);
+    const makeup = (p.makeup_db ?? 0) - (p.auto_makeup ? 0.5 * this.threshold * this.slope : 0);
+    this.makeup = 10 ** (makeup / 20);
+    this.mix = Math.min(1, Math.max(0, p.mix ?? 1));
+    const ms = Math.max(0, Math.min(10, Number(p.lookahead_ms) || 0));
+    this.look = this.mix ? Math.round(ms * rate / 1000) : 0;
+    this.delayL = new Float32Array(this.look);
+    this.delayR = new Float32Array(this.look);
+    this.pos = this.square = this.red = this.held = this.hold = this.memory = 0;
+    this.z1L = this.z2L = this.z1R = this.z2R = 0;
+    if (p.sc_hpf_hz >= 20) {
+      const w = 2 * Math.PI * Math.min(rate * 0.45, p.sc_hpf_hz) / rate;
+      const alpha = Math.sin(w) * Math.SQRT1_2;
+      this.b0 = (1 + Math.cos(w)) / (2 * (1 + alpha));
+      this.a1 = -2 * Math.cos(w) / (1 + alpha);
+      this.a2 = (1 - alpha) / (1 + alpha);
+    }
+  }
+
+  detect(x, y) {
+    if (this.b0) {
+      const l = this.b0 * x, r = this.b0 * y;
+      x = l + this.z1L;
+      y = r + this.z1R;
+      this.z1L = this.z2L - 2 * l - this.a1 * x;
+      this.z1R = this.z2R - 2 * r - this.a1 * y;
+      this.z2L = l - this.a2 * x;
+      this.z2R = r - this.a2 * y;
+    }
+    const peak = Math.max(Math.abs(x), Math.abs(y));
+    const energy = 0.5 * (x * x + y * y);
+    this.square = energy + this.rmsPole * (this.square - energy);
+    const level = peak + this.rmsMix * (Math.sqrt(2 * this.square) - peak);
+    const over = 20 * Math.log10(Math.max(1e-12, level)) - this.threshold;
+    const half = this.knee * 0.5;
+    const reduction = over <= -half ? 0 : this.slope * (over < half
+      ? (over + half) ** 2 / (2 * this.knee) : over);
+    if (reduction >= this.held) {
+      this.held = reduction;
+      this.hold = this.look;
+    } else if (this.hold > 0) this.hold--;
+    else this.held = reduction;
+    const release = this.mode === 'opto'
+      ? this.release + (this.slow - this.release) * this.memory / (this.memory + 6) : this.release;
+    this.red = this.held + (this.held > this.red ? this.attack : release) * (this.red - this.held);
+    this.memory = this.red + this.memoryPole * (this.memory - this.red);
+    return 10 ** (-this.red / 20);
+  }
+
+  process([left, right = left], [keyL, keyR = keyL], [outL, outR]) {
+    let minimum = 1;
+    for (let i = 0; i < outL.length; i++) {
+      let x = left?.[i] ?? 0, y = right?.[i] ?? 0;
+      const gain = this.detect(keyL?.[i] ?? 0, keyR?.[i] ?? 0);
+      if (this.look) {
+        const pos = this.pos;
+        const l = this.delayL[pos], r = this.delayR[pos];
+        this.delayL[pos] = x;
+        this.delayR[pos] = y;
+        x = l;
+        y = r;
+        this.pos = (pos + 1) % this.look;
+      }
+      let u = x * gain, v = y * gain;
+      if (this.mode === 'fet') {
+        const color = 0.35 * this.red / (this.red + 6);
+        u += color * (Math.tanh(1.5 * u) / 1.5 - u);
+        v += color * (Math.tanh(1.5 * v) / 1.5 - v);
+      }
+      outL[i] = x + this.mix * (u * this.makeup - x);
+      outR[i] = y + this.mix * (v * this.makeup - y);
+      minimum = Math.min(minimum, gain);
+    }
+    return 1 + this.mix * (minimum - 1);
+  }
+}
+
+// Linear at zero, matching offline arrangement_render fade shaping u^(2^(-2*curve)).
 export function fadeCurveValue(t, curve = 0) {
   const x = Math.max(0, Math.min(1, t));
   const c = Math.max(-1, Math.min(1, Number(curve) || 0));
-  const shaped = x + c * x * (1 - x) + Math.abs(c) * 0.6 * x * (1 - x) * (2 * x - 1);
-  return Math.max(0, Math.min(1, shaped));
+  if (c === 0) return x;
+  return Math.max(0, Math.min(1, Math.pow(x, Math.pow(2, -c * 2))));
 }
 
 function kCoefficients(rate) {
@@ -187,6 +278,27 @@ export function encodeWav24(channels, sampleRate = 48000, stereoRate = 48000) {
 }
 
 if (typeof AudioWorkletProcessor !== 'undefined' && typeof registerProcessor === 'function') {
+  registerProcessor('rocko-comp-pro', class extends AudioWorkletProcessor {
+    constructor({ processorOptions }) {
+      super();
+      this.comp = new KeyedCompressor(sampleRate, processorOptions);
+      this.frames = 0;
+      this.sent = this.low = 1;
+      this.port.onmessage = () => { this.closed = true; };
+    }
+    process([program, key], [output]) {
+      this.low = Math.min(this.low, this.comp.process(program, key, output));
+      this.frames += output[0].length;
+      if (this.frames >= 1024) {
+        if (this.sent !== this.low) this.port.postMessage(this.low);
+        this.sent = this.low;
+        this.frames = 0;
+        this.low = 1;
+      }
+      return !this.closed;
+    }
+  });
+
   registerProcessor('rocko-meter-processor', class extends AudioWorkletProcessor {
     constructor() {
       super();

@@ -82,6 +82,7 @@ const trackViews = new Map(); // trackId -> 'waveform' | paramName
 let recording = false;
 let recordedNotesBuffer = [];
 const heldNotes = new Map();
+const heldPads = new Map();
 let recordingFlush = null;
 let dockOpen = false;
 let dockTab = 'mix';
@@ -135,17 +136,17 @@ function reqId(prefix) {
   return `${prefix}-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
 }
 
-function cloneSnapshot() {
-  return {
-    tracks: tracks.map(tr => ({
-      ...tr,
-      fx_chain: (tr.fx_chain || []).map(fx => ({ ...fx, ...(fx.params && { params: { ...fx.params } }) })),
-    })),
-    clips: clips.map((x) => ({ ...x })),
-    notes: notes.map((x) => ({ ...x })),
-    markers: markers.map((x) => ({ ...x })),
-    automation: automation.map(lane => ({ ...lane, points: (lane.points || []).map(p => ({ ...p })) })),
-  };
+function cloneSnapshot(includeProject = false) {
+  // Project records are JSON. Detach nested pads, EQ bands, CC events and curves too.
+  const snapshot = { tracks: tracks.map(tr => ({ ...tr, fx_chain: tr.fx_chain || [] })),
+    clips, notes, markers, automation };
+  if (includeProject) {
+    const { name, bpm, tempo_map = [], meter_map = [], time_signature = null } = currentProject;
+    // project_edit accepts these meta fields. Revisions and run provenance belong to the host.
+    snapshot.meta = [{ id: 'timeline', name, bpm, tempo_map, meter_map, time_signature }];
+    snapshot.audio_refs = audioRefs;
+  }
+  return JSON.parse(JSON.stringify(snapshot));
 }
 
 function clearHistory() {
@@ -154,10 +155,10 @@ function clearHistory() {
   syncUndoButtons();
 }
 
-function captureUndo() {
+function captureUndo(includeProject = false) {
   const pid = currentProject.id;
   const history = undoStack;
-  const snapshot = cloneSnapshot();
+  const snapshot = cloneSnapshot(includeProject);
   return () => {
     if (isCurrent(pid) && history === undoStack) pushUndoSnapshot(snapshot);
   };
@@ -177,8 +178,8 @@ function syncUndoButtons() {
 
 function buildDiffEdits(curSnap, targetSnap) {
   const edits = [];
-  const sectionsPutOrder = ['tracks', 'clips', 'notes', 'markers', 'automation'];
-  const sectionsDelOrder = ['notes', 'clips', 'markers', 'automation', 'tracks'];
+  const sectionsPutOrder = ['meta', 'audio_refs', 'tracks', 'clips', 'notes', 'markers', 'automation'];
+  const sectionsDelOrder = ['notes', 'clips', 'markers', 'automation', 'tracks', 'audio_refs'];
 
   // Restore parents and reassign surviving notes before deleting their old
   // clips. The backend validates references at every batch boundary.
@@ -218,7 +219,7 @@ function applySnapshot(label) {
     const to = label === 'undo' ? redoStack : undoStack;
     const target = from.at(-1);
     if (!target) return;
-    const before = cloneSnapshot();
+    const before = cloneSnapshot(Boolean(target.meta));
     if (!await applyBatches(label, buildDiffEdits(before, target), pid)) return;
     if (!isCurrent(pid) || from.at(-1) !== target) return;
     from.pop();
@@ -288,15 +289,18 @@ function panToText(pan) {
 }
 
 function ticksToSeconds(tick) {
-  const bpm = Math.max(20, currentProject?.bpm || engine.bpm || 128);
-  return (Math.max(0, Number(tick) || 0) / 480) * (60 / bpm);
+  return engine.timeMap.tickToSeconds(Math.max(0, Number(tick) || 0));
 }
 
 function updateOledCounter(tick) {
   const t = Math.max(0, Math.round(Number(tick) || 0));
   const main = $('lcd-pos');
   const sub = $('lcd-sub');
-  const position = formatBarBeatTick(t);
+  const position = formatBarBeatTick(t, engine.timeMap);
+  const { numerator, denominator } = engine.timeMap.meterAtTick(t);
+  const meter = $('timeline-meter');
+  const signature = `${numerator}/${denominator}`;
+  if (meter && meter.textContent !== signature) meter.textContent = signature;
   const time = formatTimecode(ticksToSeconds(t), true);
   if (main && main.textContent !== position) main.textContent = position;
   if (sub && sub.textContent !== time) sub.textContent = time;
@@ -307,18 +311,43 @@ function updateSelectionOled(sel) {
   const s = sel ? sel.startTick : arrangement.cursorTick;
   const e = sel ? sel.endTick : arrangement.cursorTick;
   const len = Math.max(0, e - s);
-  if ($('lcd-sel-start')) $('lcd-sel-start').textContent = formatBarBeatTick(s);
-  if ($('lcd-sel-end')) $('lcd-sel-end').textContent = formatBarBeatTick(e);
+  if ($('lcd-sel-start')) $('lcd-sel-start').textContent = formatBarBeatTick(s, engine.timeMap);
+  if ($('lcd-sel-end')) $('lcd-sel-end').textContent = formatBarBeatTick(e, engine.timeMap);
   if ($('lcd-sel-len')) {
-    const bars = Math.floor(len / TICKS_PER_BAR);
-    const rem = len % TICKS_PER_BAR;
-    const beats = Math.floor(rem / 480);
-    const sub = rem % 480;
+    const { ticksPerBar, ticksPerBeat } = engine.timeMap.meterAtTick(s);
+    const bars = Math.floor(len / ticksPerBar);
+    const rem = len % ticksPerBar;
+    const beats = Math.floor(rem / ticksPerBeat);
+    const sub = rem % ticksPerBeat;
     $('lcd-sel-len').textContent = `${String(bars).padStart(2, '0')}| ${beats}| ${String(sub).padStart(3, '0')}`;
   }
 }
 
 async function api(tool, args = {}, options = {}) {
+  // Studio writes share the edit queue. Read the revision after any preceding
+  // write has finished reloading. Critic evaluation remains read-only.
+  if (tool === 'auto_produce' || (tool === 'master_action' && args.action === 'auto_master')
+    || (tool === 'audio_elastic' && args.action === 'audio_to_midi')) {
+    return enqueueEdit(async pid => {
+      const commit = captureUndo(tool === 'auto_produce');
+      try {
+        const result = await invokeTool(tool, {
+          ...args, expected_revision: currentProject.revision, request_id: reqId(args.action || tool),
+        }, options);
+        if (!isCurrent(pid)) return;
+        commit();
+        if (tool === 'audio_elastic') {
+          selectedTrackId = result.track_id;
+          selectedClipId = result.clip_id;
+        }
+        await reloadProject(pid);
+        return result;
+      } catch (err) {
+        if (err.code === 'daw.revision_conflict') await reloadProject(pid);
+        throw err;
+      }
+    }, args.project_id);
+  }
   // The rack drawer submits the full chain, including an empty one on reset.
   if (tool === 'fx_chain_set' && args.track_id) {
     return enqueueEdit(async () => {
@@ -402,8 +431,12 @@ async function readSection(projectId, section, limit) {
   return { revision: rev, items: records.map((record) => JSON.parse(record)) };
 }
 
-function computeTotalSteps(clipList, noteList, forArrangement = false) {
-  let maxTick = 3840; // minimum 2 bars
+function barsCovering(ticks, clock = engine.timeMap) {
+  return Math.max(4, clock.barAtTick(Math.max(0, ticks - 1)) + 1);
+}
+
+function computeTotalSteps(clipList, noteList, forArrangement = false, clock = engine.timeMap) {
+  let maxTick = 0;
   const clipMap = new Map();
   for (const c of clipList) {
     if (!c || c.muted || (!forArrangement && c.audio_ref_id)) continue;
@@ -424,9 +457,9 @@ function computeTotalSteps(clipList, noteList, forArrangement = false) {
       maxTick = Math.max(maxTick, ref?.length_ticks || 0);
     }
   }
-  const rawBars = Math.max(4, Math.ceil(maxTick / TICKS_PER_BAR));
+  const rawBars = barsCovering(maxTick, clock);
   const bars = forArrangement ? Math.min(20000, rawBars) : rawBars;
-  return bars * 16;
+  return clock.barToTick(bars) / STEP_TICKS;
 }
 
 function rebuildMidiStepIndex() {
@@ -439,6 +472,8 @@ function rebuildMidiStepIndex() {
     const clip = clipMap.get(n.clip_id);
     if (!clip?.loop_enabled || clip.loop_length_ticks) continue;
     const end = (Number(n.start_tick) || 0) + (Number(n.length_ticks) || STEP_TICKS);
+    // Legacy MIDI clips without an explicit period use four quarters in
+    // both midi_io.py and arrangement_render.py, independent of the meter.
     const bars = Math.max(1, Math.ceil(end / TICKS_PER_BAR));
     implicitPeriods.set(clip.id, Math.max(implicitPeriods.get(clip.id) || 0, bars * TICKS_PER_BAR));
   }
@@ -453,7 +488,7 @@ function rebuildMidiStepIndex() {
   };
   for (const n of notes) {
     const clip = clipMap.get(n.clip_id);
-    if (!clip || clip.muted) continue;
+    if (!clip || clip.muted || n.muted === true) continue;
     const tr = trackMap.get(clip.track_id);
     if (!tr || isFrozenTrack(tr)) continue; // mute and solo are applied by the live strip
     const cStart = Number(clip.start_tick) || 0;
@@ -463,6 +498,9 @@ function rebuildMidiStepIndex() {
     const nLen = Math.max(1, Number(n.length_ticks) || STEP_TICKS);
     const audioRefId = padRef(tr.id, n.pitch, tr);
     const baseEv = {
+      // Probability is keyed to the source note, before trims and loop repeats.
+      id: n.id,
+      start_tick: n.start_tick,
       trackId: tr.id,
       voice: tr.voice || 'synth',
       samplerPad: tr.kind === 'sampler' || n.id?.startsWith('n-pad-') || (tr.voice === 'drums' && Boolean(audioRefId)),
@@ -553,7 +591,7 @@ function updateClipInspectorBar() {
   if (muteBtn) { muteBtn.disabled = !clip; muteBtn.classList.toggle('active', Boolean(clip?.muted)); }
   if (clip) {
     const isAudio = Boolean(clip.audio_ref_id);
-    const bars = ((clip.length_ticks || 0) / TICKS_PER_BAR).toFixed(2);
+    const bars = ((clip.length_ticks || 0) / engine.timeMap.meterAtTick(clip.start_tick || 0).ticksPerBar).toFixed(2);
     const gDb = Number(clip.gain_db) || 0;
     if (readout) {
       const details = `${clip.name || clip.id} · ${isAudio ? 'Audio' : 'MIDI'} · ${bars}b · ${gDb >= 0 ? '+' : ''}${gDb.toFixed(1)} dB${clip.loop_enabled ? ' · LOOP' : ''}${clip.reverse ? ' · REV' : ''}`;
@@ -588,7 +626,7 @@ function syncZoomReadout() {
   const el = $('zoom-span-readout');
   if (!el || typeof arrangement?.getVisibleDurationSec !== 'function') return;
   const visSec = arrangement.getVisibleDurationSec();
-  const totalSec = Math.max(4, Math.ceil(transportTotalSteps / 16)) * ((4 * 60) / Math.max(20, currentProject?.bpm || 128));
+  const totalSec = ticksToSeconds(transportTotalSteps * STEP_TICKS);
   const shown = Math.min(totalSec, visSec);
   const fmt = typeof formatDurationCompact === 'function' ? formatDurationCompact : (s) => `${Math.round(s)}s`;
   el.textContent = shown >= totalSec * 0.96 ? `View: All (${fmt(totalSec)})` : `View: ${fmt(shown)}`;
@@ -625,10 +663,8 @@ function syncArrangementView() {
     trackViews,
     selectedTrackId,
     selectedClipId,
-    bpm: currentProject?.bpm || 128,
-    tempoMap: currentProject?.tempo_map,
-    meterMap: currentProject?.meter_map,
-    totalBars: Math.max(4, Math.ceil(transportTotalSteps / 16)),
+    timeMap: engine.timeMap,
+    totalBars: barsCovering(transportTotalSteps * STEP_TICKS),
     loopRegion,
   });
   updateClipInspectorBar();
@@ -680,7 +716,15 @@ function playbackAudio() {
   for (const tr of tracks) {
     if (frozen.has(tr.id)) priority.add(tr.frozen_audio_ref_id);
     else if ((tr.kind === 'sampler' || tr.voice === 'drums') && !tr.mute) {
-      for (const pad of tr.drum_pads || []) if (pad.audio_ref_id) priority.add(pad.audio_ref_id);
+      for (const pad of tr.drum_pads || tr.pads || []) {
+        for (const layer of [pad, ...(pad.velocity_layers || pad.layers || [])]) {
+          if (layer.audio_ref_id) priority.add(layer.audio_ref_id);
+          for (const sample of layer.round_robin || layer.samples || []) {
+            const id = typeof sample === 'string' ? sample : sample.audio_ref_id;
+            if (id) priority.add(id);
+          }
+        }
+      }
     }
   }
   for (const kit of padAssignments.values()) for (const id of kit.values()) priority.add(id);
@@ -855,6 +899,7 @@ async function readProjectSnapshot(pid, load) {
     trackViews.clear();
     padAssignments.clear();
     padLoads.clear();
+    heldPads.clear();
     pianoRoll.selectedNoteIds?.clear();
     pendingDelete = null;
     eqPreview = null;
@@ -867,7 +912,9 @@ async function readProjectSnapshot(pid, load) {
     engine.clearAudioBuffers();
   }
 
-  const meta = JSON.parse(metaR.records?.[0] || '{}');
+  const metadata = (metaR.records || []).map(record => JSON.parse(record));
+  const meta = metadata.find(record => record.id === 'producer') || metadata[0] || {};
+  const timeline = metadata.find(record => record.id === 'timeline') || meta.timeline || meta;
   const keyMatch = String(metaR.name || '').match(/\b([A-G][#b]?)\s+(Harmonic[_ ]Minor|Pentatonic[_ ](?:Minor|Major)|Minor|Major|Phrygian|Dorian|Mixolydian|Lydian|Min|Maj)\b/i);
   const namedScale = keyMatch?.[2].toLowerCase().replace(' ', '_');
   const projectRoot = meta.musical_brief?.root ?? meta.root ?? keyMatch?.[1] ?? (metaR.name === SHOWCASE_NAME ? 'D' : 'C');
@@ -875,7 +922,8 @@ async function readProjectSnapshot(pid, load) {
     ?? (namedScale === 'min' ? 'minor' : namedScale === 'maj' ? 'major' : namedScale)
     ?? (metaR.name === SHOWCASE_NAME ? 'minor' : 'major');
   const keyChanged = switchedProject || currentProject.projectRoot !== projectRoot || currentProject.projectScale !== projectScale;
-  currentProject = { id: pid, name: metaR.name, bpm: metaR.bpm, revision: metaR.revision, projectRoot, projectScale, tempo_map: meta.tempo_map || [], meter_map: meta.meter_map || [] };
+  currentProject = { id: pid, name: metaR.name, bpm: metaR.bpm, revision: metaR.revision, projectRoot, projectScale,
+    tempo_map: timeline.tempo_map || [], meter_map: timeline.meter_map || [], time_signature: timeline.time_signature };
   for (const collection of [armedTrackIds, monitorTrackIds, trackViews, trackMeterStates, padAssignments]) {
     for (const id of collection.keys()) if (!trR.some(tr => tr.id === id)) collection.delete(id);
   }
@@ -885,15 +933,15 @@ async function readProjectSnapshot(pid, load) {
   audioRefs = arR;
   automation = auR;
   markers = mkR;
-  transportTotalSteps = computeTotalSteps(clips, notes, true);
-  rollTotalSteps = computeTotalSteps(clips, notes, false);
+  const timeMap = engine.projectTimeMap(currentProject);
+  transportTotalSteps = computeTotalSteps(clips, notes, true, timeMap);
+  rollTotalSteps = computeTotalSteps(clips, notes, false, timeMap);
   rebuildMidiStepIndex();
 
   engine.totalSteps = transportTotalSteps;
-  engine.setBpm(currentProject.bpm);
-  engine.updateLiveArrangement({ tracks, clips, automation });
+  engine.updateLiveArrangement({ tracks, clips, automation, timeMap });
 
-  if ($('bpm-input')) $('bpm-input').value = String(currentProject.bpm);
+  if ($('bpm-input')) $('bpm-input').value = String(timeMap.bpmAtTick(0));
   if ($('rev-pill')) $('rev-pill').textContent = `rev ${currentProject.revision}`;
   if (keyChanged) syncScaleControls(projectRoot, projectScale);
   else pianoRoll.setScale($('roll-root').value, $('roll-scale').value);
@@ -907,6 +955,7 @@ async function readProjectSnapshot(pid, load) {
 
   renderTracks();
   syncArrangementView();
+  updateOledCounter(arrangement.visualTick);
   renderSampleBankList();
   if (dockOpen && dockTab === 'roll') renderRoll();
 
@@ -916,7 +965,7 @@ async function readProjectSnapshot(pid, load) {
     updateOledCounter(0);
     updateSelectionOled(null);
     requestAnimationFrame(() => {
-      const bars = Math.max(4, Math.ceil(transportTotalSteps / 16));
+      const bars = barsCovering(transportTotalSteps * STEP_TICKS);
       if (bars > 256 && typeof arrangement.zoomToSpanSeconds === 'function') {
         arrangement.zoomToSpanSeconds(300, 0);
       } else {
@@ -953,7 +1002,7 @@ async function seedDefaultTrackIfEmpty(pid) {
       op: 'put',
       section: 'clips',
       id: 'c-synth',
-      record: JSON.stringify({ id: 'c-synth', track_id: 't-synth', start_tick: 0, length_ticks: 3840, name: 'Main Pattern' }),
+      record: JSON.stringify({ id: 'c-synth', track_id: 't-synth', start_tick: 0, length_ticks: engine.timeMap.barToTick(2), name: 'Main Pattern' }),
     },
   ];
   await applyProjectEdits('init', () => edits, pid);
@@ -970,7 +1019,7 @@ function ensureClipForTrack(trackId, clipId) {
   if (clipId && !clip) throw new Error('The target MIDI clip was removed.');
   if (clip) return { clip, extraEdit: null };
   const cid = reqId('c');
-  clip = { id: cid, track_id: trackId, start_tick: 0, length_ticks: Math.max(3840, rollTotalSteps * STEP_TICKS), name: 'MIDI Pattern' };
+  clip = { id: cid, track_id: trackId, start_tick: 0, length_ticks: Math.max(engine.timeMap.barToTick(2), rollTotalSteps * STEP_TICKS), name: 'MIDI Pattern' };
   return { clip, extraEdit: { op: 'put', section: 'clips', id: cid, record: JSON.stringify(clip) } };
 }
 
@@ -978,24 +1027,26 @@ function ensureClipForTrack(trackId, clipId) {
 // Pro Tools Track Headers (92px exact height, 1:1 locked to Timeline Canvas!)
 // ============================================================================
 const LEGACY_FX_TYPES = new Set(['eq3', 'compressor', 'lowpass', 'highpass', 'saturator', 'delay', 'reverb', 'chorus', 'bitcrusher', 'limiter']);
-function serializeFxChainForApi(chain) {
-  return (chain || []).map(fx => ({
-    ...fx,
-    params: LEGACY_FX_TYPES.has(fx.type) ? { ...fx.params } : { params_json: JSON.stringify(fx.params || {}) },
-  }));
-}
 
 function editRack(trackId, edit) {
   return enqueueEdit(async pid => {
     const track = tracks.find(t => t.id === trackId);
     if (!track) return;
-    const chain = (track.fx_chain || []).map(fx => ({ ...fx, params: { ...fx.params } }));
+    const chain = JSON.parse(JSON.stringify(track.fx_chain || []));
     try {
       if (edit(chain) === false) return;
       if (chain.length > 12) throw new Error('Track already has twelve inserts.');
+      // Older inserts can also carry extensions outside the structured schema
+      // (for example bitcrusher.downsample).
+      const simple = chain.every(fx => {
+        if (!LEGACY_FX_TYPES.has(fx.type)) return false;
+        const fields = defaultParamsFor(fx.type);
+        return Object.keys(fx.params || {}).every(key => Object.hasOwn(fields, key));
+      });
       const commit = captureUndo();
       await invokeTool('fx_chain_set', {
-        project_id: pid, track_id: trackId, expected_revision: currentProject.revision, chain: serializeFxChainForApi(chain),
+        project_id: pid, track_id: trackId, expected_revision: currentProject.revision,
+        ...(simple ? { chain } : { chain_json: JSON.stringify(chain) }),
       });
       if (!isCurrent(pid)) return;
       commit();
@@ -1930,13 +1981,13 @@ function wireVisualEqCanvas() {
       if (slot < 0) {
         // A wheel burst may have added the EQ while this edit waited in the queue.
         const added = chain.find(fx => fx.type === 'eq3' && fx.enabled !== false);
-        if (added) added.params = savedParams;
+        if (added) added.params = { ...added.params, ...savedParams };
         else chain.push({ type: 'eq3', params: savedParams, enabled: true });
       } else {
         if (chain[slot]?.type !== 'eq3' || chain[slot].enabled === false) {
           throw new Error('The EQ slot changed. Retry the edit.');
         }
-        chain[slot].params = savedParams;
+        chain[slot].params = { ...chain[slot].params, ...savedParams };
       }
     });
     if (eqPreview === preview) eqPreview = null;
@@ -2232,7 +2283,8 @@ async function beginAudioRecording(track) {
   if (!navigator.mediaDevices?.getUserMedia) return showBanner('Microphone access is unavailable in this host.', true);
   const punch = $('rec-punch').checked && loopRegion;
   const startTick = punch ? punch.startTick : Math.round(arrangement.cursorTick || 0);
-  const capture = { pid, trackId: track.id, startTick, stream: null, timer: null, maxSeconds: punch ? (punch.endTick - punch.startTick) / (engine.bpm * 8) : Infinity };
+  const capture = { pid, trackId: track.id, startTick, stream: null, timer: null,
+    maxSeconds: punch ? engine.timeMap.duration(punch.startTick, punch.endTick - punch.startTick) : Infinity };
   audioRecording = capture;
   recording = true;
   $('btn-record').classList.add('recording');
@@ -2256,11 +2308,12 @@ async function beginAudioRecording(track) {
     await preloadProjectAudioBuffers(pid, null, { silent: true, startStep: startTick / STEP_TICKS });
     if (audioRecording !== capture) return;
     const count = Number($('rec-count-in').value) || 0;
-    const beat = 60 / engine.bpm;
     if (count) {
+      const { numerator, denominator } = engine.timeMap.meterAtTick(startTick);
+      const beat = 60 / engine.timeMap.bpmAtTick(startTick) * 4 / denominator;
       showBanner('Count-in…');
-      for (let i = 0; i < count * 4; i++) engine._click(i % 4 === 0, ctx.currentTime + i * beat);
-      await new Promise(resolve => { capture.timer = setTimeout(resolve, count * 4 * beat * 1000); capture.cancelWait = resolve; });
+      for (let i = 0; i < count * numerator; i++) engine._click(i % numerator === 0, ctx.currentTime + i * beat);
+      await new Promise(resolve => { capture.timer = setTimeout(resolve, count * numerator * beat * 1000); capture.cancelWait = resolve; });
       if (audioRecording !== capture) return;
     }
     await engine.startAudioCapture(stream);
@@ -2269,7 +2322,7 @@ async function beginAudioRecording(track) {
     showBanner('Recording audio…');
     await startTransport(startTick / STEP_TICKS);
     if (punch && audioRecording === capture) {
-      capture.timer = setTimeout(() => stopTransport(), (punch.endTick - punch.startTick) / (engine.bpm * 8) * 1000);
+      capture.timer = setTimeout(() => stopTransport(), capture.maxSeconds * 1000);
     }
   } catch (error) {
     if (audioRecording === capture) {
@@ -2307,10 +2360,13 @@ async function finishAudioRecording() {
 // Live MIDI Keyboard / Piano Recording (R-armed + ● Rec)
 // ============================================================================
 function releaseKey(code) {
+  heldPads.get(code)?.();
+  heldPads.delete(code);
   const ev = heldNotes.get(code);
   if (!ev) return;
   heldNotes.delete(code);
-  ev.lengthTicks = Math.max(1, Math.round((engine.ctx.currentTime - ev.started) * ev.ticksPerSec));
+  const end = ticksToSeconds(ev.tick) + (engine.ctx.currentTime - ev.started);
+  ev.lengthTicks = Math.max(1, Math.round(engine.timeMap.secondsToTick(end) - ev.tick));
 }
 
 function finishRecording() {
@@ -2403,8 +2459,19 @@ function canRecordMidi(track) {
 }
 
 function padRef(trackId, pitch, track = tracks.find(t => t.id === trackId)) {
-  if (track?.kind === 'sampler' || track?.voice === 'drums') return track.drum_pads?.find(p => p.note === pitch)?.audio_ref_id || null;
+  if (track?.kind === 'sampler' || track?.voice === 'drums') {
+    const pad = (track.drum_pads || track.pads)?.find(p => p.note === pitch);
+    return pad?.audio_ref_id || null;
+  }
   return padAssignments.get(trackId)?.get(pitch) || null;
+}
+
+function playLivePad(trackId, pitch, ref, velocity, code) {
+  if (!code || !engine.trackMeta.get(trackId)?.pads) return engine.triggerSamplerPad(trackId, pitch, ref, velocity);
+  heldPads.get(code)?.();
+  heldPads.delete(code);
+  const release = engine.triggerSamplerPad(trackId, pitch, ref, velocity, null, null, Infinity);
+  if (release) heldPads.set(code, release);
 }
 
 function selectPad(index) {
@@ -2443,7 +2510,7 @@ function hitPad(index, code = null, pressure = 0) {
   const pitch = 36 + index;
   const velocity = pressure > 0 ? Math.max(1, Math.round(127 * pressure)) : Number($('pad-velocity').value) || 104;
   liveUntil = Date.now() + 1000;
-  engine.triggerSamplerPad(tr.id, pitch, padRef(tr.id, pitch), velocity);
+  playLivePad(tr.id, pitch, padRef(tr.id, pitch), velocity, code);
   if (canRecordMidi(tr)) recordMidiHit(tr, pitch, velocity, code, true);
   selectPad(index);
   const pad = $('pad-grid').children[index];
@@ -2468,8 +2535,11 @@ function wirePads() {
     name.textContent = PAD_NAMES[index];
     pad.append(shortcut, name);
     pad.addEventListener('pointerdown', e => {
-      if (e.button === 0) hitPad(index, null, e.pointerType === 'pen' ? e.pressure : 0);
+      if (e.button !== 0) return;
+      pad.setPointerCapture?.(e.pointerId);
+      hitPad(index, 'pointer:' + e.pointerId, e.pointerType === 'pen' ? e.pressure : 0);
     });
+    pad.addEventListener('lostpointercapture', e => releaseKey('pointer:' + e.pointerId));
     pad.addEventListener('click', e => { if (!e.detail) hitPad(index); });
     $('pad-grid').append(pad);
     const option = document.createElement('option');
@@ -2540,8 +2610,9 @@ function triggerLiveMidiPitch(pitch, velocity = 104, code = null) {
   if (!tr) return;
   liveUntil = Date.now() + 1000;
   const ref = padRef(tr.id, pitch, tr);
-  if (tr.kind === 'sampler' || (tr.voice === 'drums' && ref)) engine.triggerSamplerPad(tr.id, pitch, ref, velocity);
-  else engine.playNote(tr.voice || 'synth', pitch, 0.34, velocity, tr.gain ?? 0.8, tr.id);
+  if (tr.kind === 'sampler' || (tr.voice === 'drums' && (ref || engine.trackMeta.get(tr.id)?.pads?.has(pitch)))) {
+    playLivePad(tr.id, pitch, ref, velocity, code);
+  } else engine.playNote(tr.voice || 'synth', pitch, 0.34, velocity, tr.gain ?? 0.8, tr.id);
   if ($('lcd-sr')) $('lcd-sr').textContent = engine.getSampleRateKhz();
   if (dockOpen && dockTab === 'roll') pianoRoll.flashPitches([{ pitch }]);
   recordMidiHit(tr, pitch, velocity, code);
@@ -2558,8 +2629,8 @@ function recordMidiHit(tr, pitch, velocity, code, pad = false) {
       || ensureClipForTrack(tr.id).clip);
     const ev = {
       id: reqId(pad ? 'n-pad' : 'n-rec'), pid, trackId: tr.id, clipId: clip?.id || newClip.id, newClip,
-      pitch, tick, velocity, lengthTicks: arrangement.gridTicks || STEP_TICKS,
-      started: engine.ctx.currentTime, ticksPerSec: engine.bpm * 8,
+      pitch, tick, velocity, lengthTicks: arrangement.gridTicksAt?.(tick) || STEP_TICKS,
+      started: engine.ctx.currentTime,
     };
     recordedNotesBuffer.push(ev);
     if (code) heldNotes.set(code, ev);
@@ -2615,12 +2686,13 @@ function syncScaleControls(root, scale) {
   const normalizedRoot = rootName.charAt(0).toUpperCase() + rootName.slice(1).toLowerCase();
   const canonicalRoot = ({ 'D#': 'Eb', 'G#': 'Ab', 'A#': 'Bb', Db: 'C#', Gb: 'F#' })[normalizedRoot] || normalizedRoot;
   const commonScales = ['major', 'minor', 'dorian', 'phrygian', 'lydian', 'mixolydian'];
-  const rollScales = [...commonScales, 'harmonic_minor', 'pentatonic_minor', 'pentatonic_major'];
+  const hasMode = (select, mode) => Array.from(select.options || []).some(opt => opt.value === mode);
   const key = ['C', 'C#', 'D', 'Eb', 'E', 'F', 'F#', 'G', 'Ab', 'A', 'Bb', 'B'].includes(canonicalRoot) ? canonicalRoot : 'C';
-  const mode = rollScales.includes(scale) ? scale : 'major';
+  const mode = scale && (!$('roll-scale').options || hasMode($('roll-scale'), scale)) ? scale : 'major';
   for (const prefix of ['roll', 'prod', 'arr']) {
     $(prefix + '-root').value = key;
-    if (prefix === 'roll' || commonScales.includes(mode)) $(prefix + '-scale').value = mode;
+    const select = $(prefix + '-scale');
+    if (prefix === 'roll' || commonScales.includes(mode) || hasMode(select, mode)) select.value = mode;
   }
   pianoRoll.setScale(key, mode);
   $('lcd-key').textContent = `${key} ${mode.slice(0, 3).toUpperCase()}`;
@@ -2635,6 +2707,7 @@ function renderRoll() {
     selectedTrackId,
     activeClipId: activePattern(selectedTrackId)?.id ?? null,
     totalSteps: rollTotalSteps,
+    timeMap: engine.timeMap,
     audioRefs,
     padAssignments,
     chords: markers.filter(marker => marker.kind === 'chord'),
@@ -2654,7 +2727,7 @@ async function toggleCell(pitch, step, existing) {
   if (!existing) {
     liveUntil = Date.now() + 1000;
     const ref = padRef(trackId, pitch, activeTrack);
-    if (activeTrack?.kind === 'sampler' || (activeTrack?.voice === 'drums' && ref)) {
+    if (activeTrack?.kind === 'sampler' || (activeTrack?.voice === 'drums' && (ref || engine.trackMeta.get(trackId)?.pads?.has(pitch)))) {
       engine.triggerSamplerPad(trackId, pitch, ref, 100);
     } else {
       engine.playNote(activeTrack?.voice || 'synth', pitch, 0.24, 100, activeTrack?.gain ?? 0.8, trackId);
@@ -2786,7 +2859,7 @@ async function startColdTransport(targetPid, myGen, resolvedStartStep) {
   const { activeClips, priority, allNeeded } = playbackAudio();
   if (allNeeded.size) {
     const startTick = resolvedStartStep * STEP_TICKS;
-    const immediateHorizon = startTick + 20 * TICKS_PER_BAR;
+    const immediateHorizon = startTick + 20 * engine.timeMap.meterAtTick(startTick).ticksPerBar;
     const immediateRefs = new Set(
       activeClips
         .filter((c) => {
@@ -3011,7 +3084,7 @@ const arrangement = new ArrangementTimeline($('arrange-canvas'), $('arrange-scro
   onScrubTick: tick => { pendingScrubTick = tick; },
   onViewChange: () => syncZoomReadout(),
   onSeekTick: commitSeek,
-  onSeekBar: bar => commitSeek(bar * TICKS_PER_BAR),
+  onSeekBar: bar => commitSeek(engine.timeMap.barToTick(bar)),
   onSelectTrack: (trackId) => {
     selectedTrackId = trackId;
     renderTracks();
@@ -3052,9 +3125,8 @@ const arrangement = new ArrangementTimeline($('arrange-canvas'), $('arrange-scro
   }),
   onEditTempoMeter: tick => {
     meterEditTick = tick;
-    const tempo = currentProject?.tempo_map?.filter(point => point.tick <= tick).at(-1);
-    const meter = currentProject?.meter_map?.filter(point => point.tick <= tick).at(-1);
-    $('tempo-edit-bpm').value = String(tempo?.bpm || currentProject?.bpm || 128);
+    const meter = engine.timeMap.meterAtTick(tick);
+    $('tempo-edit-bpm').value = String(Math.round(engine.timeMap.bpmAtTick(tick)));
     $('meter-numerator').value = String(meter?.numerator || 4);
     $('meter-denominator').value = String(meter?.denominator || 4);
     $('tempo-meter-dialog').showModal?.();
@@ -3067,7 +3139,7 @@ const arrangement = new ArrangementTimeline($('arrange-canvas'), $('arrange-scro
       engine.setLoopRegion(region.startTick / STEP_TICKS, region.endTick / STEP_TICKS);
       engine.loop = true;
       $('btn-loop')?.classList.add('loop-on');
-      showBanner(`Loop region set: ${formatBarBeatTick(region.startTick)} → ${formatBarBeatTick(region.endTick)}`);
+      showBanner(`Loop region set: ${formatBarBeatTick(region.startTick, engine.timeMap)} → ${formatBarBeatTick(region.endTick, engine.timeMap)}`);
     } else {
       engine.setLoopRegion(0, 0);
     }
@@ -3604,7 +3676,7 @@ function wireEvents() {
     const patch = { loop_enabled: !clip.loop_enabled };
     if (patch.loop_enabled && !clip.loop_length_ticks) {
       const ref = audioRefs.find(r => r.id === clip.audio_ref_id);
-      patch.loop_length_ticks = Math.round(ref?.bars * TICKS_PER_BAR) || clip.length_ticks;
+      patch.loop_length_ticks = Math.round(ref?.bars * engine.timeMap.meterAtTick(clip.start_tick || 0).ticksPerBar) || clip.length_ticks;
     }
     mutateClip(clip, patch);
   });
@@ -3915,7 +3987,11 @@ function wireEvents() {
 
   const bitDepth = () => {
     $('arr-depth-24').disabled = false;
-    return Number($('arr-render-depth').value) === 24 ? 24 : 16;
+    const depth = $('arr-render-depth');
+    const flac = $('arr-render-fmt').value === 'flac';
+    $('arr-depth-32').disabled = flac;
+    if (flac && depth.value === '32') depth.value = '24';
+    return [24, 32].includes(Number(depth.value)) ? Number(depth.value) : 16;
   };
   $('arr-render-fmt').addEventListener('change', bitDepth);
   bitDepth();
@@ -3956,6 +4032,11 @@ function wireEvents() {
       tail_seconds: 1.5,
       max_wall_seconds: 8,
     };
+    for (const [id, key] of [['arr-render-lufs', 'target_lufs'], ['arr-render-peak', 'true_peak_ceiling_dbtp']]) {
+      const input = $(id);
+      if (!input.reportValidity()) return;
+      if (input.value !== '') basePayload[key] = Number(input.value);
+    }
     if (useRange && $('arr-render-start').value !== '') basePayload.start_seconds = Number($('arr-render-start').value);
     if (useRange && $('arr-render-end').value !== '') basePayload.end_seconds = Number($('arr-render-end').value);
 
@@ -4022,13 +4103,17 @@ function wireEvents() {
 
   $('bpm-input')?.addEventListener('change', async () => {
     const bpm = Math.max(20, Math.min(320, Math.round(Number($('bpm-input').value) || 128)));
-    engine.setBpm(bpm);
+    const openingTempo = () => currentProject?.tempo_map?.map(point => point.tick === 0 ? { ...point, bpm } : point);
+    engine.setBpm(bpm, openingTempo());
     $('bpm-input').value = String(bpm);
-    await enqueueEdit(pid =>
-      applyProjectEdits('bpm', () => [
-        { op: 'put', section: 'meta', id: pid, record: JSON.stringify({ name: currentProject.name, bpm }) },
-      ], pid),
-    );
+    await enqueueEdit(pid => applyProjectEdits('bpm', () => {
+      const record = { name: currentProject.name, bpm };
+      if (currentProject.tempo_map?.some(point => point.tick === 0)) {
+        record.tempo_map = openingTempo();
+        record.meter_map = currentProject.meter_map;
+      }
+      return [{ op: 'put', section: 'meta', id: record.tempo_map ? 'timeline' : pid, record: JSON.stringify(record) }];
+    }, pid));
   });
 
   // Transport Buttons
@@ -4168,7 +4253,7 @@ function wireEvents() {
         op: 'put',
         section: 'clips',
         id: cid,
-        record: JSON.stringify({ id: cid, track_id: tid, start_tick: 0, length_ticks: 3840, name: 'MIDI Pattern' }),
+        record: JSON.stringify({ id: cid, track_id: tid, start_tick: 0, length_ticks: engine.timeMap.barToTick(2), name: 'MIDI Pattern' }),
       },
     ]);
     if (!ok || !isCurrent(targetPid)) return;
@@ -4276,6 +4361,7 @@ function wireEvents() {
   window.addEventListener('keyup', e => releaseKey(e.code));
   window.addEventListener('blur', () => {
     engine.releaseHardwareMidi();
+    for (const code of heldPads.keys()) releaseKey(code);
     for (const code of heldNotes.keys()) releaseKey(code);
   });
   window.addEventListener('keydown', (e) => {
@@ -4289,11 +4375,13 @@ function wireEvents() {
       closeMarker();
       return;
     }
-    const focused = document.activeElement;
+    const focused = document.activeElement || e.target;
     const tag = focused?.tagName;
+    if (e.code === 'Space' && (['BUTTON', 'SUMMARY', 'A', 'INPUT', 'SELECT', 'TEXTAREA'].includes(tag)
+        || focused?.getAttribute?.('role') === 'button'
+        || focused?.closest?.('button, summary, a, [role="button"]'))) return;
     if (focused?.isContentEditable || tag === 'TEXTAREA' || tag === 'SELECT') return;
-    if (tag === 'INPUT' && !(focused.type === 'range' && (e.code === 'Space' ||
-        (focused.id === 'pad-velocity' && PAD_KEYS.includes(e.code))))) return;
+    if (tag === 'INPUT' && !(focused.id === 'pad-velocity' && PAD_KEYS.includes(e.code))) return;
     if (e.repeat) {
       if (e.code === 'Space' || ((e.ctrlKey || e.metaKey) && e.code === 'KeyD')) e.preventDefault();
       return;
@@ -4520,16 +4608,29 @@ function wireWave2Controls() {
   $('shortcut-open')?.addEventListener('click', () => $('shortcut-sheet').showModal?.());
   $('shortcut-close')?.addEventListener('click', () => $('shortcut-sheet').close?.());
   $('tempo-meter-cancel')?.addEventListener('click', () => $('tempo-meter-dialog').close?.());
-  $('tempo-meter-form')?.addEventListener('submit', event => {
+  $('tempo-meter-form')?.addEventListener('submit', async event => {
     event.preventDefault();
     $('tempo-meter-dialog').close?.();
     if (!currentProject) return;
     const bpm = Math.round(Number($('tempo-edit-bpm').value));
-    const meter = { tick: meterEditTick, numerator: Number($('meter-numerator').value), denominator: Number($('meter-denominator').value) };
-    const merge = (map, point) => [...(map || []).filter(item => item.tick !== point.tick), point].sort((a, b) => a.tick - b.tick);
-    queueProjectEdits('tempo-meter', () => [{ op: 'put', section: 'meta', id: 'timeline',
-      record: JSON.stringify({ name: currentProject.name, bpm: meterEditTick === 0 ? bpm : currentProject.bpm,
-        tempo_map: merge(currentProject.tempo_map, { tick: meterEditTick, bpm }), meter_map: merge(currentProject.meter_map, meter) }) }]);
+    const tick = meterEditTick;
+    const meter = { tick, numerator: Number($('meter-numerator').value), denominator: Number($('meter-denominator').value) };
+    const merge = (map, point) => [...map.filter(item => item.tick !== tick),
+      { ...map.find(item => item.tick === tick), ...point }].sort((a, b) => a.tick - b.tick);
+    const saved = await enqueueEdit(pid => applyProjectEdits('tempo-meter', () => [{
+      op: 'put', section: 'meta', id: 'timeline',
+      record: JSON.stringify({
+        name: currentProject.name, bpm: tick === 0 ? bpm : currentProject.bpm,
+        tempo_map: merge(currentProject.tempo_map || [], { tick, bpm }),
+        meter_map: merge(currentProject.meter_map || [], meter),
+      }),
+    }], pid));
+    if (saved) {
+      const actual = engine.timeMap.meterAtTick(tick);
+      if (actual.numerator !== meter.numerator || actual.denominator !== meter.denominator || engine.timeMap.bpmAtTick(tick) !== bpm) {
+        showBanner('The project host did not return the edited tempo or meter. Playback follows the reloaded project.', true);
+      }
+    }
   });
   $('master-strip-gain')?.addEventListener('input', event => {
     const gain = Number(event.target.value) / 100;
@@ -4638,7 +4739,7 @@ async function insertChordEventsIntoActiveTrack(progression) {
     const ok = await applyProjectEdits('chords', () => {
       const { clip, extraEdit } = ensureClipForTrack(trackId, targetClipId);
       const edits = [];
-      const maxEndTick = events.reduce((m, ev) => Math.max(m, (ev.start_tick || 0) + (ev.length_ticks || STEP_TICKS)), clip.length_ticks || 3840);
+      const maxEndTick = events.reduce((m, ev) => Math.max(m, (ev.start_tick || 0) + (ev.length_ticks || STEP_TICKS)), clip.length_ticks || engine.timeMap.barToTick(2));
       if (extraEdit || maxEndTick > (clip.length_ticks || 0)) {
         edits.push({
           op: 'put',
@@ -4680,6 +4781,7 @@ async function insertChordEventsIntoActiveTrack(progression) {
 const labs = wireLabs({
   getProject: () => isCurrent(currentProject?.id) ? currentProject : null,
   getTrack: () => tracks.find((track) => track.id === selectedTrackId),
+  getClip: () => clips.find(clip => clip.id === selectedClipId),
   api,
   reload: reloadProject,
   getCursorTick: () => arrangement.cursorTick,

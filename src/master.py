@@ -325,10 +325,8 @@ def analyze_reference_profile(app_dir: Path, wav_path: Path | str) -> dict:
 
     try:
         if target.suffix.lower() == ".wav":
-            with wave.open(str(target), "rb") as wf:
-                nframes = int(wf.getnframes())
-                sw = int(wf.getsampwidth())
-                ch = int(wf.getnchannels())
+            with audio_meter.open_wav(target) as wf:
+                nframes, sw, ch = wf.frames, wf.width, wf.channels
                 if nframes <= _FFT_SIZE:
                     starts = [0]
                 else:
@@ -341,7 +339,10 @@ def analyze_reference_profile(app_dir: Path, wav_path: Path | str) -> dict:
                 for pos in starts:
                     wf.setpos(pos)
                     raw = wf.readframes(_FFT_SIZE)
-                    left, right = _decode_pcm_lr(raw, ch, sw)
+                    if wf.is_float:
+                        left, right = audio_meter.decode_float_stereo(raw, sw, ch)
+                    else:
+                        left, right = _decode_pcm_lr(raw, ch, sw)
                     tp, em, es = _accumulate_window_spectrum(left, right, sample_rate, band_powers, bin_ranges)
                     total_power += tp
                     total_em += em

@@ -6,6 +6,7 @@ import json
 import math
 import operator
 from pathlib import Path
+import re
 import statistics
 import sys
 import tempfile
@@ -37,6 +38,210 @@ _BANDS = ("sub", "bass", "low_mid", "mid", "presence", "air")
 _EDGES = (20, 80, 160, 450, 2500, 7000, 18000)
 _QUIET = 10 ** (-58 / 20)
 _AXES = ("technical", "tonal_balance", "tuning_harmony", "stereo_mono", "dynamics_form")
+LOUDNESS_TARGET_TOLERANCE_LU = 8.0
+_OMNI_WINDOW_SECONDS = 25.0
+_OMNI_MAX_WINDOWS = 3
+_OMNI_MAX_SCORE_DELTA = 8.0
+_OMNI_DEFECT_CONF_THRESHOLD = 0.75
+_KEY_CLASH_THRESHOLD_DEFAULT = 0.72
+_CHROMATIC_GENRE_THRESHOLDS: dict[str, float] = {
+    "experimental": 0.45,
+    "jazz": 0.52,
+    "funk_soul": 0.52,
+    "blues": 0.52,
+    "cinematic": 0.58,
+    "orchestral": 0.58,
+    "metal": 0.58,
+}
+_CHROMATIC_PROMPT_TOKENS: tuple[tuple[re.Pattern[str], float], ...] = (
+    (re.compile(r"\b(?:experimental|avant\s+garde|polyrhythm|atonal)\b", re.I), 0.45),
+    (re.compile(r"\b(?:jazz|bebop|hard\s+bop|swing|funk|funky|soul|blues)\b", re.I), 0.52),
+    (re.compile(r"\b(?:cinematic|orchestral|symphon\w*|classical|metal|thrash)\b", re.I), 0.58),
+)
+
+
+def _key_clash_threshold(genre: str | None, prompt: str = "") -> float:
+    """Return minimum in-key tonal ratio for a 4s window before flagging out_of_key_clash."""
+    if isinstance(genre, str) and genre.strip():
+        g = genre.strip().lower().replace("-", "_").replace(" ", "_")
+        if g in _CHROMATIC_GENRE_THRESHOLDS:
+            return _CHROMATIC_GENRE_THRESHOLDS[g]
+        for pat, thresh in _CHROMATIC_PROMPT_TOKENS:
+            if pat.search(genre):
+                return thresh
+    if isinstance(prompt, str) and prompt.strip():
+        for pat, thresh in _CHROMATIC_PROMPT_TOKENS:
+            if pat.search(prompt):
+                return thresh
+    return _KEY_CLASH_THRESHOLD_DEFAULT
+_MODEL_CACHE: dict[tuple[str, str], object] = {}
+_OMNI_CAPTION_CUE_RULES: tuple[tuple[str, re.Pattern[str], str], ...] = (
+    ("severe_clipping", re.compile(r"\b(?:severe|heavy|audible)\s+(?:clipping|distortion|overdrive)\b", re.I), "high"),
+    ("harsh_resonance", re.compile(r"\b(?:harsh|piercing)\s+(?:resonance|sibilance|highs|frequency|spike)\b", re.I), "high"),
+    ("out_of_tune", re.compile(r"\b(?:out\s+of\s+(?:tune|key)|dissonant\s+clash|wrong\s+notes?)\b", re.I), "high"),
+    ("phase_issues", re.compile(r"\b(?:phase\s+cancellation|phase\s+inversion|hollow\s+mono)\b", re.I), "high"),
+    ("silence_dropout", re.compile(r"\b(?:abrupt\s+silence|audio\s+dropout|dead\s+silence|cuts?\s+out)\b", re.I), "high"),
+)
+
+
+def _select_omni_windows(
+    duration_s: float,
+    *,
+    window_s: float = _OMNI_WINDOW_SECONDS,
+    max_windows: int = _OMNI_MAX_WINDOWS,
+) -> list[tuple[float, float]]:
+    """Choose up to 3 representative 25s windows (start, middle, end) for audio > 30s."""
+    if not isinstance(duration_s, (int, float)) or not math.isfinite(duration_s) or duration_s <= 0:
+        return []
+    total = float(duration_s)
+    if total <= 30.0:
+        return [(0.0, round(total, 4))]
+    w = min(float(window_s), total)
+    raw_starts = [0.0]
+    if max_windows >= 3:
+        raw_starts.append(max(0.0, min(total - w, (total - w) * 0.5)))
+    if max_windows >= 2:
+        raw_starts.append(max(0.0, total - w))
+    windows: list[tuple[float, float]] = []
+    for st in sorted(raw_starts):
+        if windows and abs(st - windows[-1][0]) < 0.5:
+            continue
+        windows.append((round(st, 4), round(min(total, st + w), 4)))
+        if len(windows) >= max_windows:
+            break
+    return windows
+
+
+def _extract_json_object(text: str) -> dict | None:
+    cleaned = str(text or "").strip()
+    if not cleaned:
+        return None
+    fenced = re.search(r"```(?:json)?\s*(\{.*?\})\s*```", cleaned, re.S | re.I)
+    candidates = [fenced.group(1)] if fenced else []
+    if cleaned.startswith("{"):
+        candidates.append(cleaned)
+    first_brace = cleaned.find("{")
+    last_brace = cleaned.rfind("}")
+    if first_brace != -1 and last_brace > first_brace:
+        candidates.append(cleaned[first_brace : last_brace + 1])
+    for cand in candidates:
+        try:
+            doc = json.loads(cand)
+        except ValueError:
+            continue
+        if isinstance(doc, dict):
+            return doc
+    return None
+
+
+def _normalize_omni_defect(item: object, default_conf: float) -> dict | None:
+    if isinstance(item, str):
+        text = item.strip()
+        if not text:
+            return None
+        code = re.sub(r"[^a-z0-9]+", "_", text.lower()).strip("_")[:48] or "mix_defect"
+        return {
+            "code": code,
+            "detail": text[:200],
+            "confidence": round(max(0.0, min(1.0, float(default_conf))), 3),
+            "severity": "medium",
+        }
+    if not isinstance(item, dict):
+        return None
+    raw_code = str(item.get("code") or item.get("type") or item.get("label") or item.get("detail") or "").strip()
+    detail = str(item.get("detail") or item.get("description") or item.get("reason") or raw_code).strip()
+    if not raw_code and not detail:
+        return None
+    code = re.sub(r"[^a-z0-9]+", "_", (raw_code or detail).lower()).strip("_")[:48] or "mix_defect"
+    raw_conf = item.get("confidence", default_conf)
+    try:
+        conf = float(raw_conf)
+        if not math.isfinite(conf):
+            conf = default_conf
+    except (TypeError, ValueError):
+        conf = default_conf
+    conf = max(0.0, min(1.0, conf))
+    sev = str(item.get("severity") or "medium").strip().lower()
+    if sev not in ("high", "medium", "low"):
+        sev = "medium"
+    return {
+        "code": code,
+        "detail": (detail or code)[:200],
+        "confidence": round(conf, 3),
+        "severity": sev,
+    }
+
+
+def _parse_omni_response(response: dict | str) -> dict | None:
+    """Normalize structured JSON or plain-text Omni Critic output."""
+    if isinstance(response, str):
+        response = {"raw_text": response}
+    if not isinstance(response, dict):
+        return None
+
+    windows_s = response.get("windows_s")
+    parsed_json = None
+    if any(k in response for k in ("musicality_1_10", "defects", "confidence")):
+        parsed_json = response
+    else:
+        raw_text = response.get("raw_text") if isinstance(response.get("raw_text"), str) else response.get("caption")
+        if isinstance(raw_text, str):
+            parsed_json = _extract_json_object(raw_text)
+
+    if isinstance(parsed_json, dict):
+        caption = str(parsed_json.get("caption") or response.get("caption") or "").strip()[:600]
+        raw_m = parsed_json.get("musicality_1_10")
+        musicality = None
+        if isinstance(raw_m, (int, float)) and not isinstance(raw_m, bool) and math.isfinite(float(raw_m)):
+            musicality = round(max(1.0, min(10.0, float(raw_m))), 2)
+        raw_conf = parsed_json.get("confidence")
+        has_explicit_conf = (
+            isinstance(raw_conf, (int, float))
+            and not isinstance(raw_conf, bool)
+            and math.isfinite(float(raw_conf))
+        )
+        if has_explicit_conf:
+            confidence = round(max(0.0, min(1.0, float(raw_conf))), 3)
+        else:
+            confidence = 0.8 if (musicality is not None or "defects" in parsed_json) else 0.0
+        default_defect_conf = confidence if has_explicit_conf else (0.75 if confidence is None else confidence)
+        defects: list[dict] = []
+        raw_defects = parsed_json.get("defects")
+        if isinstance(raw_defects, list):
+            for entry in raw_defects[:12]:
+                norm = _normalize_omni_defect(entry, default_defect_conf)
+                if norm is not None:
+                    defects.append(norm)
+        elif raw_defects is None and caption:
+            for code, pat, sev in _OMNI_CAPTION_CUE_RULES:
+                if pat.search(caption):
+                    defects.append({
+                        "code": code,
+                        "detail": caption[:200],
+                        "confidence": 0.8,
+                        "severity": sev,
+                    })
+        if not caption and musicality is None and not defects:
+            return None
+        out: dict = {"caption": caption, "defects": defects, "confidence": confidence}
+        if musicality is not None:
+            out["musicality_1_10"] = musicality
+        if isinstance(windows_s, list) and windows_s:
+            out["windows_s"] = windows_s
+        return out
+
+    plain = str(response.get("caption") or response.get("raw_text") or "").strip()[:600]
+    if not plain:
+        return None
+    cues = [
+        {"code": code, "detail": plain[:200], "confidence": 0.8, "severity": sev}
+        for code, pat, sev in _OMNI_CAPTION_CUE_RULES
+        if pat.search(plain)
+    ]
+    out = {"caption": plain, "defects": cues, "confidence": 0.8 if cues else 0.0}
+    if isinstance(windows_s, list) and windows_s:
+        out["windows_s"] = windows_s
+    return out
 
 
 def _key(root, scale):
@@ -212,7 +417,7 @@ class _Form:
                 math.sqrt(max(0, self.hz2 / n - (self.hz / n) ** 2)))
 
 
-def _hear(app, path, meter, key):
+def _hear(app, path, meter, key, *, key_threshold: float = _KEY_CLASH_THRESHOLD_DEFAULT):
     rate, channels, width = (meter[k] for k in ("sample_rate", "channels", "sample_width"))
     if channels not in (1, 2) or not 4000 <= rate <= 192000:
         raise CriticError("critic.bad_format", "Expected mono or stereo PCM at 4–192 kHz")
@@ -230,11 +435,15 @@ def _hear(app, path, meter, key):
     previous = None
     position = 0
     with audio_meter._pcm_reader(app, path) as (wav, _):
+        is_float = bool(getattr(wav, "is_float", False))
         while raw := wav.readframes(rate * 4):
             count = len(raw) // (width * channels)
             if not count or len(raw) != count * width * channels:
                 raise CriticError("critic.bad_format", "Incomplete PCM frame")
-            left, right, _ = sample_prep._decode_pcm(raw, count, channels, width, rate)
+            if is_float:
+                left, right = audio_meter.decode_float_stereo(raw, width, channels)
+            else:
+                left, right, _ = sample_prep._decode_pcm(raw, count, channels, width, rate)
             a, b = math.sumprod(left, left), math.sumprod(right, right)
             ll += a
             rr += b
@@ -270,9 +479,10 @@ def _hear(app, path, meter, key):
                 form.add(bands, 10 * math.log10(max(1e-12, (a + b) / (2 * count))), centroid)
             if a + b < 2 * count * _QUIET ** 2:
                 continue
-            if key and sum(notes):
-                ratio = sum(notes[p] for p in key) / sum(notes)
-                if ratio < 0.72 and (clash is None or ratio < clash[0]):
+            tonal_sum = sum(notes)
+            if key and tonal_sum > 0.05 * total:
+                ratio = sum(notes[p] for p in key) / tonal_sum
+                if ratio < key_threshold and (clash is None or ratio < clash[0]):
                     clash = ratio, window
             if bands[2] / total > 0.44 and bands[2] > max(bands[1], bands[3]):
                 if mud is None or bands[2] / total > mud[0]:
@@ -374,7 +584,8 @@ def evaluate_audio(app_dir: Path, wav_path: Path | str, *, genre: str | None = N
         # path under data/. Reopen that path, never the caller's raw string.
         meter = audio_meter.analyze_wav(app, {"wav_path": str(wav_path)})
         path = app.resolve() / meter["path"]
-        metrics, events, clash, mud, harsh = _hear(app, path, meter, key)
+        key_threshold = _key_clash_threshold(genre, str(prompt or ""))
+        metrics, events, clash, mud, harsh = _hear(app, path, meter, key, key_threshold=key_threshold)
     except CriticError:
         raise
     except (audio_meter.AudioMeterError, sample_prep.SamplePrepError, backends.BackendError) as exc:
@@ -384,8 +595,16 @@ def evaluate_audio(app_dir: Path, wav_path: Path | str, *, genre: str | None = N
 
     faults, axes = _diagnose(metrics, events, clash, mud, harsh)
     findings = {}
+    warnings: list[str] = []
     if mode != "deterministic" and not read_only:
-        findings = _neural(app, path, str(prompt or genre or ""), meter["sample_rate"])
+        findings = _neural(
+            app,
+            path,
+            str(prompt or genre or ""),
+            meter["sample_rate"],
+            duration_s=metrics["duration_s"],
+            warnings=warnings,
+        )
     ears = ("full_omni_critic" if "omni_critic" in findings else
             "deterministic+aesthetics" if "audiobox_aesthetics" in findings else
             "deterministic+clap" if "clap" in findings else "deterministic")
@@ -396,32 +615,142 @@ def evaluate_audio(app_dir: Path, wav_path: Path | str, *, genre: str | None = N
         quality -= 5 * (1 - findings["clap"])
     if "audiobox_aesthetics" in findings:
         quality -= 5 * (1 - min(1, max(0, findings["audiobox_aesthetics"]["PQ"] / 10)))
+
+    omni = findings.get("omni_critic")
+    if isinstance(omni, dict):
+        omni_adj = 0.0
+        raw_omni_conf = omni.get("confidence")
+        if (
+            isinstance(raw_omni_conf, (int, float))
+            and not isinstance(raw_omni_conf, bool)
+            and math.isfinite(float(raw_omni_conf))
+        ):
+            omni_conf = max(0.0, min(1.0, float(raw_omni_conf)))
+        else:
+            omni_conf = 0.0
+        mus = omni.get("musicality_1_10")
+        if (
+            omni_conf > 0.0
+            and isinstance(mus, (int, float))
+            and not isinstance(mus, bool)
+            and math.isfinite(float(mus))
+        ):
+            omni_adj += (float(mus) - 6.0) * 2.0
+        seen_neural_codes: set[str] = set()
+        for defect in (omni.get("defects") or []):
+            if not isinstance(defect, dict):
+                continue
+            raw_d_conf = defect.get("confidence")
+            if (
+                isinstance(raw_d_conf, (int, float))
+                and not isinstance(raw_d_conf, bool)
+                and math.isfinite(float(raw_d_conf))
+            ):
+                conf = max(0.0, min(1.0, float(raw_d_conf)))
+            else:
+                conf = omni_conf
+            if conf < _OMNI_DEFECT_CONF_THRESHOLD:
+                continue
+            sev = str(defect.get("severity") or "medium").lower()
+            omni_adj -= 4.0 if sev == "high" else 2.5
+            code_slug = re.sub(r"[^a-z0-9_]+", "_", str(defect.get("code") or "defect").lower()).strip("_") or "defect"
+            fault_code = code_slug if code_slug.startswith("neural_") else f"neural_{code_slug}"
+            if fault_code not in seen_neural_codes:
+                seen_neural_codes.add(fault_code)
+                faults.append(dict(
+                    code=fault_code,
+                    severity="medium" if sev == "high" else "low",
+                    detail=f"[omni_critic] {str(defect.get('detail') or code_slug)[:200]}",
+                    suggested_fix="Audit the neural-flagged cue by ear and refine the affected mix or musical element.",
+                    window_s=[0, metrics["duration_s"]],
+                    source="omni_critic",
+                    confidence=round(conf, 3),
+                ))
+        omni_adj = max(-_OMNI_MAX_SCORE_DELTA, min(_OMNI_MAX_SCORE_DELTA, omni_adj))
+        if omni_adj != 0.0:
+            quality = min(100.0, max(0.0, quality + omni_adj))
+            metrics["omni_adjustment"] = round(omni_adj, 2)
+
     if meter["rms_dbfs"] < -58:
         quality = 0
         axes["technical"] = axes["dynamics_form"] = 0.0
-    quality = round(max(0.0, quality), 2)
+    quality = round(min(100.0, max(0.0, quality)), 2)
     delta = None if target_lufs is None else round(metrics["integrated_lufs"] - target_lufs, 2)
+    if delta is not None and abs(delta) > LOUDNESS_TARGET_TOLERANCE_LU:
+        direction = "above" if delta > 0 else "below"
+        faults.append(dict(
+            code="loudness_out_of_target",
+            severity="high",
+            detail=(
+                f"Integrated loudness {metrics['integrated_lufs']:.1f} LUFS is "
+                f"{abs(delta):.1f} LU {direction} target {target_lufs:.1f} LUFS "
+                f"(> {LOUDNESS_TARGET_TOLERANCE_LU:.1f} LU)."
+            ),
+            suggested_fix=(
+                f"Stage master bus compression/gain and true-peak limiting (-1.0 dBTP) "
+                f"so integrated loudness lands near {target_lufs:.1f} LUFS."
+            ),
+            window_s=[0, metrics["duration_s"]],
+        ))
     metrics.update(target_lufs=target_lufs, loudness_delta_lu=delta, matched_score=quality)
-    score = round(max(0.0, quality - min(8, max(0, abs(delta or 0) - 2) * 0.5)), 2)
+    if delta is not None and abs(delta) > LOUDNESS_TARGET_TOLERANCE_LU:
+        loudness_penalty = min(30.0, 8.0 + (abs(delta) - LOUDNESS_TARGET_TOLERANCE_LU) * 1.5)
+    else:
+        loudness_penalty = min(8.0, max(0.0, abs(delta or 0.0) - 2.0) * 0.5)
+    score = round(max(0.0, quality - loudness_penalty), 2)
     high = any(f["severity"] == "high" for f in faults)
     verdict = ("release_ready" if score >= 82 and not high else "needs_polish" if score >= 68
                else "needs_revision" if score >= 45 else "reject")
     return dict(score=score, verdict=verdict, ears_mode=ears, axes=axes, metrics=metrics, faults=faults,
-                neural=findings, neural_scores=findings)
+                neural=findings, neural_scores=findings, warnings=warnings)
 
 
 def compare_ab(eval_a: dict, eval_b: dict) -> dict:
-    """Undo target-distance penalties. No level boost can add quality points."""
+    """Undo target-distance penalties so raw loudness alone never cheats quality.
+
+    When B has no perceptual regression (`matched_score_b >= matched_score_a - 0.5`),
+    B wins if it resolves a high-severity fault that A had (non-loudness fault, or
+    `loudness_out_of_target` when A failed compliance with needs_revision/reject)
+    while reducing high-severity fault count and improving overall score.
+    """
     def matched(report):
         return float(report.get("metrics", {}).get("matched_score", report["score"]))
 
     a, b = matched(eval_a), matched(eval_b)
-    codes_a, codes_b = ({f["code"] for f in report["faults"]} for report in (eval_a, eval_b))
+    raw_a, raw_b = float(eval_a.get("score", a)), float(eval_b.get("score", b))
+    faults_a = [f for f in (eval_a.get("faults") or []) if isinstance(f, dict) and f.get("code")]
+    faults_b = [f for f in (eval_b.get("faults") or []) if isinstance(f, dict) and f.get("code")]
+    codes_a = {str(f["code"]) for f in faults_a}
+    codes_b = {str(f["code"]) for f in faults_b}
     resolved, new = sorted(codes_a - codes_b), sorted(codes_b - codes_a)
+    high_a = {str(f["code"]) for f in faults_a if f.get("severity") == "high"}
+    high_b = {str(f["code"]) for f in faults_b if f.get("severity") == "high"}
+    resolved_high = sorted(high_a - high_b)
     delta = round(b - a, 2)
-    winner = "B" if delta > 0.25 else "A" if delta < -0.25 else "tie"
-    summary = f"Level-matched A {a:.2f}, B {b:.2f}. " + ("No clear change." if winner == "tie"
-                                                          else f"{winner} wins by {abs(delta):.2f} points.")
+    reason = ""
+    if delta > 0.25:
+        winner = "B"
+    elif delta < -0.25:
+        winner = "A"
+    elif b >= a - 0.5 and not new and len(high_b) < len(high_a) and raw_b > raw_a:
+        non_loud_resolved = [c for c in resolved_high if c != "loudness_out_of_target"]
+        verdict_a = str(eval_a.get("verdict") or "")
+        severe_loudness_fix = (
+            "loudness_out_of_target" in resolved_high
+            and verdict_a in ("needs_revision", "reject")
+        )
+        if non_loud_resolved or severe_loudness_fix:
+            winner = "B"
+            reason = f" B resolves high-severity fault(s) {', '.join(resolved_high)} ({raw_a:.2f} -> {raw_b:.2f})."
+        else:
+            winner = "tie"
+    else:
+        winner = "tie"
+    if reason:
+        summary = f"Level-matched A {a:.2f}, B {b:.2f}.{reason}"
+    else:
+        summary = f"Level-matched A {a:.2f}, B {b:.2f}. " + ("No clear change." if winner == "tie"
+                                                              else f"{winner} wins by {abs(delta):.2f} points.")
     return dict(winner=winner, keep_b=winner == "B", score_a=a, score_b=b, delta_score=delta,
                 resolved_faults=resolved, new_faults=new, summary=summary)
 
@@ -557,54 +886,156 @@ print(json.dumps(result, allow_nan=False))
 """
 
 
-def _caption(path, checkpoint, sample_rate):
-    import torch
+def _load_omni_windows(path: Path, sample_rate: int, duration_s: float | None = None):
     import torchaudio
+
+    rate = int(sample_rate)
+    total_s = float(duration_s) if isinstance(duration_s, (int, float)) and duration_s > 0 else None
+    try:
+        info = torchaudio.info(str(path))
+        if info.sample_rate > 0:
+            rate = int(info.sample_rate)
+        if info.num_frames > 0 and info.sample_rate > 0:
+            total_s = info.num_frames / float(info.sample_rate)
+    except Exception:
+        pass
+    if total_s is None:
+        waveform, loaded_rate = torchaudio.load(str(path))
+        rate = int(loaded_rate)
+        total_s = waveform.shape[-1] / float(max(1, rate))
+        windows = _select_omni_windows(total_s)
+        mono = waveform.mean(dim=0)
+        segments = []
+        for start_s, end_s in windows:
+            s_idx = max(0, int(round(start_s * rate)))
+            e_idx = min(mono.shape[-1], max(s_idx + 1, int(round(end_s * rate))))
+            seg = torchaudio.functional.resample(mono[s_idx:e_idx], rate, 16000).numpy()
+            segments.append(seg)
+        return segments, windows
+
+    windows = _select_omni_windows(total_s)
+    segments = []
+    for start_s, end_s in windows:
+        offset = max(0, int(round(start_s * rate)))
+        num_frames = max(1, int(round((end_s - start_s) * rate)))
+        waveform, loaded_rate = torchaudio.load(str(path), frame_offset=offset, num_frames=num_frames)
+        seg = torchaudio.functional.resample(waveform.mean(dim=0), int(loaded_rate), 16000).numpy()
+        segments.append(seg)
+    return segments, windows
+
+
+_OMNI_JSON_INSTRUCTION = (
+    "Listen carefully to the audio excerpt(s) (start, middle, end) and reply ONLY with valid JSON: "
+    '{"caption":"<concise 1-2 sentence musical and mix summary>","musicality_1_10":<number 1-10>,'
+    '"confidence":<number 0-1>,"defects":[{"code":"<short_snake_case>","detail":"<brief defect>",'
+    '"confidence":<number 0-1>,"severity":"high|medium|low"}]}. Use "defects":[] if no clear defects exist.'
+)
+
+
+def _caption(path, checkpoint, sample_rate, duration_s=None):
+    import torch
     import transformers
 
-    config = next(p for p in sorted(checkpoint.rglob("config.json"))
-                  if any(p.parent.glob("*.safetensors")))
+    config = next(
+        p for p in sorted(checkpoint.rglob("config.json"))
+        if any(p.parent.glob("*.safetensors")) or any(p.parent.glob("pytorch_model*.bin"))
+    )
     folder = config.parent
     kind = json.loads(config.read_text("utf-8")).get("model_type", "").lower()
-    waveform, rate = torchaudio.load(str(path), num_frames=30 * sample_rate)
-    audio = torchaudio.functional.resample(waveform.mean(dim=0), rate, 16000).numpy()
+    segments, windows = _load_omni_windows(path, sample_rate, duration_s=duration_s)
     options = dict(local_files_only=True, device_map="auto", torch_dtype="auto")
-    instruction = "Describe the music, mix balance, dynamics and audible defects."
+    cache_key = ("omni_critic", str(folder))
     if "minicpm" in kind:
-        model = transformers.AutoModel.from_pretrained(folder, **options).eval()
-        tokenizer = transformers.AutoTokenizer.from_pretrained(folder, local_files_only=True)
-        return model.chat(msgs=[{"role": "user", "content": [audio, instruction]}],
-                          tokenizer=tokenizer, generate_audio=False, sampling=False)
-    omni = "qwen3" in kind
-    cls = (transformers.Qwen3OmniMoeForConditionalGeneration if omni
-           else transformers.Qwen2AudioForConditionalGeneration)
-    model = cls.from_pretrained(folder, **options).eval()
-    processor = transformers.AutoProcessor.from_pretrained(folder, local_files_only=True)
-    content = [{"type": "audio", "audio": str(path)}]
-    if not omni:
-        content.append({"type": "text", "text": instruction})
-    text = processor.apply_chat_template([{"role": "user", "content": content}],
-                                         add_generation_prompt=True, tokenize=False)
-    inputs = processor(text=text, audio=[audio], sampling_rate=16000,
-                       return_tensors="pt", padding=True).to(model.device)
-    with torch.inference_mode():
-        if omni:
-            output, _ = model.generate(**inputs.to(model.dtype), thinker_return_dict_in_generate=True,
-                                       thinker_max_new_tokens=256, return_audio=False)
-            ids = output.sequences
+        cached = _MODEL_CACHE.get(cache_key)
+        if cached is None:
+            model = transformers.AutoModel.from_pretrained(folder, **options).eval()
+            tokenizer = transformers.AutoTokenizer.from_pretrained(folder, local_files_only=True)
+            cached = (model, tokenizer)
+            _MODEL_CACHE[cache_key] = cached
         else:
-            ids = model.generate(**inputs, max_new_tokens=256, do_sample=False)
-    return processor.batch_decode(ids[:, inputs["input_ids"].shape[1]:], skip_special_tokens=True)[0]
+            model, tokenizer = cached
+        raw_text = model.chat(
+            msgs=[{"role": "user", "content": [*segments, _OMNI_JSON_INSTRUCTION]}],
+            tokenizer=tokenizer,
+            generate_audio=False,
+            sampling=False,
+        )
+    else:
+        omni = "qwen3" in kind
+        cached = _MODEL_CACHE.get(cache_key)
+        if cached is None:
+            cls = (transformers.Qwen3OmniMoeForConditionalGeneration if omni
+                   else transformers.Qwen2AudioForConditionalGeneration)
+            model = cls.from_pretrained(folder, **options).eval()
+            processor = transformers.AutoProcessor.from_pretrained(folder, local_files_only=True)
+            cached = (model, processor)
+            _MODEL_CACHE[cache_key] = cached
+        else:
+            model, processor = cached
+        content = [{"type": "audio", "audio": str(path)} for _ in segments]
+        content.append({"type": "text", "text": _OMNI_JSON_INSTRUCTION})
+        text = processor.apply_chat_template([{"role": "user", "content": content}],
+                                             add_generation_prompt=True, tokenize=False)
+        inputs = processor(text=text, audio=segments, sampling_rate=16000,
+                           return_tensors="pt", padding=True).to(model.device)
+        with torch.inference_mode():
+            if omni:
+                output, _ = model.generate(**inputs.to(model.dtype), thinker_return_dict_in_generate=True,
+                                           thinker_max_new_tokens=256, return_audio=False)
+                ids = output.sequences
+            else:
+                ids = model.generate(**inputs, max_new_tokens=256, do_sample=False)
+        raw_text = processor.batch_decode(ids[:, inputs["input_ids"].shape[1]:], skip_special_tokens=True)[0]
+    parsed = _parse_omni_response({
+        "raw_text": str(raw_text),
+        "windows_s": [[round(s, 3), round(e, 3)] for s, e in windows],
+    })
+    return parsed or {
+        "caption": str(raw_text).strip()[:600],
+        "defects": [],
+        "confidence": 0.0,
+        "windows_s": [[round(s, 3), round(e, 3)] for s, e in windows],
+    }
 
 
 def _aesthetics(checkpoint):
+    cache_key = ("audiobox_aesthetics", str(checkpoint))
+    cached = _MODEL_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
+
     from audiobox_aesthetics.infer import initialize_predictor
 
     weights = next(p for p in sorted(checkpoint.rglob("*"))
                    if "audiobox" in str(p.relative_to(checkpoint)).lower()
                    and p.suffix.lower() in (".pt", ".pth", ".ckpt", ".safetensors"))
     if weights.suffix != ".safetensors":
-        return initialize_predictor(str(weights))
+        try:
+            predictor = initialize_predictor(str(weights))
+        except Exception as exc:
+            if "weights_only" not in str(exc) and "UnpicklingError" not in type(exc).__name__:
+                raise
+            import torch
+
+            orig_load = torch.load
+            ckpt_root = checkpoint.resolve()
+
+            def _scoped_legacy_load(f, *args, **kwargs):
+                if "weights_only" not in kwargs:
+                    try:
+                        if isinstance(f, (str, Path)) and Path(f).resolve().is_relative_to(ckpt_root):
+                            kwargs["weights_only"] = False
+                    except OSError:
+                        pass
+                return orig_load(f, *args, **kwargs)
+
+            torch.load = _scoped_legacy_load
+            try:
+                predictor = initialize_predictor(str(weights))
+            finally:
+                torch.load = orig_load
+        _MODEL_CACHE[cache_key] = predictor
+        return predictor
 
     # The package's default safetensors loader resolves a public repo ID.
     # Bind the verified local directory instead, retaining its batch predictor.
@@ -620,16 +1051,18 @@ def _aesthetics(checkpoint):
             self.target_transform = {k: Normalize(mean=v["mean"], std=v["std"])
                                      for k, v in model.target_transform.items()}
 
-    return LocalPredictor(checkpoint_pth=None)
+    predictor = LocalPredictor(checkpoint_pth=None)
+    _MODEL_CACHE[cache_key] = predictor
+    return predictor
 
 
-def _infer(ear, path, checkpoint, prompt, sample_rate):
+def _infer(ear, path, checkpoint, prompt, sample_rate, duration_s=None):
     path, checkpoint = Path(path), Path(checkpoint)
     if ear == "audiobox_aesthetics":
         scores = _aesthetics(checkpoint).forward([{"path": str(path)}])[0]
         return {key: float(scores[key]) for key in ("PQ", "PC", "CE", "CU")}
     if ear == "omni_critic":
-        return {"caption": _caption(path, checkpoint, sample_rate)}
+        return _caption(path, checkpoint, sample_rate, duration_s=duration_s)
     if path.suffix.lower() == ".flac":
         # The existing CLAP adapter takes PCM WAV previews.
         import subprocess
@@ -643,22 +1076,63 @@ def _infer(ear, path, checkpoint, prompt, sample_rate):
     return {"similarity": similarity}
 
 
-def _neural(app, path, prompt, sample_rate):
+def _uses_legacy_pt(ear: str, checkpoint: Path) -> bool:
+    """Return True when a verified pack loads a legacy PyTorch .pt/.pth/.ckpt checkpoint."""
+    if ear not in ("audiobox_aesthetics", "clap"):
+        return False
+    try:
+        if checkpoint.is_file():
+            return checkpoint.suffix.lower() in (".pt", ".pth", ".ckpt")
+        if checkpoint.is_dir():
+            has_safetensors = any(checkpoint.rglob("*.safetensors"))
+            has_pt = any(checkpoint.rglob(f"*{ext}") for ext in (".pt", ".pth", ".ckpt"))
+            return has_pt and not has_safetensors
+    except OSError:
+        pass
+    return False
+
+
+def _neural(app, path, prompt, sample_rate, *, duration_s=None, warnings=None):
     results = {}
+    warn_list = warnings if warnings is not None else []
     paths = worker.ear_paths(app)
+    gpu_roles: dict[str, str | None] = {}
+    if paths:
+        try:
+            gpu_roles = worker.assign_gpu_roles().get("roles") or {}
+        except Exception:
+            gpu_roles = {}
     for ear in ("clap", "audiobox_aesthetics", "omni_critic"):
         if ear not in paths or (ear == "clap" and not prompt.strip()):
             continue
         try:
-            checkpoint = paths[ear]
+            checkpoint = Path(paths[ear])
             python = (backends._venv_python(checkpoint / "venv")
                       or audio_analysis._find_ml_python(app) or sys.executable)
-            payload = dict(ear=ear, src=str(Path(__file__).resolve().parent), path=str(path),
-                           checkpoint=str(checkpoint), prompt=prompt, sample_rate=sample_rate)
+            payload = dict(
+                ear=ear,
+                src=str(Path(__file__).resolve().parent),
+                path=str(path),
+                checkpoint=str(checkpoint),
+                prompt=prompt,
+                sample_rate=sample_rate,
+                duration_s=duration_s,
+            )
             primary = ear == "omni_critic"
-            response = worker.run_isolated_python(app, python, _RUNNER, payload,
-                                                  role="primary_24g" if primary else "aux_12g",
-                                                  exclusive_lease=primary)
+            target_role = "primary_24g" if primary else "aux_12g"
+            use_lease = primary or bool(gpu_roles.get(target_role))
+            response = worker.run_isolated_python(
+                app,
+                python,
+                _RUNNER,
+                payload,
+                role=target_role,
+                exclusive_lease=use_lease,
+                weights_only_load=not _uses_legacy_pt(ear, checkpoint),
+                daemon_name=f"critic-{ear}",
+                daemon_module="critic",
+                daemon_func="_infer",
+            )
             if ear == "clap":
                 value = float(response["similarity"])
                 if math.isfinite(value):
@@ -667,11 +1141,20 @@ def _neural(app, path, prompt, sample_rate):
                 scores = {k: float(response[k]) for k in ("PQ", "PC", "CE", "CU")}
                 if all(math.isfinite(x) for x in scores.values()):
                     results[ear] = scores
-            elif isinstance(response.get("caption"), str) and response["caption"].strip():
-                results[ear] = response["caption"].strip()
-        except (backends.BackendError, OSError, ValueError, KeyError, TypeError, OverflowError):
+            else:
+                parsed = _parse_omni_response(response)
+                if parsed is not None:
+                    results[ear] = parsed
+        except (backends.BackendError, OSError, ValueError, KeyError, TypeError, OverflowError) as exc:
             # A missing runtime, model incompatibility or busy card must not
-            # suppress results from the remaining ears or the program meter.
+            # suppress results from the remaining ears or the program meter,
+            # but always surface the error in warnings instead of hiding it.
+            detail = str(exc).strip() or exc.__class__.__name__
+            if isinstance(exc, backends.BackendError) and exc.extra.get("stderr"):
+                tail = str(exc.extra["stderr"]).strip().splitlines()[-1:]
+                if tail:
+                    detail = f"{detail} ({tail[0][:140]})"
+            warn_list.append(f"{ear}: {detail[:240]}")
             continue
     return results
 

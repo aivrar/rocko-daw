@@ -40,6 +40,7 @@ import sfx  # noqa: E402
 
 SECTIONS = ("meta", "tracks", "clips", "notes", "audio_refs", "automation", "markers")
 MAX_IMPORT_NOTES = 32000
+MAX_IMPORT_RECORD_BYTES = 16_384
 MAX_EDITS_PER_CALL = 250
 AUDIO_READ_MAX_CHUNK = 25500
 MAX_AUDIO_IMPORT_BYTES = 96 * 1024 * 1024
@@ -84,8 +85,10 @@ def _json_size(obj) -> int:
     return len(json.dumps(obj).encode("utf-8"))
 
 
-def _record_json(rec: dict) -> str:
+def _record_json(rec: dict, *, max_bytes: int | None = None) -> str:
     raw = json.dumps(rec, separators=(",", ":"))
+    if max_bytes is not None and len(raw.encode("utf-8")) > max_bytes:
+        raise DawError("daw.too_large", f"Record exceeds {max_bytes} bytes")
     if _json_size({"ok": True, "records": [raw]}) >= 35000:
         raise DawError("daw.response_too_large", "Record exceeds the project readback limit")
     return raw
@@ -196,7 +199,13 @@ def project_read(con: sqlite3.Connection, a: dict) -> dict:
             meta = {"id": row["id"], "name": row["name"], "bpm": int(row["bpm"]), "revision": rev}
             producer_meta = con.execute("SELECT record_json FROM daw_records WHERE project_id=? AND section='meta' AND id='producer'", (pid,)).fetchone()
             if producer_meta:
-                meta.update({k:v for k,v in json.loads(producer_meta[0]).items() if k != "id"})
+                meta.update({k: v for k, v in json.loads(producer_meta[0]).items() if k != "id"})
+            timeline_meta = con.execute("SELECT record_json FROM daw_records WHERE project_id=? AND section='meta' AND id='timeline'", (pid,)).fetchone()
+            if timeline_meta:
+                tl = json.loads(timeline_meta[0])
+                for key in ("tempo_map", "meter_map", "time_signature"):
+                    if key in tl:
+                        meta[key] = tl[key]
             return {
                 "project_id": pid,
                 "section": sec,
@@ -392,6 +401,7 @@ def project_edit(con: sqlite3.Connection, a: dict) -> dict:
             )
         cur_name = row["name"]
         cur_bpm = int(row["bpm"])
+        project_bpm_set = explicit_timeline = False
         applied = 0
         for ed in edits:
             if not isinstance(ed, dict):
@@ -426,9 +436,34 @@ def project_edit(con: sqlite3.Connection, a: dict) -> dict:
                 if not 20 <= new_bpm <= 320:
                     raise DawError("daw.bad_field", "bpm out of range 20..320")
                 cur_name, cur_bpm = new_name, new_bpm
+                project_bpm_set |= rid == "project" and rec.get("bpm") is not None
+                explicit_timeline |= rid == "timeline"
                 con.execute(
                     "UPDATE daw_projects SET name=?, bpm=? WHERE id=?", (cur_name, cur_bpm, pid)
                 )
+                if rid == "timeline" or any(k in rec for k in ("tempo_map", "meter_map", "time_signature")):
+                    import timemap
+                    prev_tl = con.execute(
+                        "SELECT record_json FROM daw_records WHERE project_id=? AND section='meta' AND id='timeline'",
+                        (pid,),
+                    ).fetchone()
+                    tl_rec = json.loads(prev_tl[0]) if prev_tl else {"id": "timeline"}
+                    tl_rec["id"] = "timeline"
+                    tl_rec["bpm"] = cur_bpm
+                    for key in ("tempo_map", "meter_map", "time_signature"):
+                        if key in rec:
+                            tl_rec[key] = rec[key]
+                    try:
+                        tm_check = timemap.TimeMap(
+                            bpm=cur_bpm,
+                            tempo_map=tl_rec.get("tempo_map") or None,
+                            meter_map=tl_rec.get("meter_map") or None,
+                        )
+                    except ValueError as exc:
+                        raise DawError("daw.bad_field", f"Invalid timeline map: {exc}") from None
+                    tl_rec["tempo_map"] = tm_check.tempo_events()
+                    tl_rec["meter_map"] = tm_check.meter_events()
+                    _put_record(con, pid, "meta", tl_rec)
             elif op == "put":
                 try:
                     rec = json.loads(ed.get("record") or "{}")
@@ -485,6 +520,20 @@ def project_edit(con: sqlite3.Connection, a: dict) -> dict:
                     (pid, sec, rid),
                 )
             applied += 1
+
+        # Resolve the whole batch first. An explicit timeline wins in either edit order.
+        if project_bpm_set and not explicit_timeline:
+            saved = con.execute(
+                "SELECT record_json FROM daw_records WHERE project_id=? AND section='meta' AND id='timeline'",
+                (pid,),
+            ).fetchone()
+            if saved:
+                timeline = json.loads(saved[0])
+                points = timeline.get("tempo_map") or []
+                origin = next((point for point in points if point["tick"] == 0), {"tick": 0, "curve": "step"})
+                timeline["bpm"] = cur_bpm
+                timeline["tempo_map"] = [dict(origin, bpm=cur_bpm), *(p for p in points if p["tick"] != 0)]
+                _put_record(con, pid, "meta", timeline)
 
         _validate_integrity(con, pid)
         new_rev = rev + 1
@@ -778,7 +827,7 @@ def _bounce_action(con, a, *, folder):
     action, tid = a["action"], a.get("track_id")
     if action != "export_stems" and (not isinstance(tid, str) or not tid.strip()):
         raise DawError("daw.bad_field", "track_id is required")
-    project = _load(con, a["project_id"])
+    project = _load(con, a["project_id"], sections=SECTIONS)
     try:
         if action == "freeze":
             return bounce_mod.freeze_track(folder, con, project, tid)
@@ -1029,6 +1078,31 @@ def sfx_generate(con: sqlite3.Connection, a: dict, folder: Path) -> dict:
         raise DawError("daw.output_failed", str(exc)[:250]) from None
 
 
+def _midi_import_clips(base: dict, notes):
+    """Keep all notes on the first clip and spill expression onto aligned clips.
+
+    Compact JSON uses ASCII escapes. Count each array entry and its punctuation
+    once, then check the complete encoded record again at insertion.
+    """
+    clip = dict(base)
+    size = len(_record_json(clip))
+    index = 1
+    for key in ("cc_events", "pitch_bend", "aftertouch"):
+        for event in getattr(notes, key, ()):
+            event_size = len(json.dumps(event, separators=(",", ":")))
+            # A new field adds ,"key":[] around the first event, later entries just a comma.
+            extra = event_size + (1 if key in clip else len(key) + 6)
+            if size + extra > MAX_IMPORT_RECORD_BYTES:
+                yield clip
+                index += 1
+                clip = dict(base, id=f"{base['id']}-{index:04d}", name=f"MIDI expression {index}")
+                size = len(_record_json(clip))
+                extra = event_size + len(key) + 6
+            clip.setdefault(key, []).append(event)
+            size += extra
+    yield clip
+
+
 def midi_import(con: sqlite3.Connection, a: dict) -> dict:
     pid = a.get("project_id")
     track_id = str(a.get("track_id") or "").strip()
@@ -1101,6 +1175,12 @@ def midi_import(con: sqlite3.Connection, a: dict) -> dict:
                 )
             clip_id = "clip-" + uuid.uuid4().hex[:10]
             max_end = max((n["start_tick"] + n["length_ticks"] for n in notes), default=1920)
+            for key in ("cc_events", "pitch_bend", "aftertouch"):
+                events = getattr(notes, key, None)
+                if events:
+                    max_end = max(max_end, events[-1]["tick"])
+            if max_end > auto_mod.MAX_TIMELINE_TICK:
+                raise DawError("daw.too_large", "MIDI import exceeds the project timeline")
             clip = {
                 "id": clip_id,
                 "track_id": track_id,
@@ -1108,22 +1188,21 @@ def midi_import(con: sqlite3.Connection, a: dict) -> dict:
                 "length_ticks": max(1920, max_end),
                 "name": "Imported MIDI",
             }
-            if getattr(notes, "cc_events", None):
-                clip["cc_events"] = list(notes.cc_events)
-            if getattr(notes, "pitch_bend", None):
-                clip["pitch_bend"] = list(notes.pitch_bend)
-            if getattr(notes, "aftertouch", None):
-                clip["aftertouch"] = list(notes.aftertouch)
-            con.execute(
-                "INSERT INTO daw_records (project_id, section, id, record_json) VALUES (?,?,?,?)",
-                (pid, "clips", clip_id, json.dumps(clip, separators=(",", ":"))),
-            )
+            for count, part in enumerate(_midi_import_clips(clip, notes), 1):
+                con.execute(
+                    "INSERT INTO daw_records (project_id, section, id, record_json) VALUES (?,?,?,?)",
+                    (pid, "clips", part["id"], _record_json(part, max_bytes=MAX_IMPORT_RECORD_BYTES)),
+                )
+            if count > 1:
+                res["clips_imported"] = count
+                res["warnings"] = [f"Dense MIDI expression preserved across {count} aligned clips. "
+                                   "Move these clips together to keep controllers in sync."]
             for idx, n in enumerate(notes):
                 nid = f"n-{clip_id}-{idx}"
                 nrec = {"id": nid, "clip_id": clip_id, **n}
                 con.execute(
                     "INSERT INTO daw_records (project_id, section, id, record_json) VALUES (?,?,?,?)",
-                    (pid, "notes", nid, json.dumps(nrec, separators=(",", ":"))),
+                    (pid, "notes", nid, _record_json(nrec, max_bytes=MAX_IMPORT_RECORD_BYTES)),
                 )
             res["clip_id"] = clip_id
             res["notes_imported"] = len(notes)
@@ -1159,15 +1238,15 @@ def midi_export(con: sqlite3.Connection, a: dict) -> dict:
 
 def midi_render(con: sqlite3.Connection, a: dict, folder: Path) -> dict:
     pid = a.get("project_id")
-    _, rev = _proj(con, pid)
+    proj = _load(con, pid, sections=SECTIONS)
+    rev = proj["revision"]
     renders = folder / "data" / "renders"
     paths = (renders, *(renders / f"{pid}-r{rev}.{suffix}" for suffix in ("mid", "wav")))
     if any(backends.is_c_drive_path(path) for path in paths):
         raise DawError("daw.output_failed", "Render outputs require a non-system drive")
-    proj = _load(con, pid, sections=SECTIONS)
     engine = str(a.get("engine") or "fluidsynth")
     try:
-        return mr.render(folder, pid, rev, midi_io.build(proj), engine=engine, project=proj)
+        return mr.render(folder, pid, rev, None, engine=engine, project=proj)
     except mr.RenderError as exc:
         raise DawError(exc.code, str(exc)) from None
 
@@ -1725,7 +1804,8 @@ def audio_elastic(con: sqlite3.Connection, a: dict, folder: Path) -> dict:
         if result.get("relative_path") and result.get("audio_ref_id"):
             ref_path = folder / result["relative_path"]
             if ref_path.is_file():
-                _warm_preview_cache(folder, ref_path, hashlib.file_digest(ref_path.open("rb"), "sha256").hexdigest())
+                with ref_path.open("rb") as fh:
+                    _warm_preview_cache(folder, ref_path, hashlib.file_digest(fh, "sha256").hexdigest())
         return result
     except elastic.ElasticError as exc:
         raise DawError(exc.code, str(exc), **exc.extra) from None
@@ -1777,9 +1857,34 @@ def master_action(con: sqlite3.Connection, a: dict, folder: Path) -> dict:
 
 def ai_critic(con: sqlite3.Connection, a: dict, folder: Path, *, ro: bool = False) -> dict:
     try:
+        if a.get("action") == "align_lyrics":
+            pid = a.get("project_id")
+            rel = a.get("relative_path") or a.get("wav_path")
+            rid = a.get("audio_ref_id")
+            if rid:
+                if not pid:
+                    raise DawError("daw.bad_field", "project_id is required when audio_ref_id is given")
+                row = con.execute(
+                    "SELECT record_json FROM daw_records WHERE project_id=? AND section='audio_refs' AND id=?",
+                    (pid, rid),
+                ).fetchone()
+                if row is None:
+                    raise DawError("daw.not_found", f"Audio reference {rid!r} not found")
+                rel = json.loads(row[0]).get("relative_path")
+            if not rel:
+                raise DawError("daw.bad_field", "wav_path, relative_path, or audio_ref_id is required")
+            path = am.resolve_meter_wav_path(folder, str(rel))[0]
+            return backends.align_vocals_lyrics(
+                folder,
+                path,
+                str(a.get("lyrics") or ""),
+                language=str(a.get("language") or "en"),
+            )
         return critic.critic_action(folder, con, None, {**a, "read_only": ro})
     except backends.BackendError as exc:
         raise DawError(exc.code, str(exc), **exc.extra) from None
+    except am.AudioMeterError as exc:
+        raise DawError(exc.code, str(exc)) from None
 
 
 def auto_produce(con: sqlite3.Connection, a: dict, folder: Path) -> dict:

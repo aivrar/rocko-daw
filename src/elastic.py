@@ -15,6 +15,7 @@ import time
 import uuid
 import wave
 
+import audio_meter
 import backends
 import db
 import instrument_packs
@@ -201,9 +202,9 @@ def render_warped_wav(app_dir: Path, src_path: Path, *, time_ratio: float = 1.0,
     stretch = _number(time_ratio, "time_ratio", 1/64, 64)
     pitch = _number(pitch_semitones, "pitch_semitones", -96, 96) + _number(fine_cents, "fine_cents", -1200, 1200) / 100
     try:
-        with wave.open(str(src_path), "rb") as wav:
-            channels, width, sr, frames = wav.getparams()[:4]
-            if (channels not in (1, 2) or width not in (1, 2, 3, 4) or not 8000 <= sr <= 192000
+        with audio_meter.open_wav(src_path) as wav:
+            channels, width, sr, frames = wav.channels, wav.width, wav.rate, wav.frames
+            if (channels not in (1, 2) or not 8000 <= sr <= 192000
                     or not 0 < frames <= sp.MAX_SAMPLE_FRAMES):
                 raise ElasticError("elastic.bad_wav", "Unsupported WAV format or length")
         with src_path.open("rb") as stream:

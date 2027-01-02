@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from array import array
 import hashlib
+import heapq
 import json
 import math
 import os
@@ -16,10 +17,15 @@ import wave
 
 import backends
 import midi_io
+from timemap import TimeMap
 
 SAMPLE_RATE = 44100
-PPQ = 480
-MAX_BUILTIN_SECONDS = 180.0
+# Stereo float buffers use at most ~202 MiB. Bound synthesis work separately
+# so coincident long gates cannot turn a short file into hours of CPU time.
+MAX_BUILTIN_SECONDS = 600.0
+MAX_BUILTIN_EVENTS = 50_000
+MAX_BUILTIN_VOICE_SECONDS = 7200.0
+_RELEASE_SECONDS = {"pad": 0.35, "bass": 0.09, "pluck": 0.14, "lead": 0.16}
 VALID_ENGINES = frozenset({"fluidsynth", "builtin", "auto"})
 
 
@@ -217,25 +223,22 @@ def _add_melodic_note(
     total = len(left)
     freq = 440.0 * (2.0 ** ((pitch - 69) / 12.0))
     w1 = 2.0 * math.pi * freq / SAMPLE_RATE
+    release = int(_RELEASE_SECONDS.get(role, 0.16) * SAMPLE_RATE)
 
     if role == "pad":
         attack = int(0.14 * SAMPLE_RATE)
-        release = int(0.35 * SAMPLE_RATE)
         w_det = w1 * 1.0045
         gain = amp * 0.34
     elif role == "bass":
         attack = int(0.008 * SAMPLE_RATE)
-        release = int(0.09 * SAMPLE_RATE)
         w_det = w1 * 0.5
         gain = amp * 0.52
     elif role == "pluck":
         attack = int(0.004 * SAMPLE_RATE)
-        release = int(0.14 * SAMPLE_RATE)
         w_det = w1 * 2.0
         gain = amp * 0.36
     else:  # lead
         attack = int(0.012 * SAMPLE_RATE)
-        release = int(0.16 * SAMPLE_RATE)
         w_det = w1 * 1.003
         gain = amp * 0.38
 
@@ -285,7 +288,7 @@ def _audible_midi_tracks(project: dict) -> list[dict]:
     any_solo = any(t.get("solo") for t in tracks)
     return [
         t for t in tracks
-        if t.get("id") and t.get("kind", "midi") == "midi"
+        if t.get("id") and t.get("kind", "midi") in ("midi", "sampler")
         and not (t.get("mute") or t.get("muted"))
         and (not any_solo or t.get("solo"))
     ]
@@ -295,17 +298,20 @@ def render_builtin(app_dir: Path, project: dict) -> dict:
     """Zero-dependency pure-Python polyphonic stereo 44.1 kHz WAV renderer."""
     pid = str(project["id"])
     rev = int(project.get("revision") or 1)
-    bpm = max(20, min(320, int(project.get("bpm") or 120)))
-    sec_per_tick = 60.0 / (bpm * PPQ)
+    try:
+        clock = TimeMap.from_project(project)
+    except ValueError as exc:
+        raise RenderError("render.bad_field", f"Invalid tempo or meter map: {exc}") from exc
 
     tracks = {t["id"]: t for t in _audible_midi_tracks(project)}
     clips = {
         c["id"]: c
         for c in project.get("clips", [])
-        if isinstance(c, dict) and c.get("id")
+        if isinstance(c, dict) and c.get("id") and c.get("track_id") in tracks
+        and not (c.get("mute") or c.get("muted"))
     }
     ordered_tids = sorted(tracks, key=lambda tid: (int(tracks[tid].get("order", 0)), tid))
-    pan_map: dict[str, tuple[float, float]] = {}
+    voices = {}
     for idx, tid in enumerate(ordered_tids):
         role = _track_role(tracks[tid])
         if role in ("drums", "bass"):
@@ -313,52 +319,52 @@ def render_builtin(app_dir: Path, project: dict) -> dict:
         else:
             pan = (-0.28 if idx % 2 == 0 else 0.28)
         angle = (pan + 1.0) * math.pi * 0.25
-        pan_map[tid] = (math.cos(angle), math.sin(angle))
+        tr = tracks[tid]
+        volume = tr.get("gain")
+        if volume is None:
+            volume = tr.get("volume", 0.85)
+        voices[tid] = (role, max(0.0, min(1.5, float(volume))), math.cos(angle), math.sin(angle))
 
     events: list[tuple[int, int, int, float, str, float, float]] = []
     max_end_sec = 1.0
     notes_by_clip: dict[str, list[dict]] = {}
     for note in project.get("notes", []):
         cid = note.get("clip_id")
-        clip = clips.get(cid)
-        if not clip or clip.get("muted"):
+        if cid not in clips or note.get("mute") or note.get("muted"):
             continue
         notes_by_clip.setdefault(cid, []).append(note)
 
-    for cid, c_notes in notes_by_clip.items():
-        clip = clips[cid]
-        tid = clip.get("track_id")
-        tr = tracks.get(tid)
-        if not tr:
-            continue
-        raw_vol = tr.get("gain")
-        if raw_vol is None:
-            raw_vol = tr.get("volume", 0.85)
-        vol = float(raw_vol)
-        pan_l, pan_r = pan_map.get(tid, (0.707, 0.707))
-        max_builtin_ticks = int(MAX_BUILTIN_SECONDS / max(1e-9, sec_per_tick))
-        for note, start_tick, len_ticks in midi_io.clip_note_events(clip, c_notes, end_tick=max_builtin_ticks):
-            if len(events) >= 20_000:
-                break
-            start_s = start_tick * sec_per_tick
-            dur_s = len_ticks * sec_per_tick
-            if start_s >= MAX_BUILTIN_SECONDS:
-                continue
-            end_s = min(MAX_BUILTIN_SECONDS, start_s + dur_s)
-            max_end_sec = max(max_end_sec, end_s + 0.6)
-            pitch = max(0, min(127, int(note.get("pitch", 60))))
-            vel = max(1, min(127, int(note.get("velocity", 90))))
-            amp = (vel / 127.0) * max(0.0, min(1.5, vol))
-            events.append((
-                int(start_s * SAMPLE_RATE),
-                max(1, int(dur_s * SAMPLE_RATE)),
-                pitch,
-                amp,
-                _track_role(tr),
-                pan_l,
-                pan_r,
-            ))
+    # Inspect the first omitted gate, even if it starts entirely beyond the
+    # duration limit. Merge lazily so caps keep the earliest notes across tracks.
+    streams = (stream for cid, notes in notes_by_clip.items()
+               for stream in midi_io.clip_note_streams(clips[cid], notes, clock=clock))
+    warnings = []
+    voice_seconds = 0.0
+    for note, start_tick, len_ticks in heapq.merge(*streams, key=lambda gate: gate[1]):
+        start_s = clock.tick_to_seconds(start_tick)
+        if start_s >= MAX_BUILTIN_SECONDS:
+            max_end_sec = max(max_end_sec, start_s + 0.6)
+            break
+        if len(events) >= MAX_BUILTIN_EVENTS:
+            warnings.append(f"Built-in MIDI render truncated at the {MAX_BUILTIN_EVENTS} note event limit.")
+            break
+        end_s = clock.tick_to_seconds(start_tick + len_ticks)
+        dur_s = end_s - start_s
+        role, vol, pan_l, pan_r = voices[clips[note["clip_id"]]["track_id"]]
+        # Budget a full kick decay for drums, and the actual release per melodic voice.
+        duration = 0.28 if role == "drums" else dur_s + _RELEASE_SECONDS[role]
+        voice_seconds += min(duration, MAX_BUILTIN_SECONDS - start_s)
+        if voice_seconds > MAX_BUILTIN_VOICE_SECONDS:
+            warnings.append(f"Built-in MIDI render truncated at {MAX_BUILTIN_VOICE_SECONDS:g} summed voice seconds.")
+            break
+        max_end_sec = max(max_end_sec, end_s + 0.6)
+        pitch = max(0, min(127, int(note.get("pitch", 60))))
+        vel = max(1, min(127, int(note.get("velocity", 90))))
+        events.append((int(start_s * SAMPLE_RATE), max(1, int(dur_s * SAMPLE_RATE)),
+                       pitch, (vel / 127.0) * vol, role, pan_l, pan_r))
 
+    if max_end_sec > MAX_BUILTIN_SECONDS:
+        warnings.append(f"Built-in MIDI render truncated at {MAX_BUILTIN_SECONDS:g} seconds including release tail.")
     duration_s = min(MAX_BUILTIN_SECONDS, max(1.0, max_end_sec))
     total_samples = int(duration_s * SAMPLE_RATE)
     left = array("f", [0.0]) * total_samples
@@ -387,11 +393,6 @@ def render_builtin(app_dir: Path, project: dict) -> dict:
             peak = b
     scale = (0.84 / peak) if peak > 0.05 else 1.0
 
-    pcm = array("h")
-    for i in range(total_samples):
-        pcm.append(max(-32767, min(32767, int(left[i] * scale * 32767.0))))
-        pcm.append(max(-32767, min(32767, int(right[i] * scale * 32767.0))))
-
     renders_dir = _prepare_renders_dir(app_dir)
     wav_path = _checked_render_target(renders_dir, f"{pid}-r{rev}.wav")
     token = f"{os.getpid()}.{uuid.uuid4().hex[:8]}"
@@ -401,8 +402,16 @@ def render_builtin(app_dir: Path, project: dict) -> dict:
             wf.setnchannels(2)
             wf.setsampwidth(2)
             wf.setframerate(SAMPLE_RATE)
-            wf.writeframes(pcm.tobytes())
-        raw = tmp_wav.read_bytes()
+            wf.setnframes(total_samples)
+            for start in range(0, total_samples, 65536):
+                pcm = array("h")
+                for i in range(start, min(start + 65536, total_samples)):
+                    pcm.append(max(-32767, min(32767, int(left[i] * scale * 32767.0))))
+                    pcm.append(max(-32767, min(32767, int(right[i] * scale * 32767.0))))
+                wf.writeframesraw(pcm)
+        with tmp_wav.open("rb") as stream:
+            digest = hashlib.file_digest(stream, "sha256").hexdigest()
+        size = tmp_wav.stat().st_size
         if _is_symlink_or_junction(wav_path):
             raise RenderError("render.symlink_forbidden", f"Render target {wav_path.name!r} must not be a symlink")
         os.replace(tmp_wav, wav_path)
@@ -411,10 +420,12 @@ def render_builtin(app_dir: Path, project: dict) -> dict:
 
     return {
         "relative_path": wav_path.relative_to(app_dir).as_posix(),
-        "sha256": hashlib.sha256(raw).hexdigest(),
-        "bytes": len(raw),
+        "sha256": digest,
+        "bytes": size,
         "engine": "builtin",
         "duration_s": round(duration_s, 3),
+        "truncated": bool(warnings),
+        "warnings": warnings,
     }
 
 
@@ -494,7 +505,7 @@ def render(
     app_dir: Path,
     project_id: str,
     revision: int,
-    midi_bytes: bytes,
+    midi_bytes: bytes | None,
     *,
     engine: str = "fluidsynth",
     project: dict | None = None,
@@ -532,10 +543,15 @@ def render(
     tmp_mid = renders_dir / f".{project_id}-r{revision}.{token}.mid"
     tmp_wav = renders_dir / f".{project_id}-r{revision}.{token}.wav"
     try:
-        if project is not None and any(
+        if project is not None and (midi_bytes is None or any(
             t.get("mute") or t.get("muted") or t.get("solo") for t in project.get("tracks", [])
-        ):
-            midi_bytes = midi_io.build({**project, "tracks": _audible_midi_tracks(project)})
+        )):
+            try:
+                midi_bytes = midi_io.build({**project, "tracks": _audible_midi_tracks(project)})
+            except ValueError as exc:
+                raise RenderError("daw.too_large", str(exc)) from exc
+        if midi_bytes is None:
+            raise RenderError("render.project_required", "MIDI bytes or a project are required")
         tmp_mid.write_bytes(midi_bytes)
         # FluidSynth's default GS mode honours Bank Select MSB but drops the LSB.
         uses_lsb = any(type(t.get("bank_lsb")) is int and t["bank_lsb"] > 0
@@ -566,4 +582,6 @@ def render(
         "sha256": hashlib.sha256(raw).hexdigest(),
         "bytes": len(raw),
         "engine": "fluidsynth",
+        "truncated": False,
+        "warnings": [],
     }

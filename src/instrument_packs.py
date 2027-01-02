@@ -101,16 +101,16 @@ PACK_CATALOG = {p["pack_id"]: p for p in (
           ["*s1*/*.safetensors", "*s2*/*.safetensors"]),
     _pack("ai-critic-aesthetics", "Audiobox Aesthetics + SongEval", "ai_critic", 3000, 4,
           "CC-BY-4.0 + CC-BY-NC-SA", False,
-          "Audiobox Aesthetics fidelity scoring and the SongEval research musicality and coherence judge.",
+          "Audiobox Aesthetics fidelity scoring (active in ai_critic); SongEval weights are staged/not active in ai_critic.",
           ["audiobox_aesthetics", "songeval"], "bundle",
           ["https://huggingface.co/facebook/audiobox-aesthetics", "https://github.com/ASLP-lab/SongEval"],
           ["*audiobox*/*|*audiobox*.pt", "*songeval*/*|*songeval*.pt"]),
     _pack("ai-critic-omni", "Omni Listening Critic", "ai_critic", 19000, 20,
           "Apache-2.0 / Model-License", True,
-          "RTX 3090 audio-native listening via Qwen3-Omni-30B-A3B-Captioner or MiniCPM-o 4.5/5.5 Q3.",
+          "RTX 3090 audio-native listening via Qwen3-Omni-30B-A3B-Captioner or MiniCPM-o (Transformers safetensors).",
           ["omni", "audio_captioning", "listening_critic"], "model",
           ["https://huggingface.co/cyankiwi/Qwen3-Omni-30B-A3B-Captioner-AWQ-4bit"],
-          ["*.safetensors|*.gguf"]),
+          ["*config.json", "*.safetensors|*pytorch_model*.bin"]),
 )}
 
 _RECEIPT = ".installed.json"
@@ -148,9 +148,29 @@ def pack_storage_root(app_dir: Path) -> Path:
     return checked_path(root)
 
 
+_PAGE_CACHE_DROP_MIN_BYTES = 4 * 1024 * 1024
+
+
+def _release_read_cache(path: Path) -> None:
+    """Advise the OS to drop page-cache pages for large pack files (>= 4 MiB)."""
+    fadvise = getattr(os, "posix_fadvise", None)
+    dontneed = getattr(os, "POSIX_FADV_DONTNEED", None)
+    if fadvise is None or dontneed is None:
+        return
+    try:
+        if path.stat().st_size < _PAGE_CACHE_DROP_MIN_BYTES:
+            return
+        with path.open("rb") as stream:
+            fadvise(stream.fileno(), 0, 0, dontneed)
+    except OSError:
+        pass
+
+
 def _sha(path):
     with path.open("rb") as stream:
-        return hashlib.file_digest(stream, "sha256").hexdigest()
+        digest = hashlib.file_digest(stream, "sha256").hexdigest()
+    _release_read_cache(path)
+    return digest
 
 
 def _files(root):
@@ -308,6 +328,7 @@ def _download_file(url, dest, *, max_bytes, timeout_seconds, sha256=None):
     # Validate the persisted bytes too, including data-only archives for
     # which upstream supplies no digest. Executables require a publisher pin.
     actual = _sha(dest) if dest.is_file() else ""
+    _release_read_cache(dest)
     expected = sha256 or actual
     if not dest.is_file() or not dest.stat().st_size or actual != expected:
         raise PackError("pack.checksum", "SHA-256 verification failed")
