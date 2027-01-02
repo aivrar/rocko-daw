@@ -15,8 +15,10 @@ import uuid
 import audio_meter
 import automation
 import backends
+import composer
 import db
 import fx
+import genres
 import main
 import music_theory as theory
 import sample_prep as sp
@@ -106,8 +108,8 @@ for _name, _spec in STYLE_TEMPLATES.items():
 _STYLE_WORDS = (*((name.replace("_", " "), name) for name in STYLE_TEMPLATES),
                 ("trap", "trap_808"), ("techno", "dark_minimal_techno"))
 _UNSUPPORTED_GENRE_RE = re.compile(
-    r"\b(?:jazz|rock|metal|thrash|punk|boom ?bap|lo ?fi|dnb|d and b|drum and bass|drum n bass|liquid|dubstep|funk|soul|"
-    r"orchestral|symphony|waltz|classical|blues|reggae|country|bossa|pop|rnb|r and b|folk)\b")
+    r"\b(?:blues|reggae|country|bossa|rnb|r and b|folk|polka|kazoo|flamenco|"
+    r"bluegrass|salsa|cumbia|gospel|opera|mariachi|zydeco|skiffle|baroque|medieval)\b")
 
 
 def _prompt_words(prompt):
@@ -115,16 +117,35 @@ def _prompt_words(prompt):
 
 
 def _prompt_style(prompt):
-    """Return the native style a prompt names, or None when it names none."""
-    words = _prompt_words(prompt)
-    return next((style for phrase, style in _STYLE_WORDS if re.search(rf"\b{re.escape(phrase)}\b", words)), None)
+    """Return the supported genre/style a prompt names, or None when it names none."""
+    return genres.match_genre_from_prompt(prompt)
 
 
 def _refuse_unsupported_genre(prompt):
     if _prompt_style(prompt) is None and _UNSUPPORTED_GENRE_RE.search(_prompt_words(prompt)):
         raise ProducerError("producer.unsupported_style",
                             "Requested genre in prompt is not yet covered by native templates "
-                            f"({', '.join(STYLE_TEMPLATES)}); specify an explicit style or compose with MIDI/instruments.")
+                            f"({', '.join(genres.GENRE_PACKS)}); specify an explicit style or compose with MIDI/instruments.")
+
+
+def _is_minor_scale(scale: str) -> bool:
+    ivs = theory.SCALES[scale]
+    return 3 in ivs and 4 not in ivs
+
+
+def _use_midi_composer(args: dict, style: str) -> bool:
+    engine = args.get("engine")
+    compose_mode = args.get("compose_mode")
+    if engine == "midi_composer" or compose_mode == "midi":
+        return True
+    if engine == "synth_kit" or compose_mode == "synth_kit":
+        if style not in STYLE_TEMPLATES:
+            raise ProducerError(
+                "producer.unsupported_style",
+                f"Style {style!r} requires engine='midi_composer' (synth_kit only covers {', '.join(STYLE_TEMPLATES)})",
+            )
+        return False
+    return style not in STYLE_TEMPLATES
 
 
 def _integer(args, key, default, low, high):
@@ -140,20 +161,34 @@ def _settings(args, proj, *, takes=False):
         raise ProducerError("producer.bad_field", "prompt must be at most 1000 characters")
     # Takes may go to ACE-Step, which is not limited to the native templates. _takes
     # applies the same refusal once it knows the synth kit will render them.
-    if "style" not in args and not takes:
+    if "style" not in args and "genre" not in args and not takes:
         _refuse_unsupported_genre(prompt)
-    style = args.get("style", _prompt_style(prompt) or "dark_minimal_techno")
-    if not isinstance(style, str) or style not in STYLE_TEMPLATES:
+    raw_style = args.get("style", args.get("genre"))
+    style = raw_style if raw_style is not None else (_prompt_style(prompt) or "dark_minimal_techno")
+    if not isinstance(style, str) or (style not in STYLE_TEMPLATES and style not in genres.GENRE_PACKS):
         raise ProducerError("producer.bad_field", "Unknown producer style")
-    spec = STYLE_TEMPLATES[style]
-    root, scale = args.get("root", spec["root"]), args.get("scale", spec["scale"])
+    use_midi = (not takes) and _use_midi_composer(args, style)
+    if use_midi:
+        pack = genres.GENRE_PACKS[style]
+        default_root, default_scale, default_bpm = pack["default_root"], pack["default_scale"], pack["default_bpm"]
+    else:
+        spec = STYLE_TEMPLATES.get(style) or genres.GENRE_PACKS[style]
+        default_root = spec.get("root", spec.get("default_root"))
+        default_scale = spec.get("scale", spec.get("default_scale"))
+        default_bpm = spec.get("bpm", spec.get("default_bpm"))
+    root, scale = args.get("root", default_root), args.get("scale", default_scale)
     if not isinstance(root, str) or root not in theory.ROOT_TO_PC or not isinstance(scale, str) or scale not in theory.SCALES:
         raise ProducerError("producer.bad_field", "Unknown root or scale")
     # Preserve the timeline tempo for projects with existing material unless explicitly overridden.
-    tempo = proj["bpm"] if takes or proj.get("clips") else spec["bpm"]
-    bars = _integer(args, "bars", 4, 2, 16) if takes else _integer(args, "bars", 32, 16, 128)
+    tempo = proj["bpm"] if takes or proj.get("clips") else default_bpm
+    if takes:
+        bars = _integer(args, "bars", 4, 2, 16)
+    elif use_midi:
+        bars = _integer(args, "bars", 32, 4, 256)
+    else:
+        bars = _integer(args, "bars", 32, 16, 128)
     return {"style": style, "bpm": _integer(args, "bpm", tempo, 20, 320), "root": root, "scale": scale,
-            "bars": bars}
+            "bars": bars, "use_midi": use_midi}
 
 
 def _interpret_brief(prompt, style, root, scale):
@@ -247,17 +282,100 @@ def _session_parts(spec, brief):
     return [item for item in tracks if item["id"] not in excluded]
 
 
+def _build_midi_session_plan(proj: dict, settings: dict, args: dict) -> dict:
+    prompt = args.get("prompt", "")
+    seed = args.get("seed", args.get("base_seed"))
+    if seed is None:
+        seed = int.from_bytes(hashlib.sha256(f"{settings['style']}:{prompt}".encode("utf-8")).digest()[:4], "big")
+    try:
+        comp = composer.plan_composition(
+            settings["style"],
+            root=settings["root"],
+            scale=settings["scale"],
+            bpm=args.get("bpm") if "bpm" in args else (proj["bpm"] if proj.get("clips") else None),
+            bars=settings["bars"],
+            meter=args.get("meter"),
+            prompt=prompt,
+            seed=seed,
+            max_foreground_melodies=args.get("max_foreground_melodies"),
+        )
+    except composer.ComposerError as exc:
+        raise ProducerError("producer.bad_field", str(exc)) from None
+
+    note_counts: dict[str, int] = {}
+    for n in comp["notes"]:
+        cid = n["clip_id"]
+        note_counts[cid] = note_counts.get(cid, 0) + 1
+    compact_clips = [
+        {
+            "track_id": c["track_id"],
+            "start_tick": c["start_tick"],
+            "length_ticks": c["length_ticks"],
+            "section": c["section"],
+            "name": c["name"][:48],
+            "note_count": note_counts.get(c["id"], 0),
+        }
+        for c in comp["clips"]
+    ]
+    chords = [{"tick": m["tick"], "name": m["name"], "kind": "chord"} for m in comp["chords"][:64]]
+    markers = [{"tick": m["tick"], "name": m["name"], "kind": "section"} for m in comp["markers"]]
+    tracks = proj.get("tracks", [])
+    counts = [len(proj.get(key, [])) for key in ("clips", "audio_refs", "markers")]
+    plan = {
+        "style": comp["genre"],
+        "genre": comp["genre"],
+        "engine": "midi_composer",
+        "bpm": comp["bpm"],
+        "root": comp["root"],
+        "scale": comp["scale"],
+        "bars": comp["bars"],
+        "meter": list(comp["meter"]),
+        "master_profile": comp["master_profile"],
+        "project_id": proj["id"],
+        "revision": proj["revision"],
+        "buses": [],
+        "aux_returns": [],
+        "tracks": comp["tracks"],
+        "markers": markers,
+        "chords": chords,
+        "sections": [
+            {"name": s["name"], "section_type": s["section_type"], "start_bar": s["start_bar"], "bars": s["bars"]}
+            for s in comp["sections"]
+        ],
+        "musical_brief": comp["musical_brief"],
+        "provenance": comp["provenance"],
+        "clips": compact_clips,
+        "automation": comp["automation"],
+        "preserved_tracks": [],
+        "summary": (
+            f"{comp['summary']} Keep all {len(tracks)} tracks, {counts[0]} clips, "
+            f"{counts[1]} sources and {counts[2]} markers."
+        ),
+    }
+    remaining = 28500 - main._json_size(plan)
+    for track in tracks:
+        entry = {"id": track["id"], "name": str(track.get("name", ""))[:80]}
+        remaining -= main._json_size(entry) + 2
+        if remaining < 0 or len(plan["preserved_tracks"]) >= 1024:
+            plan["summary"] += " Preserved track list truncated."
+            break
+        plan["preserved_tracks"].append(entry)
+    return plan
+
+
 def build_session_plan(app_dir: Path, proj: dict, args: dict) -> dict:
     plan = _settings(args, proj)
+    if plan.pop("use_midi", False):
+        return _build_midi_session_plan(proj, plan, args)
     spec = deepcopy(STYLE_TEMPLATES[plan["style"]])
     bars = plan["bars"]
     brief = _brief(args, plan["style"], plan["root"], plan["scale"])
     minimal = _is_berlin_minimal(plan["style"], brief)
     chord_args = {"root": plan["root"], "scale": plan["scale"], "preset": spec["progression"]}
     if brief["harmonic_mode"] == "pedal":
-        chord_args["numerals"] = ["i" if theory.SCALES[plan["scale"]][2] == 3 else "I"]
+        chord_args["numerals"] = ["i" if _is_minor_scale(plan["scale"]) else "I"]
     elif brief["harmonic_mode"] == "progressive":
-        chord_args["numerals"] = ["I", "vi", "IV", "V"] if theory.SCALES[plan["scale"]][2] == 4 else ["i", "VI", "III", "VII"]
+        chord_args["numerals"] = ["i", "VI", "III", "VII"] if _is_minor_scale(plan["scale"]) else ["I", "vi", "IV", "V"]
     chords = theory.generate_progression(chord_args)["chords"]
     parts = _session_parts(spec, brief)
     if minimal:
@@ -525,6 +643,14 @@ def _session(batch, proj, args):
 
 
 def commit_session_plan(app_dir: Path, con: sqlite3.Connection, proj: dict, args: dict) -> dict:
+    settings = _settings(args, proj)
+    if settings.get("use_midi"):
+        try:
+            return composer.commit_composition(
+                app_dir, con, proj, {"project_id": proj["id"], "action": "commit", **args}
+            )
+        except composer.ComposerError as exc:
+            raise ProducerError("producer.bad_field", str(exc)) from None
     return _produce(app_dir, con, proj, args, _session)
 
 
@@ -538,7 +664,8 @@ def _track_role(track, ref=None):
         if isinstance(role,str) and role and role not in ("other", "unknown", "stem", "unclassified"):
             return role
     words = set(re.findall(r"[a-z]+", str(track.get("name", "")).lower()))
-    for candidate in ("kick", "rumble", "bass", "sub", "hats", "perc", "pad", "chord", "arp", "lead", "motif", "synth"):
+    for candidate in ("kick", "rumble", "bass", "sub", "drums", "hats", "perc", "vocals", "guitar",
+                      "piano", "strings", "brass", "woodwinds", "pad", "chord", "arp", "lead", "motif", "synth"):
         if candidate in words:
             return candidate
     return "synth" if track.get("kind") == "midi" else "unclassified"
@@ -587,7 +714,7 @@ def _current_brief(proj, args):
     style = args.get("style", meta.get("style", "dark_minimal_techno"))
     root = args.get("root", old.get("root", "F"))
     scale = args.get("scale", old.get("scale", "phrygian"))
-    if style not in STYLE_TEMPLATES or root not in theory.ROOT_TO_PC or scale not in theory.SCALES:
+    if (style not in STYLE_TEMPLATES and style not in genres.GENRE_PACKS) or root not in theory.ROOT_TO_PC or scale not in theory.SCALES:
         raise ProducerError("producer.bad_field", "Unknown style, root or scale")
     if not isinstance(args.get("prompt", ""), str) or len(args.get("prompt", "")) > 1000:
         raise ProducerError("producer.bad_field", "prompt must be at most 1000 characters")
@@ -600,7 +727,7 @@ def _current_brief(proj, args):
 
 
 def _has_compressor(track):
-    return any(effect.get("type") == "compressor" and effect.get("enabled", True) for effect in track.get("fx_chain", []))
+    return any(fx.is_compressor(effect.get("type")) and effect.get("enabled", True) for effect in track.get("fx_chain", []))
 
 
 _NON_MELODIC_BYPASS_PRESETS = frozenset({
@@ -961,7 +1088,7 @@ def revise_session(con, proj, args):
             if role in LOW_ROLES and kick:
                 track["sidechain_source_track_id"] = kick["id"]
                 _set_effect(track,"compressor",{"threshold":-23,"ratio":5,"attack":.003,"release":.13})
-                lane = next((l for l in proj.get("automation",[]) if l["track_id"]==track["id"] and l["param"]=="sidechain_depth"),None)
+                lane = next((item for item in proj.get("automation",[]) if item["track_id"]==track["id"] and item["param"]=="sidechain_depth"),None)
                 if lane is None:
                     lane = automation.normalize_lane({"track_id":track["id"],"param":"sidechain_depth","generated":True,"points":[{"tick":0,"value":.76,"curve":"step"}]})
                 else:
@@ -1068,7 +1195,13 @@ def _takes(batch, proj, args):
         raise ProducerError("producer.bad_field", "Unknown engine")
     if engine == "synth_kit" and not args.keys() & {"style", "preset"}:
         _refuse_unsupported_genre(prompt)
-    parts = STYLE_TEMPLATES[settings["style"]]["tracks"]
+    if engine == "synth_kit" and settings["style"] not in STYLE_TEMPLATES and "preset" not in args:
+        raise ProducerError(
+            "producer.unsupported_style",
+            f"Style {settings['style']!r} is not in synth_kit templates ({', '.join(STYLE_TEMPLATES)}); "
+            "use plan/commit with engine='midi_composer' or generate_takes with engine='ace_step'.",
+        )
+    parts = STYLE_TEMPLATES.get(settings["style"], STYLE_TEMPLATES["dark_minimal_techno"])["tracks"]
     tokens = prompt.lower().replace("_", " ").split()
     matching = next((t for t in parts if t["id"] in tokens or t["role"] in tokens), None)
     suggested = (matching or parts[3])["preset"]
@@ -1104,7 +1237,7 @@ def _takes(batch, proj, args):
     group = _id("takes")
     ranked, errors = [], []
     # C1 scores major and minor. Match the mode's third for modal targets.
-    mode = "minor" if theory.SCALES[settings["scale"]][2] == 3 else "major"
+    mode = "minor" if _is_minor_scale(settings["scale"]) else "major"
     target_key = f"{settings['root']} {mode}"
     for i in range(count):
         remaining = _take_budget(deadline)
@@ -1175,7 +1308,7 @@ def promote_take(con: sqlite3.Connection, proj: dict, args: dict) -> dict:
 def producer_status(app_dir: Path) -> dict:
     detect = getattr(backends, "detect_all", backends.backend_status)
     status = detect(app_dir)
-    engines = [{"name": "synth_kit", "ready": True}]
+    engines = [{"name": "synth_kit", "ready": True}, {"name": "midi_composer", "ready": True}]
     items = status.get("backends", status) if isinstance(status, dict) else status
     if isinstance(items, dict):
         items = [dict(entry, backend=key) for key, entry in items.items()]
@@ -1187,4 +1320,10 @@ def producer_status(app_dir: Path) -> dict:
         separators = ["instant_dsp"]
     else:
         separators = [entry["mode"] for entry in separation.detect_separators(app_dir) if entry["ready"]]
-    return dict(engines=engines, separators=separators, styles=list(STYLE_TEMPLATES))
+    return dict(
+        engines=engines,
+        separators=separators,
+        styles=list(STYLE_TEMPLATES),
+        genres=list(genres.GENRE_PACKS),
+        genre_catalog=genres.list_genres(),
+    )

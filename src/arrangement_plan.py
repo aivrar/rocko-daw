@@ -20,6 +20,7 @@ from typing import Any
 
 import automation as auto_mod
 import fx
+import genres as genre_catalog
 import music_theory as mt
 from sample_prep import SAMPLE_ROLES
 
@@ -28,14 +29,12 @@ TICKS_PER_BAR = PPQ * 4  # 1920
 MAX_DURATION_SECONDS = 14_400.0
 PLAN_RESPONSE_BUDGET_CHARS = 34_500
 
-GENRES = frozenset({
-    "dark_minimal_techno",
+_LEGACY_GENRES = frozenset({
     "hypnotic_techno",
-    "dub_techno",
     "industrial_techno",
     "ambient_electronic",
-    "house",
 })
+GENRES = frozenset(genre_catalog.GENRE_PACKS.keys()) | _LEGACY_GENRES
 
 # Per-genre sculpting defaults (warm analog Q without whistling, balanced delay/reverb, sidechain pump)
 _GENRE_PROFILES: dict[str, dict[str, Any]] = {
@@ -47,6 +46,10 @@ _GENRE_PROFILES: dict[str, dict[str, Any]] = {
         "lp_scale": 0.88, "q_build": 2.7, "q_base": 1.30, "delay_base": 0.20, "delay_throw": 0.56,
         "reverb_base": 0.26, "reverb_break": 0.54, "sidechain": 0.66, "mute_pocket": True,
     },
+    "melodic_techno": {
+        "lp_scale": 1.05, "q_build": 2.2, "q_base": 1.10, "delay_base": 0.22, "delay_throw": 0.54,
+        "reverb_base": 0.28, "reverb_break": 0.56, "sidechain": 0.68, "mute_pocket": True,
+    },
     "dub_techno": {
         "lp_scale": 0.72, "q_build": 2.1, "q_base": 1.10, "delay_base": 0.34, "delay_throw": 0.68,
         "reverb_base": 0.36, "reverb_break": 0.62, "sidechain": 0.55, "mute_pocket": False,
@@ -57,31 +60,116 @@ _GENRE_PROFILES: dict[str, dict[str, Any]] = {
     },
     "ambient_electronic": {
         "lp_scale": 0.74, "q_build": 1.3, "q_base": 0.85, "delay_base": 0.30, "delay_throw": 0.58,
-        "reverb_base": 0.48, "reverb_break": 0.70, "sidechain": 0.18, "mute_pocket": False,
+        "reverb_base": 0.48, "reverb_break": 0.70, "sidechain": 0.18, "mute_pocket": False, "no_kick": True,
+    },
+    "ambient": {
+        "lp_scale": 0.72, "q_build": 1.2, "q_base": 0.80, "delay_base": 0.32, "delay_throw": 0.60,
+        "reverb_base": 0.50, "reverb_break": 0.72, "sidechain": 0.0, "mute_pocket": False, "no_kick": True,
     },
     "house": {
         "lp_scale": 1.15, "q_build": 2.0, "q_base": 1.00, "delay_base": 0.14, "delay_throw": 0.42,
         "reverb_base": 0.18, "reverb_break": 0.40, "sidechain": 0.64, "mute_pocket": True,
+    },
+    "dnb": {
+        "lp_scale": 1.18, "q_build": 2.1, "q_base": 1.05, "delay_base": 0.16, "delay_throw": 0.44,
+        "reverb_base": 0.22, "reverb_break": 0.48, "sidechain": 0.52, "mute_pocket": True,
+    },
+    "dubstep": {
+        "lp_scale": 1.08, "q_build": 2.5, "q_base": 1.15, "delay_base": 0.18, "delay_throw": 0.48,
+        "reverb_base": 0.24, "reverb_break": 0.50, "sidechain": 0.70, "mute_pocket": True,
+    },
+    "trap_808": {
+        "lp_scale": 0.96, "q_build": 1.8, "q_base": 0.95, "delay_base": 0.20, "delay_throw": 0.46,
+        "reverb_base": 0.24, "reverb_break": 0.46, "sidechain": 0.48, "mute_pocket": False,
+    },
+    "boom_bap": {
+        "lp_scale": 0.85, "q_build": 1.4, "q_base": 0.85, "delay_base": 0.16, "delay_throw": 0.36,
+        "reverb_base": 0.18, "reverb_break": 0.34, "sidechain": 0.22, "mute_pocket": False,
+    },
+    "lofi_hiphop": {
+        "lp_scale": 0.70, "q_build": 1.2, "q_base": 0.80, "delay_base": 0.18, "delay_throw": 0.38,
+        "reverb_base": 0.26, "reverb_break": 0.44, "sidechain": 0.18, "mute_pocket": False,
+    },
+    "synthwave": {
+        "lp_scale": 1.12, "q_build": 2.0, "q_base": 1.00, "delay_base": 0.22, "delay_throw": 0.48,
+        "reverb_base": 0.28, "reverb_break": 0.50, "sidechain": 0.58, "mute_pocket": True,
+    },
+    "rock": {
+        "lp_scale": 1.22, "q_build": 1.4, "q_base": 0.85, "delay_base": 0.12, "delay_throw": 0.28,
+        "reverb_base": 0.18, "reverb_break": 0.32, "sidechain": 0.0, "mute_pocket": False,
+    },
+    "metal": {
+        "lp_scale": 1.28, "q_build": 1.5, "q_base": 0.90, "delay_base": 0.08, "delay_throw": 0.22,
+        "reverb_base": 0.14, "reverb_break": 0.26, "sidechain": 0.0, "mute_pocket": False,
+    },
+    "jazz": {
+        "lp_scale": 1.00, "q_build": 1.1, "q_base": 0.75, "delay_base": 0.06, "delay_throw": 0.14,
+        "reverb_base": 0.20, "reverb_break": 0.30, "sidechain": 0.0, "mute_pocket": False,
+    },
+    "funk_soul": {
+        "lp_scale": 1.15, "q_build": 1.6, "q_base": 0.90, "delay_base": 0.10, "delay_throw": 0.26,
+        "reverb_base": 0.16, "reverb_break": 0.30, "sidechain": 0.12, "mute_pocket": False,
+    },
+    "orchestral": {
+        "lp_scale": 1.05, "q_build": 1.0, "q_base": 0.75, "delay_base": 0.04, "delay_throw": 0.10,
+        "reverb_base": 0.34, "reverb_break": 0.48, "sidechain": 0.0, "mute_pocket": False, "no_kick": True,
+    },
+    "pop": {
+        "lp_scale": 1.18, "q_build": 1.7, "q_base": 0.95, "delay_base": 0.16, "delay_throw": 0.38,
+        "reverb_base": 0.22, "reverb_break": 0.40, "sidechain": 0.36, "mute_pocket": False,
+    },
+    "cinematic": {
+        "lp_scale": 0.98, "q_build": 1.5, "q_base": 0.85, "delay_base": 0.16, "delay_throw": 0.38,
+        "reverb_base": 0.38, "reverb_break": 0.56, "sidechain": 0.0, "mute_pocket": False,
+    },
+    "experimental": {
+        "lp_scale": 1.04, "q_build": 2.2, "q_base": 1.15, "delay_base": 0.28, "delay_throw": 0.60,
+        "reverb_base": 0.34, "reverb_break": 0.58, "sidechain": 0.24, "mute_pocket": False,
     },
 }
 
 LANE_DEFS: tuple[dict[str, Any], ...] = (
     {"role": "kick", "id": "t-arr-kick", "name": "Kick", "color": "#f43f5e", "gain": 0.96, "pan": 0.0},
     {"role": "rumble", "id": "t-arr-rumble", "name": "Sub Rumble", "color": "#fb7185", "gain": 0.52, "pan": 0.0},
+    {"role": "drums", "id": "t-arr-drums", "name": "Drums", "color": "#ef4444", "gain": 0.92, "pan": 0.0},
     {"role": "hats", "id": "t-arr-hats", "name": "Hats", "color": "#f59e0b", "gain": 0.78, "pan": 0.04},
     {"role": "perc", "id": "t-arr-perc", "name": "Hypnotic Perc", "color": "#eab308", "gain": 0.74, "pan": -0.06},
     {"role": "bass", "id": "t-arr-bass", "name": "Bassline", "color": "#a855f7", "gain": 0.78, "pan": 0.0},
+    {"role": "guitar", "id": "t-arr-guitar", "name": "Guitar", "color": "#fb923c", "gain": 0.74, "pan": -0.22},
+    {"role": "piano", "id": "t-arr-piano", "name": "Piano & Keys", "color": "#fbbf24", "gain": 0.70, "pan": -0.14},
+    {"role": "strings", "id": "t-arr-strings", "name": "Strings", "color": "#60a5fa", "gain": 0.66, "pan": 0.14},
+    {"role": "brass", "id": "t-arr-brass", "name": "Brass", "color": "#f97316", "gain": 0.68, "pan": 0.24},
+    {"role": "woodwinds", "id": "t-arr-woodwinds", "name": "Woodwinds", "color": "#34d399", "gain": 0.62, "pan": -0.16},
+    {"role": "lead", "id": "t-arr-lead", "name": "Lead", "color": "#f472b6", "gain": 0.72, "pan": 0.12},
     {"role": "synth", "id": "t-arr-synth", "name": "Hypnotic Seq", "color": "#22d3ee", "gain": 0.68, "pan": 0.05},
     {"role": "chord", "id": "t-arr-chord", "name": "Dub Stabs", "color": "#38bdf8", "gain": 0.66, "pan": -0.08},
     {"role": "pad", "id": "t-arr-pad", "name": "Warehouse Air", "color": "#6366f1", "gain": 0.40, "pan": 0.0},
     {"role": "vocals", "id": "t-arr-vocals", "name": "Vocals", "color": "#a78bfa", "gain": 0.82, "pan": 0.0},
+    {"role": "fx", "id": "t-arr-fx", "name": "FX & Texture", "color": "#2dd4bf", "gain": 0.56, "pan": 0.0},
     {"role": "riser", "id": "t-arr-riser", "name": "Risers", "color": "#10b981", "gain": 0.86, "pan": 0.0},
     {"role": "impact", "id": "t-arr-impact", "name": "Impacts", "color": "#14b8a6", "gain": 0.84, "pan": 0.0},
     {"role": "unclassified", "id": "t-arr-unclassified", "name": "Unclassified Source", "color": "#64748b", "gain": .68, "pan": 0.0},
 )
 
-# Separated vocals sing over these sections when the sample bank has any.
+# Extended acoustic/band/orchestral roles preserved cleanly alongside electronic stem roles.
+_EXTENDED_ROLES = frozenset({
+    "vocals", "guitar", "piano", "strings", "brass", "woodwinds", "lead", "drums", "fx",
+})
+_ALL_KNOWN_ROLES = (SAMPLE_ROLES | _EXTENDED_ROLES) - {"other"}
+
+# Separated vocals and band/orchestral roles enter appropriate sections when present in sample_bank.
 _VOCAL_SECTIONS = frozenset({"groove", "deep_lock", "breakdown", "drop"})
+_EXTRA_ROLE_SECTIONS: dict[str, frozenset[str]] = {
+    "drums": frozenset({"intro", "groove", "deep_lock", "build", "drop", "hypnotic_drive", "dissolve"}),
+    "guitar": frozenset({"intro", "groove", "deep_lock", "build", "drop", "hypnotic_drive"}),
+    "piano": frozenset({"intro", "groove", "deep_lock", "build", "breakdown", "drop", "dissolve"}),
+    "strings": frozenset({"intro", "deep_lock", "build", "breakdown", "drop", "dissolve"}),
+    "brass": frozenset({"deep_lock", "build", "drop", "hypnotic_drive"}),
+    "woodwinds": frozenset({"intro", "groove", "breakdown", "drop", "dissolve"}),
+    "lead": frozenset({"groove", "deep_lock", "build", "drop", "hypnotic_drive"}),
+    "vocals": _VOCAL_SECTIONS,
+    "fx": frozenset({"intro", "build", "breakdown", "dissolve"}),
+}
 
 _CYCLE_BLUEPRINT: tuple[dict[str, Any], ...] = (
     {
@@ -196,19 +284,51 @@ def _pick_variant_deterministic(seed: int, sec_index: int, role: str, variants: 
 
 def _sample_role(record):
     role = str(record.get("role") or "unclassified").strip().lower()
-    if role in SAMPLE_ROLES and role != "other":
+    if role in _ALL_KNOWN_ROLES:
         return role
-    # Map common neural stem_split labels cleanly so separated stems enter real lanes.
-    stem_aliases = {"drums": "perc", "vocals": "vocals", "vocal": "vocals", "instrumental": "synth"}
+    # Map common neural stem_split and acoustic instrument aliases cleanly.
+    stem_aliases = {
+        "vocal": "vocals",
+        "voice": "vocals",
+        "instrumental": "synth",
+        "keys": "piano",
+        "keyboard": "piano",
+        "rhodes": "piano",
+        "organ": "piano",
+        "clav": "piano",
+        "violin": "strings",
+        "viola": "strings",
+        "cello": "strings",
+        "horn": "brass",
+        "horns": "brass",
+        "trumpet": "brass",
+        "trombone": "brass",
+        "flute": "woodwinds",
+        "clarinet": "woodwinds",
+        "oboe": "woodwinds",
+        "sax": "woodwinds",
+        "saxophone": "woodwinds",
+        "guitars": "guitar",
+        "drum": "drums",
+        "kit": "drums",
+    }
     if role in stem_aliases:
         return stem_aliases[role]
     name_lc = str(record.get("name") or "").strip().lower()
-    for token, mapped in (("drums", "perc"), ("vocals", "vocals"), ("vocal", "vocals"), ("bass", "bass"), ("kick", "kick")):
+    for token, mapped in (
+        ("drums", "drums"), ("vocals", "vocals"), ("vocal", "vocals"),
+        ("guitar", "guitar"), ("piano", "piano"), ("keys", "piano"),
+        ("strings", "strings"), ("brass", "brass"), ("woodwinds", "woodwinds"),
+        ("lead", "lead"), ("bass", "bass"), ("kick", "kick"), ("fx", "fx"),
+    ):
         if f"({token})" in name_lc or name_lc.endswith(f"_{token}") or name_lc.endswith(f" {token}") or name_lc == token:
             return mapped
     inferred = str((record.get("analysis") or {}).get("predicted_role") or "").lower()
-    inferred = {"chords":"chord", "lead":"synth", "arp":"synth", "drums":"perc", "vocal":"vocals"}.get(inferred, inferred)
-    return inferred if inferred in (SAMPLE_ROLES | {"vocals"}) - {"other"} else "unclassified"
+    inferred = {
+        "chords": "chord", "arp": "synth", "vocal": "vocals",
+        "keys": "piano", "horns": "brass",
+    }.get(inferred, inferred)
+    return inferred if inferred in _ALL_KNOWN_ROLES else "unclassified"
 
 
 def _build_section_material(
@@ -496,8 +616,9 @@ def _prepare_core(
     for entry in bank_entries:
         by_role.setdefault(entry["role"], []).append(entry)
     target_pc = mt.ROOT_TO_PC[root]
-    target_mode = "minor" if mt.SCALES[scale][2] == 3 else "major"
-    for role in ("synth","chord","pad","bass"):
+    target_ivs = mt.SCALES[scale]
+    target_mode = "minor" if (3 in target_ivs and 4 not in target_ivs) else "major"
+    for role in ("synth", "chord", "pad", "bass", "guitar", "piano", "strings", "brass", "woodwinds", "lead"):
         variants = by_role.get(role,[])
         if not variants:
             continue
@@ -534,8 +655,8 @@ def _prepare_core(
             if not (c_idx > 0 and s_tpl["kind"] == "intro")
             and not (c_idx < num_cycles - 1 and s_tpl["kind"] == "dissolve")
         ]
-        # Ambient electronic drops heavy kicks/impacts for spacious texture
-        if genre == "ambient_electronic":
+        # Ambient & orchestral genres drop club kicks/impacts for spacious acoustic texture
+        if profile.get("no_kick"):
             active_tpls = [
                 {**s_tpl, "roles": tuple(r for r in s_tpl["roles"] if r not in ("kick", "impact"))}
                 for s_tpl in active_tpls
@@ -573,8 +694,9 @@ def _prepare_core(
                     roles.append("synth")
             kept = melodic[:brief["max_foreground_melodies"]]
             roles = [r for r in roles if r not in ("synth","chord","pad") or r in kept]
-            if "vocals" in by_role and s_tpl["kind"] in _VOCAL_SECTIONS:
-                roles.append("vocals")
+            for extra_role, allowed_secs in _EXTRA_ROLE_SECTIONS.items():
+                if extra_role in by_role and s_tpl["kind"] in allowed_secs and extra_role not in roles:
+                    roles.append(extra_role)
             tension = .7 + .55 * energy
             sections.append({
                 "index": len(sections),
@@ -601,7 +723,10 @@ def _prepare_core(
         for section in sections:
             if "pad" not in section["active_roles"]:
                 section["active_roles"].append("pad")
-    groove_or_harmonic = {"kick", "rumble", "bass", "hats", "perc", "synth", "chord", "pad", "vocals"}
+    groove_or_harmonic = {
+        "kick", "rumble", "drums", "bass", "hats", "perc", "synth", "chord", "pad",
+        "vocals", "guitar", "piano", "strings", "brass", "woodwinds", "lead", "fx",
+    }
     if "unclassified" in by_role and not (set(by_role) & groove_or_harmonic):
         # Allow unclassified audio to carry the track when no classified groove/harmonic role exists,
         # without stacking full mixes over classified grooves.

@@ -8,6 +8,7 @@ Manages three opt-in audio backends strictly off the C: drive under data/runtime
 from __future__ import annotations
 
 import base64
+from collections import Counter
 from contextlib import contextmanager
 from datetime import datetime, timezone
 try:
@@ -1830,6 +1831,69 @@ _ACE_METERS = {"2/4": "2", "3/4": "3", "4/4": "4", "6/8": "6"}
 _ACE_KEY_RE = re.compile(r"[A-Ga-g](?:#|b|♯|♭)?(?: ?(?:major|minor|maj|min|m))?\Z")
 _ACE_CFG_SCALE = 4.0
 MAX_ACE_SOURCE_BYTES = 128 * 1024 * 1024
+_SHARED_STATE = Path("/var/lib/agent-rocko")
+_ACE_BASE_INSTALL = 'instrument_action(action="install_pack", pack_id="ai-ace-base", accept_license=true)'
+
+
+def _ace_base_checkpoint(app: Path) -> tuple[str, Path | None]:
+    """Look for real weights in the DAW pack and the two Omni installation layouts."""
+    import instrument_packs
+
+    roots = []
+    try:
+        roots.append(instrument_packs.pack_storage_root(app) / "ai-ace-base")
+    except (BackendError, OSError):
+        pass
+    roots.append(_SHARED_STATE / "models/daw/ai-ace-base")
+    models = os.environ.get("AR_MODEL_ROOT", "").strip()
+    for root in (Path(models) if models else None, resolve_state_root(app) / "models", _SHARED_STATE / "models"):
+        if root:
+            roots.append(root / "ace_step")
+    for root in dict.fromkeys(roots):
+        try:
+            if not instrument_packs.checked_path(root).is_dir():
+                continue
+            for model in ("ace-base", "ace-xl-base"):
+                name = model.replace("ace-", "acestep-v15-")
+                dirs = [root / sub / key for sub in ("", "models", "checkpoints") for key in (name, model)]
+                if root.name == "ai-ace-base" and model == "ace-base":
+                    dirs.append(root)
+                for folder in dirs:
+                    if not instrument_packs.checked_path(folder).is_dir():
+                        continue
+                    for weights in folder.glob("*.safetensors"):
+                        if instrument_packs.checked_path(weights).is_file():
+                            return model, folder.absolute()
+        except (BackendError, OSError):
+            continue
+    # A loopback service can own its own checkpoint outside this process's filesystem.
+    return "ace-base", None
+
+
+def _ace_base_missing() -> BackendError:
+    return BackendError("ace.base_model_missing",
+                        f"No ACE-Step base checkpoint or compatible local service. Install with {_ACE_BASE_INSTALL}")
+
+
+def _ace_cli_edit_args(binary, env, deadline, options, source):
+    """Only use a CLI for edits if its run command advertises the required switches."""
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        return None
+    try:
+        help_result = subprocess.run([binary, "run", "--help"], env=env, capture_output=True, text=True,
+                                     timeout=min(5, remaining), check=False)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    switches = set(re.findall(r"--[\w-]+", help_result.stdout or ""))
+    if help_result.returncode or not {"--task-type", "--src-audio-path", "--track-name"} <= switches:
+        return None
+    args = ["--task-type", options["task_type"], "--src-audio-path", str(source), "--track-name", options["track_name"]]
+    if "--checkpoint-path" in switches:
+        args.extend(["--checkpoint-path", options["checkpoint_path"]])
+    if "--cfg-scale" in switches and "cfg_scale" in options:
+        args.extend(["--cfg-scale", str(options["cfg_scale"])])
+    return args
 
 
 def _ace_seconds(args: dict, name: str) -> float | None:
@@ -1938,6 +2002,150 @@ def _select_cuda_device(env: dict[str, str]) -> None:
         env["CUDA_DEVICE_ORDER"] = "PCI_BUS_ID"
 
 
+def _selected_ml_environments(app: Path, shared: Path):
+    for state in dict.fromkeys((resolve_state_root(app), shared)):
+        root = state / "components/runtime/.python-env"
+        if is_c_drive_path(root):
+            continue
+        receipt = _read_json_receipt(root / "selected.json") or {}
+        name = receipt.get("environment")
+        if isinstance(name, str) and re.fullmatch(r"[\w.-]+", name) and name not in (".", ".."):
+            yield root / name
+
+
+def _vocal_worker_env(app: Path):
+    env, tmp = runtime_tmp_env(app)
+    for key in ("PYTHONHOME", "PYTHONPATH", "PYTHONPYCACHEPREFIX"):
+        env.pop(key, None)
+    for key in ("HOME", "USERPROFILE", "LOCALAPPDATA", "APPDATA", "XDG_CONFIG_HOME", "XDG_DATA_HOME"):
+        env[key] = str(tmp)
+    env.update(PYTHONDONTWRITEBYTECODE="1", PYTHONUTF8="1", TRANSFORMERS_CACHE=env["HF_HUB_CACHE"],
+               HF_HUB_OFFLINE="1", TRANSFORMERS_OFFLINE="1")
+    _select_cuda_device(env)
+    return env, tmp
+
+
+_WHISPER_RUNNER = """\
+import json, sys
+audio, language, model, cache = sys.argv[1:]
+try:
+    import faster_whisper
+except ImportError:
+    import whisper
+    result = whisper.load_model(model, download_root=cache).transcribe(audio, language=language, verbose=None)
+    result['engine'] = 'whisper'
+else:
+    recognizer = faster_whisper.WhisperModel(model, local_files_only=True)
+    segments, _ = recognizer.transcribe(audio, language=language)
+    result = {'engine': 'faster-whisper', 'segments': [
+        {'start': s.start, 'end': s.end, 'text': s.text} for s in segments]}
+print(json.dumps(result, ensure_ascii=True))
+"""
+
+
+def _whisper_runtimes(app: Path):
+    runtime = app / "data/runtime"
+    roots = [runtime / sub for sub in ("whisper/venv", "whisper/.venv", "whisper", "faster-whisper/venv",
+                                       "faster-whisper", "venv", ".venv", "")]
+    roots.extend(_selected_ml_environments(app, _SHARED_STATE))
+    roots = [root for root in roots if not is_c_drive_path(root) and root.is_dir()]
+    clis = [_venv_bin(root, "whisper") for root in roots]
+    clis.append(shutil.which("whisper"))
+    for cli in dict.fromkeys(str(path) for path in clis if path):
+        if not is_c_drive_path(cli):
+            yield "whisper-cli", cli
+    for root in roots:
+        python = _venv_python(root)
+        if python and not is_c_drive_path(python):
+            yield "whisper", str(python)
+
+
+def _whisper_model(app, env):
+    cache = Path(env["XDG_CACHE_HOME"]) / "whisper"
+    _assert_no_symlinks(app, cache, "Whisper cache")
+    names = ("base", "small", "medium", "tiny", "large-v3", "turbo")
+    for folder in (Path(env["HF_HOME"]).parent / "whisper", app / "data/runtime/whisper/models", cache):
+        if is_c_drive_path(folder):
+            continue
+        for model in names:
+            weights = folder / f"{model}.pt"
+            if weights.is_file() and not is_c_drive_path(weights):
+                return model, folder
+    for model in names:
+        repo = Path(env["HF_HUB_CACHE"]) / f"models--Systran--faster-whisper-{model}"
+        if not is_c_drive_path(repo) and repo.is_dir():
+            return model, cache
+    return "base", cache
+
+
+def _alignment_result(data: dict, engine: str, lyrics: str) -> dict:
+    segments = []
+    for item in data.get("segments", []):
+        start = float(item.get("start", item.get("start_s")))
+        end = float(item.get("end", item.get("end_s")))
+        if not 0 <= start <= end < math.inf:
+            raise ValueError("Invalid Whisper segment times")
+        segments.append({"start_s": start, "end_s": end, "text": item["text"].strip()})
+    text = (data.get("text") or " ".join(s["text"] for s in segments)).strip()
+    if not text and not segments and "text" not in data and "segments" not in data:
+        raise ValueError("Missing Whisper transcript")
+
+    def words(line):
+        return Counter(re.findall(r"[^\W_]+", re.sub(r"\[[^\]]*\]", "", line.casefold())))
+
+    expected, actual = words(lyrics), words(text)
+    # Multiset recall gives repeated words credit only as often as they were sung.
+    coverage = (expected & actual).total() / expected.total() if expected else float(bool(actual))
+    return {"available": True, "engine": data.get("engine") or engine, "text": text,
+            "segments": segments, "word_coverage": coverage, "details": "Local Whisper transcription"}
+
+
+def align_vocals_lyrics(app_dir: Path, wav_path: Path, lyrics: str = "", *,
+                        language: str = "en", timeout_seconds: int = 120) -> dict:
+    """Return timed vocal phrases and lyric word recall without loading ML in the DAW."""
+    unavailable = {"available": False, "engine": "", "text": "", "segments": [], "word_coverage": 0.0,
+                   "details": "No local Whisper CLI or Python Whisper environment found off C:."}
+    try:
+        assert_off_c_drive(app_dir, "app_dir")
+        assert_off_c_drive(wav_path, "vocal WAV")
+        app, audio = Path(app_dir).resolve(), Path(wav_path).resolve()
+        if not audio.is_file():
+            return {**unavailable, "details": "Vocal WAV not found."}
+        deadline = time.monotonic() + timeout_seconds
+        runtimes = list(_whisper_runtimes(app))
+        if not runtimes:
+            return unavailable
+        env, tmp = _vocal_worker_env(app)
+        model, cache = _whisper_model(app, env)
+        for engine, binary in runtimes:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("Whisper alignment timed out")
+            with tempfile.TemporaryDirectory(prefix="whisper-", dir=tmp) as work:
+                if engine == "whisper-cli":
+                    cmd = [binary, str(audio), "--language", language, "--model", model, "--model_dir", str(cache),
+                           "--output_format", "json", "--output_dir", work, "--verbose", "False"]
+                else:
+                    cmd = [binary, "-I", "-B", "-c", _WHISPER_RUNNER, str(audio), language, model, str(cache)]
+                try:
+                    proc = subprocess.run(cmd, cwd=work, env=env, capture_output=True, text=True,
+                                          encoding="utf-8", errors="replace", timeout=remaining, check=False)
+                    if proc.returncode:
+                        unavailable["details"] = (proc.stderr or "Whisper worker failed").strip()[-300:]
+                        continue
+                    output = Path(work) / (audio.stem + ".json")
+                    _assert_no_symlinks(Path(work), output, "Whisper transcript")
+                    raw = output.read_text("utf-8") if output.is_file() else proc.stdout
+                    return _alignment_result(json.loads(raw), engine, lyrics)
+                except (OSError, ValueError, TypeError, KeyError, AttributeError) as exc:
+                    unavailable["details"] = f"Whisper failed: {str(exc)[:240]}"
+    except subprocess.TimeoutExpired:
+        unavailable["details"] = "Whisper alignment timed out."
+    except (BackendError, OSError, subprocess.SubprocessError) as exc:
+        unavailable["details"] = f"Whisper unavailable: {str(exc)[:240]}"
+    return unavailable
+
+
 _OMNI_RUNNER = """\
 import base64, json, sys
 from pathlib import Path
@@ -1947,9 +2155,14 @@ cfg = json.loads(Path(sys.argv[2]).read_text(encoding='utf-8'))
 task = cfg.get('task_type') or 'text2music'
 model = 'ace-1.5'
 if task in ('lego', 'extract', 'complete'):
-    model = next((m for m in ('ace-base', 'ace-xl-base') if config.is_ace_step_model_installed(m)), None)
-    if model is None:
-        sys.exit(task + ' needs an ACE-Step base checkpoint (ace-base or ace-xl-base)')
+    if cfg.get('checkpoint_path'):
+        model = cfg['model']
+        # This registry is private to the worker. Leave the shared install untouched.
+        config.ACE_STEP_MODELS[model]['weights_dir'] = cfg['checkpoint_path']
+    else:
+        model = next((m for m in ('ace-base', 'ace-xl-base') if config.is_ace_step_model_installed(m)), None)
+        if model is None:
+            sys.exit('ace.base_model_missing')
 st = asl._AceStepState()
 asl.load_model(st, model, bf16=True, cpu_offload=False)
 lm_id = next((c for c in ('ace-lm-1.7b','ace-lm-4b','ace-lm-0.6b') if config.ace_step_lm_available_path(c)), None)
@@ -2006,7 +2219,7 @@ def _try_ace_http_render(
         except BackendError:
             raise
         except urllib.error.HTTPError as exc:
-            if exc.code == 404:
+            if exc.code == 404 or (task in _ACE_BASE_TASKS and exc.code in (405, 501)):
                 continue
             detail = ""
             try:
@@ -2068,6 +2281,12 @@ def ace_flash_render(con: sqlite3.Connection, project: dict, args: dict, app_dir
             "backend.bad_field",
             "model must start with an alphanumeric character and contain 1..64 safe characters (A-Z, a-z, 0-9, '.', '_', '-')",
         )
+    base_task = options["task_type"] in _ACE_BASE_TASKS
+    checkpoint = None
+    if base_task:
+        model, checkpoint = _ace_base_checkpoint(app_root)
+        if checkpoint is not None:
+            options["checkpoint_path"] = str(checkpoint)
     timeout_s = args.get("timeout_seconds", 180)
     if type(timeout_s) is not int or not (10 <= timeout_s <= 600):
         raise BackendError("backend.bad_field", "timeout_seconds must be an integer 10..600")
@@ -2078,6 +2297,7 @@ def ace_flash_render(con: sqlite3.Connection, project: dict, args: dict, app_dir
         validate_loopback_url(env_ace)
 
     env, tmp_dir = runtime_tmp_env(app_root)
+    env.update(PYTHONDONTWRITEBYTECODE="1", TRANSFORMERS_CACHE=env["HF_HUB_CACHE"])
     staging = tmp_dir / f"ace-{os.getpid()}-{time.time_ns()}.wav"
     lyrics_tmp = None
     source_used = ""
@@ -2107,26 +2327,40 @@ def ace_flash_render(con: sqlite3.Connection, project: dict, args: dict, app_dir
         for cand_url in _ace_candidate_urls(app_root):
             if time.monotonic() >= deadline:
                 raise BackendError("ace_step.timeout", f"ACE-Step render timed out after {timeout_s}s")
-            audio_bytes, ep = _try_ace_http_render(
-                cand_url, payload, timeout_seconds=timeout_s, deadline=deadline
-            )
+            try:
+                audio_bytes, ep = _try_ace_http_render(
+                    cand_url, payload, timeout_seconds=timeout_s, deadline=deadline
+                )
+            except BackendError as exc:
+                # A text-only server must not mask another endpoint or an installed base worker.
+                if base_task and (exc.code in ("runtime_unavailable", "ace.base_model_missing") or
+                                  (exc.code == "ace_step.render_failed" and re.search(
+                                      r"base checkpoint|base model|unsupported task|not supported|ace-base", str(exc), re.I))):
+                    continue
+                raise
             if audio_bytes is not None:
                 staging.write_bytes(audio_bytes)
                 source_used = "local_service"
                 endpoint_used = ep
                 break
 
-        # 2. Fall back to installed acemusic CLI if present (text-to-music only)
-        if not source_used and source_audio is None:
+        # 2. Never send an edit to a text-only acemusic build.
+        if not source_used and (source_audio is None or checkpoint is not None):
             # The CLI has no key or meter switches, so they go in the caption.
             cli_prompt = ", ".join([prompt, *(options[name] for name in ("key", "time_signature") if name in options)])
             rt_cli = ace_flash.detect_runtime(app_root)
             cli_bin = str(rt_cli.get("binary") or "")
-            if cli_bin:
+            if cli_bin and not is_c_drive_path(cli_bin):
+                edit_args = _ace_cli_edit_args(cli_bin, env, deadline, options, source_audio) if base_task else []
+            else:
+                edit_args = None
+            if edit_args is not None:
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     raise BackendError("ace_step.timeout", f"acemusic timed out after {timeout_s}s")
-                cmd = [cli_bin, "run", "--model", model, "-o", str(staging)]
+                cmd = [cli_bin, "run", "--model", model, "-o", str(staging), *edit_args]
+                if base_task:
+                    _select_cuda_device(env)
                 if lyrics:
                     lyrics_tmp = tmp_dir / f"ace-lyrics-{os.getpid()}-{time.time_ns()}.txt"
                     lyrics_tmp.write_text(lyrics, encoding="utf-8")
@@ -2176,7 +2410,8 @@ def ace_flash_render(con: sqlite3.Connection, project: dict, args: dict, app_dir
                     raise BackendError("ace_step.timeout", f"ACE-Step render timed out after {timeout_s}s")
                 runner_py = tmp_dir / f"ace-omni-run-{os.getpid()}-{time.time_ns()}.py"
                 req_json = tmp_dir / f"ace-omni-req-{os.getpid()}-{time.time_ns()}.json"
-                request = {**options, "prompt": prompt, "lyrics": lyrics, "duration_s": duration, "bpm": bpm, "seed": seed}
+                request = {**options, "model": model, "prompt": prompt, "lyrics": lyrics,
+                           "duration_s": duration, "bpm": bpm, "seed": seed}
                 if source_audio is not None:
                     request["src_audio_path"] = str(source_audio)
                 try:
@@ -2202,6 +2437,8 @@ def ace_flash_render(con: sqlite3.Connection, project: dict, args: dict, app_dir
                     req_json.unlink(missing_ok=True)
                 if proc.returncode != 0 or not staging.is_file():
                     msg = (proc.stderr or proc.stdout).strip()[-240:]
+                    if base_task and checkpoint is None and "ace.base_model_missing" in msg:
+                        raise _ace_base_missing()
                     raise BackendError(
                         "ace_step.render_failed",
                         f"ACE-Step local GPU failed (exit={proc.returncode}): {msg or 'no WAV produced'}",
@@ -2210,6 +2447,10 @@ def ace_flash_render(con: sqlite3.Connection, project: dict, args: dict, app_dir
                 endpoint_used = omni_py
 
         if not source_used:
+            if base_task and checkpoint is None:
+                raise _ace_base_missing()
+            if base_task:
+                raise BackendError("runtime_unavailable", "ACE-Step base weights found. Start the local ACE-Step worker.")
             raise BackendError(
                 "runtime_unavailable",
                 "ACE-Step 1.5 local service is not loaded/reachable and no acemusic CLI is installed. "
@@ -2225,30 +2466,96 @@ def ace_flash_render(con: sqlite3.Connection, project: dict, args: dict, app_dir
         out_dir.mkdir(parents=True, exist_ok=True)
         safe_slug = re.sub(r"[^A-Za-z0-9_-]+", "_", prompt)[:36].strip("_") or "clip"
         out_path = out_dir / f"ace-{safe_slug}-{wav_info['sha256'][:10]}.wav"
-        return _publish_ace(con, pid, app_root, staging, out_path, wav_info, start_tick, bpm,
-                            prompt, seed, source_used, endpoint_used, created_files)
+        return _publish_ai_wav(con, pid, app_root, staging, out_path, wav_info, start_tick, bpm,
+                               prompt, seed, source_used, endpoint_used, created_files)
     finally:
         staging.unlink(missing_ok=True)
         if lyrics_tmp is not None:
             lyrics_tmp.unlink(missing_ok=True)
 
 
-def _publish_ace(con, pid, app_root, staging, out_path, wav_info, start_tick, bpm,
-                 prompt, seed, source_used, endpoint_used, created_files):
+_YUE_INSTALL = 'instrument_action(action="install_pack", pack_id="ai-yue-vocals", accept_license=true)'
+
+
+def yue_render(con, proj, args, app_dir) -> dict:
+    """Bridge an optional YuE worker. A weights-only installation cannot synthesize vocals."""
+    import instrument_packs
+
+    def failure(message, code="yue.runtime_unavailable"):
+        return {"ok": False, "available": False, "code": code, "details": message,
+                "error": {"code": code, "message": message}}
+
+    app = Path(app_dir).resolve()
+    try:
+        assert_off_c_drive(app, "app_dir")
+        pack = instrument_packs.checked_path(instrument_packs.pack_storage_root(app) / "ai-yue-vocals").absolute()
+        if not pack.is_dir():
+            return failure(f"YuE Vocals is not installed. Install with {_YUE_INSTALL}")
+        if (args.get("accept_non_commercial_license") is not True or args.get("research_mode", True) is not True
+                or args.get("commercial_only")):
+            return failure("YuE requires non-commercial research mode and accept_non_commercial_license=true.",
+                           "yue.license_required")
+        runtime = app / "data/runtime/yue"
+        script = next((p for p in (pack / "yue_worker.py", pack / "worker.py", runtime / "yue_worker.py")
+                       if instrument_packs.checked_path(p).is_file()), None)
+        python = _venv_python(pack / "venv") or _venv_python(runtime / "venv")
+        if not script or not python or is_c_drive_path(python):
+            return failure(f"YuE needs a local yue_worker.py and Python environment. Check {_YUE_INSTALL}")
+        prompt = str(args.get("prompt") or "").strip()
+        lyrics = str(args.get("lyrics") or "").strip()
+        bpm, start = args.get("bpm", proj.get("bpm", 120)), args.get("start_tick", 0)
+        seed, timeout = args.get("seed"), args.get("timeout_seconds", 300)
+        if (not 1 <= len(lyrics) <= 24000 or len(prompt) > 1000
+                or type(bpm) is not int or not 20 <= bpm <= 320
+                or type(start) is not int or not 0 <= start <= 48_000_000
+                or type(timeout) is not int or not 1 <= timeout <= 600
+                or seed is not None and (type(seed) is not int or not 0 <= seed < 2**32)):
+            return failure("Provide lyrics and valid YuE render options.", "backend.bad_field")
+        env, tmp = _vocal_worker_env(app)
+        with tempfile.TemporaryDirectory(prefix="yue-", dir=tmp) as work:
+            request, staging = Path(work) / "request.json", Path(work) / "vocals.wav"
+            request.write_text(json.dumps(dict(model_dir=str(pack), prompt=prompt, lyrics=lyrics,
+                                               bpm=bpm, seed=seed, research_mode=True)), encoding="utf-8")
+            proc = subprocess.run([str(python), "-B", str(script), "--request", str(request), "--wav", str(staging)],
+                                  capture_output=True, cwd=work, env=env, timeout=timeout, check=False)
+            if proc.returncode:
+                return failure(f"YuE worker exited {proc.returncode}.", "yue.render_failed")
+            info = inspect_wav_file(staging)
+            pid = str(proj["id"])
+            project_key = hashlib.sha256(pid.encode()).hexdigest()[:16]
+            out = app / "data/outputs/yue" / project_key / f"vocals-{info['sha256'][:10]}.wav"
+            _assert_no_symlinks(app, out, "YuE audio")
+            out.parent.mkdir(parents=True, exist_ok=True)
+            result = _publish_ai_wav(con, pid, app, staging, out, info, start, bpm, prompt, seed,
+                                     "yue", str(script), None)
+            return {"ok": True, "available": True, **result}
+    except subprocess.TimeoutExpired:
+        return failure("YuE worker timed out.", "yue.timeout")
+    except BackendError as exc:
+        return failure(str(exc), exc.code)
+    except OSError as exc:
+        return failure(f"YuE worker unavailable: {exc}")
+
+
+def _publish_ai_wav(con, pid, app_root, staging, out_path, wav_info, start_tick, bpm,
+                    prompt, seed, source_used, endpoint_used, created_files):
+    yue = source_used == "yue"
+    engine, label = ("yue", "YuE Vocals") if yue else ("ace", "ACE-Step")
     rel_out = out_path.relative_to(app_root).as_posix()
     tag = wav_info["sha256"][:10]
-    aref_id = f"aref-ace-{tag}"
-    track_id = "t-ace-step"
-    clip_id = f"clip-ace-{uuid.uuid4().hex}"
+    aref_id = f"aref-{engine}-{tag}"
+    track_id = "t-yue-vocals" if yue else "t-ace-step"
+    clip_id = f"clip-{engine}-{uuid.uuid4().hex}"
     clip_ticks = max(1920, int(round(wav_info["duration_s"] * (bpm / 60.0) * 480.0)))
     now = time.time_ns()
 
     with db.tx(con) as rollback:
-        _assert_no_symlinks(app_root, out_path, "ACE-Step WAV")
+        _assert_no_symlinks(app_root, out_path, f"{label} WAV")
         if out_path.exists():
             with out_path.open("rb") as existing:
                 if hashlib.file_digest(existing, "sha256").hexdigest() != wav_info["sha256"]:
-                    raise BackendError("ace_step.hash_mismatch", "Existing ACE-Step WAV has changed")
+                    raise BackendError("yue.hash_mismatch" if yue else "ace_step.hash_mismatch",
+                                       f"Existing {label} WAV has changed")
         else:
             staging.replace(out_path)
             rollback.callback(out_path.unlink, missing_ok=True)
@@ -2270,7 +2577,7 @@ def _publish_ace(con, pid, app_root, staging, out_path, wav_info, start_tick, bp
             ).fetchone()[0]
             tr_rec = {
                 "id": track_id,
-                "name": "ACE-Step Audio",
+                "name": f"{label} Audio",
                 "kind": "audio",
                 "voice": "audio",
                 "color": "#a855f7",
@@ -2289,7 +2596,7 @@ def _publish_ace(con, pid, app_root, staging, out_path, wav_info, start_tick, bp
             "track_id": track_id,
             "start_tick": start_tick,
             "length_ticks": clip_ticks,
-            "name": f"ACE-Step ({bpm} BPM)",
+            "name": f"{label} ({bpm} BPM)",
             "audio_ref_id": aref_id,
             "relative_path": rel_out,
         }
@@ -2327,7 +2634,7 @@ def _publish_ace(con, pid, app_root, staging, out_path, wav_info, start_tick, bp
             "UPDATE daw_projects SET revision=?, updated_at_ns=? WHERE id=?",
             (new_rev, now, pid),
         )
-        db.bump(con, "ace_flash_render", now)
+        db.bump(con, "yue_render" if yue else "ace_flash_render", now)
 
     return {
         "project_id": pid,

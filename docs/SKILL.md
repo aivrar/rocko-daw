@@ -9,16 +9,17 @@ Use the native tools throughout the session. The core requires only Python stdli
 
 Read the project ID and revision before edits, and use a unique request_id for each logical revision-checked operation. Retry the identical request after an ambiguous timeout. On a revision conflict, reread the project and merge the change before issuing a new request_id. Some legacy write tools accept only expected_revision or implicitly use the current revision, as indicated in their signatures.
 
-## Autonomous Minimal Techno / Native Production Playbook
+## Universal-Genre Autonomous Production Playbook (v1.8.0 — 19 Genres)
 
-1. Call project_create with a name and bpm=128. Keep the returned project_id and revision.
-2. Call producer_session with action="plan", project_id, style="dark_minimal_techno", root="F", scale="phrygian", bpm=128, bars=64, prompt="dark hypnotic intense driving minimal techno". Inspect musical_brief, tracks, section masks, chord markers, provenance.planned_clips and provenance.automation. Require density=minimal, harmonic_mode=pedal, voice budget=1, and kick entry within eight bars.
-3. Call producer_session with action="commit" and the same settings plus current expected_revision and a unique request_id. This generates original native sources, groups, returns, automation and a routed session. It stores creative provenance in project meta and track records. A 64-bar dark session uses a kick-locked sub, hats, selective percussion, one motif, filtered atmosphere and boundary transitions.
-4. Call producer_session with action="audition", project_id and max_foreground_melodies=1. Optionally set render_preview=true to measure a temporary four-bar mix (integrated LUFS, true peak, sub energy below 145 Hz and 145-400 Hz low-mid ratio). The receipt reports density, maximum foreground concurrency, violating bars, low-end competition, missing keyed compressors and actionable recommendations. Per-bar arrays cover the first 256 bars; aggregate figures cover the entire arrangement.
-5. If needed, call producer_session with action="revise", project_id, expected_revision, new request_id and prompt="less chaos, darker, more minimal, stronger kick drive". Revision mutes redundant competing clips, preserves the primary motif and kick/sub groove, tightens filters and sidechain compression, and records provenance in one transaction. Read the new revision and audition again. Aim for at least 90% of bars at or below the voice budget and no missing sidechain compressors.
-6. Call arrangement_render with project_id, format="wav", sample_rate=44100, bit_depth=24. For long renders specify max_wall_seconds and continue the returned job_id until done. Check file_size_bytes and peak results. Use audio_meter for final loudness if required. Retrieve exact data via audio_read with preview=false and successive offsets, or keep the app-relative render path for the next native tool.
+Rocko DAW composes, arranges, mixes, and masters **any of 19 authentic genres** (`dark_minimal_techno`, `melodic_techno`, `dub_techno`, `house`, `dnb`, `dubstep`, `trap_808`, `boom_bap`, `lofi_hiphop`, `synthwave`, `rock`, `metal`, `jazz`, `funk_soul`, `orchestral`, `pop`, `ambient`, `cinematic`, `experimental`) — never defaulting non-techno styles to Berlin techno.
 
-For 15-minute to 3-hour sessions, use sample_prep, media_analyze and producer_session generate_takes to prepare classified sources, then arrangement_plan and arrangement_apply with the same brief, voice budget, key and seed. Inspect all plan pages before applying. Follow with audition, revise and render. Do not stack unclassified full mixes over the classified groove.
+1. Call `project_create` with a name and genre-appropriate BPM (or call `producer_session(action="status")` to inspect all 19 genres, engines, and separators).
+2. Call `producer_session` with `action="plan"`, `project_id`, your chosen `style`/`genre` (or natural-language `prompt`, optional `root`, `scale` from 18 scales, `meter` like `4/4`, `3/4`, `6/8`, `5/4`, `7/8`, `bars`, `seed`, and `engine="midi_composer"` for multi-section editable MIDI tracks). Inspect `musical_brief`, `tracks`, `markers`, and `provenance`.
+3. Call `producer_session` with `action="commit"` (plus `expected_revision` and unique `request_id`). For acoustic/band/jazz/orchestral/hip-hop/rock/metal/dnb/pop/experimental genres (or any genre with `compose_mode="midi"`), this composes **distinct multi-section MIDI tracks** with voice-led harmony (`SATB`, jazz rootless A/B, drop-2, power chords, orchestral divisi, guitar voicings), genre-accurate pockets (MPC swing, Dilla drunk, jazz triplet, funk 16th, odd meters, drummer limb limits & phrase fills), CC1/CC11/CC64 expression curves, `TimeMap`, Wave 2 C99 pro FX chains, and a Master Bus (`t-master`) profile.
+4. Enrich or customize parts with `midi_transform` (`generate_chords`, `generate_bass`, `generate_drums`, `generate_motif`, `arpeggiate`, `apply_groove`, `strum`, `legato`, `cc_ramp`), `instrument_action` (`native_va` 18 PolyBLEP presets, `fluidsynth`, optional off-`C:` `sfz` Salamander/VSCO2/Virtuosity, `surge_xt`, `vst3`, Pro `sampler`), `sfx_generate` (12 stereo 24-bit cinematic/acoustic Foley presets), `stem_split` (`studio_htdemucs_6s` 6-stem or `studio_htdemucs_ft`), or `ace_flash_render` (`text2music`/`cover`/`repaint`/`lego`/`extract`/`complete` with `ai-ace-base`).
+5. Call `producer_session(action="audition", ...)` and `revise` if needed, tune the Master Bus with `master_action`, and export via `arrangement_render` (`wav` 16/24/32-bit float or `flac` 16/24-bit, with 4× lookahead true-peak limiting `<= -1.0 dBTP`).
+
+For 15-minute to 3-hour long-form sessions, combine `sample_prep`, `media_analyze`, and `arrangement_plan` / `arrangement_apply` with the same brief, key, voice budget, and seed.
 
 ## Producer actions
 
@@ -103,11 +104,11 @@ Rename, delete, reorder or duplicate tracks; create buses/aux/sampler tracks; se
 
 ### midi_transform
 
-Quantize, humanize, transpose, scale-snap or apply a velocity curve to a selected track or clip. Specify exactly one target and revision/request ID.
+Transform existing MIDI notes (`quantize`, `humanize`, `transpose`, `scale_snap`, `velocity_curve`, `apply_groove`, `strum`, `legato`) OR generate new voiced chords, basslines, limb-constrained drums with fills, antecedent-consequent motifs, arpeggios, and CC1/CC11/CC64 expression ramps (`generate_chords`, `generate_bass`, `generate_drums`, `generate_motif`, `arpeggiate`, `cc_ramp`) on a selected track or clip. Supports all 18 scales, 12 voicings, and 12 genre pockets.
 
 **Effect** Project or app write.
 
-`{project_id:text<=64, expected_revision:integer 1..inf, request_id:text<=128, track_id?:text<=120, action:quantize|humanize|transpose|scale_snap|velocity_curve, clip_id?:text<=120, grid_ticks?:integer 60..1920, strength?:number 0..1, swing?:number 0..0.75, seed?:integer, timing_ticks?:integer 0..120, velocity_range?:integer 0..64, duration_pct?:number 0..40, semitones?:integer -48..48, root?:text<=4, scale?:major|minor|dorian|phrygian|lydian|mixolydian|pentatonic_minor|pentatonic_major|harmonic_minor, min_velocity?:integer 1..127, max_velocity?:integer 1..127, curve?:number 0.1..10, downbeat_accent?:integer 0..127}`
+`{project_id:text<=64, expected_revision:integer 1..inf, request_id:text<=128, track_id?:text<=120, clip_id?:text<=120, action:quantize|humanize|transpose|scale_snap|velocity_curve|apply_groove|strum|legato|generate_chords|generate_bass|generate_drums|generate_motif|arpeggiate|cc_ramp, groove?:text<=32, amount?:number 0..1, voicing?:text, style?:text<=32, bars?:integer 1..256, numerals?:[text<=16]<=32, pattern?:text<=32, cc?:integer 0..127, params_json?:text<=16384, ...}`
 
 
 ### midi_import
@@ -175,11 +176,11 @@ Prepare a project-bound ACE Music V1 Flash brief and inspect runtime detection. 
 
 ### sfx_generate
 
-Generate a deterministic 44.1 kHz mono PCM arcade sound from a preset and seed. Returns path, hash and bytes.
+Generate deterministic 44.1 kHz mono 16-bit arcade SFX (`pickup`, `laser`, `explosion`, `powerup`, `hit`, `jump`, `blip`, `click`, `custom`) OR 12 layered stereo 24-bit cinematic/acoustic Foley & transition SFX (`riser_cinematic`, `impact_boom`, `whoosh_sweep`, `vinyl_crackle`, `rain_ambience`, `room_tone`, `tape_stop`, `sub_drop`, `reverse_swell`, `crowd_swell`, `metallic_scrape`, `heart_pulse`).
 
 **Effect** Render/file write.
 
-`{project_id:text<=64, preset?:pickup|laser|explosion|powerup|hit|jump|blip|click|custom, seed?:integer 0..4294967295, waveform?:square|sawtooth|triangle|sine|noise, frequency_hz?:number 20..12000, pitch_slide?:number -24..24, envelope?:{attack?:number 0.001..2, sustain?:number 0.001..2, decay?:number 0.001..2}}`
+`{project_id:text<=64, preset?:pickup|...|riser_cinematic|impact_boom|whoosh_sweep|vinyl_crackle|rain_ambience|room_tone|tape_stop|sub_drop|reverse_swell|crowd_swell|metallic_scrape|heart_pulse, seed?:integer 0..4294967295, duration_s?:number 0.2..16, sample_rate?:44100|48000, intensity?:number 0.1..1, waveform?:..., frequency_hz?:..., pitch_slide?:..., envelope?:...}`
 
 
 ### fx_chain_set

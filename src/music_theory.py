@@ -1,7 +1,6 @@
 """Pure-Python music-theory chord progression generator for Rocko DAW."""
 from __future__ import annotations
 
-import re
 from typing import Any
 
 SHARP_NAMES = ("C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B")
@@ -22,6 +21,18 @@ SCALES: dict[str, tuple[int, ...]] = {
     "mixolydian": (0, 2, 4, 5, 7, 9, 10),
     "phrygian": (0, 1, 3, 5, 7, 8, 10),
     "lydian": (0, 2, 4, 6, 7, 9, 11),
+    "harmonic_minor": (0, 2, 3, 5, 7, 8, 11),
+    "melodic_minor": (0, 2, 3, 5, 7, 9, 11),
+    "pentatonic_minor": (0, 3, 5, 7, 10),
+    "pentatonic_major": (0, 2, 4, 7, 9),
+    "blues": (0, 3, 5, 6, 7, 10),
+    "whole_tone": (0, 2, 4, 6, 8, 10),
+    "diminished_hw": (0, 1, 3, 4, 6, 7, 9, 10),
+    "diminished_wh": (0, 2, 3, 5, 6, 8, 9, 11),
+    "hirajoshi": (0, 2, 3, 7, 8),
+    "double_harmonic": (0, 1, 4, 5, 7, 8, 11),
+    "locrian": (0, 1, 3, 5, 6, 8, 10),
+    "lydian_dominant": (0, 2, 4, 6, 7, 9, 10),
 }
 
 PRESETS: dict[str, dict[str, Any]] = {
@@ -47,16 +58,13 @@ PRESETS: dict[str, dict[str, Any]] = {
     },
 }
 
-VOICINGS = frozenset({"close", "open", "seventh", "bass_and_triad"})
-
-_ROMAN_DEGREE: dict[str, int] = {
-    "I": 0, "II": 1, "III": 2, "IV": 3, "V": 4, "VI": 5, "VII": 6,
-}
-
-_ROMAN_RE = re.compile(
-    r"^([b#]?)(VII|VI|IV|V|III|II|I|vii|vi|iv|v|iii|ii|i)"
-    r"(maj9|maj7|m7b5|dim7|dim|aug|sus2|sus4|add9|m7|7|6|9|o|ø)?\Z"
+_LEGACY_MODES = ("major", "minor", "dorian", "mixolydian", "phrygian", "lydian")
+_FIXED_VOICINGS = ("close", "open", "seventh", "bass_and_triad")
+VOICING_STYLES = _FIXED_VOICINGS + (
+    "satb", "jazz_rootless_a", "jazz_rootless_b", "drop2", "power",
+    "orchestral_divisi", "guitar_open", "guitar_barre",
 )
+VOICINGS = frozenset(VOICING_STYLES)
 
 _FLAT_MAJOR_ROOTS = frozenset({"F", "Bb", "Eb", "Ab", "Db", "Gb"})
 _FLAT_MINOR_ROOTS = frozenset({"D", "G", "C", "F", "Bb", "Eb", "Ab"})
@@ -77,7 +85,8 @@ def _prefer_flats(root: str, scale: str, accidental: str = "") -> bool:
         return True
     if "#" in root:
         return False
-    if scale in ("minor", "dorian", "phrygian"):
+    if scale in ("minor", "dorian", "phrygian", "harmonic_minor", "melodic_minor",
+                 "pentatonic_minor", "blues", "locrian", "hirajoshi"):
         return root in _FLAT_MINOR_ROOTS
     return root in _FLAT_MAJOR_ROOTS
 
@@ -86,113 +95,6 @@ def _midi_to_name(midi_note: int, *, use_flats: bool = False) -> str:
     names = FLAT_NAMES if use_flats else SHARP_NAMES
     octave = (midi_note // 12) - 1
     return f"{names[midi_note % 12]}{octave}"
-
-
-def _parse_roman(
-    token: str,
-    root: str,
-    root_pc: int,
-    scale: str,
-    scale_intervals: tuple[int, ...],
-    base_midi: int,
-    voicing: str,
-) -> dict[str, Any]:
-    raw = str(token or "").strip()
-    match = _ROMAN_RE.fullmatch(raw)
-    if not match:
-        raise MusicTheoryError(
-            "theory.bad_numeral",
-            f"Unsupported Roman numeral {token!r}; expected e.g. I, V, vi, bVII, ii7, Imaj7, V7, iio, Isus4",
-        )
-    accidental, numeral, ext = match.groups()
-    degree = _ROMAN_DEGREE[numeral.upper()]
-    is_lower = numeral.islower()
-
-    if accidental:
-        semitone_offset = MAJOR_SCALE_INTERVALS[degree] + (-1 if accidental == "b" else 1)
-    else:
-        semitone_offset = scale_intervals[degree]
-
-    chord_pc = (root_pc + semitone_offset) % 12
-    chord_root_midi = base_midi + (semitone_offset % 12)
-
-    # Determine base triad intervals and label suffix.
-    if ext in ("dim", "dim7", "o"):
-        intervals = [0, 3, 6]
-        quality_suffix = "dim"
-    elif ext in ("m7b5", "ø"):
-        intervals = [0, 3, 6, 10]
-        quality_suffix = "m7b5"
-    elif ext == "aug":
-        intervals = [0, 4, 8]
-        quality_suffix = "aug"
-    elif ext == "sus2":
-        intervals = [0, 2, 7]
-        quality_suffix = "sus2"
-    elif ext == "sus4":
-        intervals = [0, 5, 7]
-        quality_suffix = "sus4"
-    elif is_lower:
-        intervals = [0, 3, 7]
-        quality_suffix = "m"
-    else:
-        intervals = [0, 4, 7]
-        quality_suffix = ""
-
-    # Apply chord extensions.
-    if ext == "dim7":
-        intervals.append(9)
-        quality_suffix = "dim7"
-    elif ext == "maj7":
-        intervals.append(11)
-        quality_suffix = f"{quality_suffix}maj7"
-    elif ext == "maj9":
-        intervals.extend([11, 14])
-        quality_suffix = f"{quality_suffix}maj9"
-    elif ext == "m7":
-        intervals = [0, 3, 7, 10]
-        quality_suffix = "m7"
-    elif ext == "7":
-        intervals.append(10)
-        quality_suffix = f"{quality_suffix}7"
-    elif ext == "6":
-        intervals.append(9)
-        quality_suffix = f"{quality_suffix}6"
-    elif ext == "add9":
-        intervals.append(14)
-        quality_suffix = f"{quality_suffix}add9"
-    elif ext == "9":
-        intervals.extend([10, 14])
-        quality_suffix = f"{quality_suffix}9"
-
-    # Apply optional voicing adjustments using actual diatonic 7th (6 scale steps above chord root).
-    if voicing == "seventh" and len(intervals) == 3:
-        seventh_offset = (scale_intervals[(degree + 6) % 7] - semitone_offset) % 12
-        seventh = 11 if (seventh_offset == 11 and ext not in ("dim", "o")) else 10
-        intervals.append(seventh)
-        if not ext:
-            quality_suffix = f"{quality_suffix}{'maj7' if seventh == 11 else '7'}"
-
-    raw_notes = [chord_root_midi + iv for iv in intervals]
-
-    if voicing == "open" and len(raw_notes) >= 3:
-        # Spread middle voice up an octave for warm pad/piano spacing.
-        raw_notes[1] += 12
-    elif voicing == "bass_and_triad":
-        raw_notes.append(chord_root_midi - 12)
-
-    midi_notes = sorted({max(0, min(127, int(n))) for n in raw_notes})
-    use_flats = _prefer_flats(root, scale, accidental)
-    chord_root_name = (FLAT_NAMES if use_flats else SHARP_NAMES)[chord_pc]
-    label = f"{chord_root_name}{quality_suffix}"
-
-    return {
-        "roman": raw,
-        "label": label,
-        "root_midi": max(0, min(127, int(chord_root_midi))),
-        "midi_notes": midi_notes,
-        "note_names": [_midi_to_name(n, use_flats=use_flats) for n in midi_notes],
-    }
 
 
 def generate_progression(args: dict[str, Any]) -> dict[str, Any]:
@@ -254,6 +156,12 @@ def generate_progression(args: dict[str, Any]) -> dict[str, Any]:
             f"voicing must be one of {sorted(VOICINGS)}",
         )
 
+    # Keep the legacy implicit-key, implicit-preset shortcut's validation.
+    # An explicit key, progression, or new voicing selects the expanded vocabulary.
+    if ("root" not in args and raw_numerals is None and raw_preset is None
+            and voicing in _FIXED_VOICINGS and scale not in _LEGACY_MODES):
+        raise MusicTheoryError("theory.bad_field", "Specify a root, preset or numerals for this scale")
+
     octave = args.get("octave", 4)
     if isinstance(octave, bool) or not isinstance(octave, int) or not (1 <= octave <= 6):
         raise MusicTheoryError("theory.bad_field", "octave must be an integer 1..6")
@@ -278,29 +186,45 @@ def generate_progression(args: dict[str, Any]) -> dict[str, Any]:
     base_midi = (octave + 1) * 12 + root_pc
     scale_notes = [max(0, min(127, base_midi + iv)) for iv in scale_intervals]
 
+    # Delay this import since harmony shares the key and scale definitions above.
+    if __package__:
+        from . import harmony
+    else:
+        import harmony
+
+    # Existing presets rely on fixed root-position octaves, including at key changes.
+    led = None
+    if voicing not in _FIXED_VOICINGS:
+        led = harmony.voice_progression(root, scale, numerals, voicing=voicing, octave=octave)["chords"]
+
     chords: list[dict[str, Any]] = []
     events: list[dict[str, Any]] = []
     for idx, token in enumerate(numerals):
-        parsed = _parse_roman(
-            token,
-            root,
-            root_pc,
-            scale,
-            scale_intervals,
-            base_midi,
-            voicing,
-        )
+        chord = harmony.parse_chord_symbol(token, root, scale)
+        root_midi = base_midi + (chord["root_pc"] - root_pc) % 12
+        if led is None:
+            if voicing == "seventh":
+                chord = harmony.with_seventh(chord)
+            pitches = [root_midi + iv for iv in chord["intervals"]]
+            if voicing == "open" and len(pitches) >= 3:
+                pitches[1] += 12
+            elif voicing == "bass_and_triad":
+                pitches.append(root_midi - 12)
+            pitches = sorted({max(0, min(127, n)) for n in pitches})
+        else:
+            pitches = led[idx]["pitches"]
+        note_names = [_midi_to_name(n, use_flats=chord["use_flats"]) for n in pitches]
         start_beat = round(idx * beats_per_chord_f, 4)
         start_tick = int(round(start_beat * ppq))
         end_beat = round((idx + 1) * beats_per_chord_f, 4)
         length_ticks = round(end_beat * ppq) - start_tick
         chord_entry = {
             "index": idx,
-            "roman": parsed["roman"],
-            "label": parsed["label"],
-            "root_midi": parsed["root_midi"],
-            "midi_notes": parsed["midi_notes"],
-            "note_names": parsed["note_names"],
+            "roman": token,
+            "label": chord["symbol"],
+            "root_midi": root_midi,
+            "midi_notes": pitches,
+            "note_names": note_names,
             "start_beat": start_beat,
             "duration_beats": beats_per_chord_f,
             "start_tick": start_tick,
@@ -308,12 +232,12 @@ def generate_progression(args: dict[str, Any]) -> dict[str, Any]:
         }
         chords.append(chord_entry)
 
-        for pitch, note_name in zip(parsed["midi_notes"], parsed["note_names"]):
+        for pitch, note_name in zip(pitches, note_names):
             events.append(
                 {
                     "pitch": pitch,
                     "note_name": note_name,
-                    "chord_label": parsed["label"],
+                    "chord_label": chord["symbol"],
                     "start_beat": start_beat,
                     "duration_beats": beats_per_chord_f,
                     "start_tick": start_tick,

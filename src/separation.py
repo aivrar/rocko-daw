@@ -14,6 +14,7 @@ import uuid
 
 import backends
 import db
+import instrument_packs
 import sample_prep
 
 
@@ -23,18 +24,26 @@ class SeparationError(Exception):
         self.code = code
 
 
-QUALITY_MODES = ("auto", "instant_dsp", "studio_htdemucs", "premium_roformer")
+QUALITY_MODES = ("auto", "instant_dsp", "studio_htdemucs", "studio_htdemucs_6s",
+                 "studio_htdemucs_ft", "premium_roformer")
 # Production needs isolated drums and bass, which the two-stem RoFormer cannot give.
 _AUTO_ORDER = ("studio_htdemucs", "premium_roformer", "instant_dsp")
 _ENGINES = {
     "studio_htdemucs": ("demucs", "HTDemucs", ("vocals", "drums", "bass", "other")),
+    "studio_htdemucs_6s": ("demucs", "HTDemucs 6-Stem", ("vocals", "drums", "bass", "guitar", "piano", "other")),
+    "studio_htdemucs_ft": ("demucs", "HTDemucs Fine-Tuned", ("vocals", "drums", "bass", "other")),
     "premium_roformer": ("audio-separator", "BS-RoFormer", ("vocals", "instrumental")),
 }
 _COLORS = {"vocals": "#a78bfa", "drums": "#f59e0b", "bass": "#f43f5e",
+           "guitar": "#fb923c", "piano": "#c084fc",
            "other": "#22d3ee", "instrumental": "#22d3ee"}
 _ROFORMER = "model_bs_roformer_ep_317_sdr_12.9755.ckpt"
 _SHARED_STATE = Path("/var/lib/agent-rocko")
-_HTDEMUCS_CHECKPOINT = "955717e8-*.th"
+_CHECKPOINTS = {
+    "htdemucs": ("955717e8",),
+    "htdemucs_6s": ("5c90dfd2",),
+    "htdemucs_ft": ("f7e0c4bc", "d12395a8", "92cfc3b6", "04573f0d"),
+}
 
 
 def _environments(app_dir):
@@ -45,17 +54,7 @@ def _environments(app_dir):
         if folder and folder not in ("venv", ".venv"):
             yield base / "venv"
             yield base / ".venv"
-    for state in dict.fromkeys((backends.resolve_state_root(app_dir), _SHARED_STATE)):
-        root = state / "components/runtime/.python-env"
-        try:
-            if backends.is_c_drive_path(root):
-                continue
-            selected = backends._read_json_receipt(root / "selected.json") or {}
-            name = selected.get("environment")
-            if isinstance(name, str) and re.fullmatch(r"[\w.-]+", name) and name not in (".", ".."):
-                yield root / name
-        except (OSError, ValueError):
-            continue
+    yield from backends._selected_ml_environments(app_dir, _SHARED_STATE)
 
 
 def _find_cli(app_dir, executable):
@@ -75,8 +74,10 @@ def detect_separators(app_dir: Path) -> list[dict]:
         "stems": ["sub_kick", "drums_perc", "harmonic_synth"],
         "details": "Built-in 3-band/transient DSP splitter (Sub & Kick, Drums & Perc, Harmonic)",
     }]
+    app = Path(app_dir).resolve()
+    paths = {exe: _find_cli(app, exe) for exe in dict.fromkeys(engine[0] for engine in _ENGINES.values())}
     for mode, (exe, name, stems) in _ENGINES.items():
-        path = _find_cli(Path(app_dir).resolve(), exe)
+        path = paths[exe]
         result.append({"mode": mode, "name": name, "ready": bool(path), "stems": list(stems),
                        "details": path or f"Install {exe} in data/runtime/venv or on PATH off C:."})
     return result
@@ -121,7 +122,22 @@ def _remaining(deadline):
     return remaining
 
 
-def _torch_home(app: Path, env: dict[str, str]) -> Path:
+def _demucs_packs(app):
+    roots = [_SHARED_STATE / "models/daw"]
+    try:
+        roots.insert(0, instrument_packs.pack_storage_root(app))
+    except (OSError, instrument_packs.PackError):
+        pass
+    for root in dict.fromkeys(roots):
+        try:
+            pack = instrument_packs.checked_path(root / "ai-demucs-6s")
+            if pack.is_dir():
+                yield pack.absolute()
+        except (OSError, instrument_packs.PackError):
+            continue
+
+
+def _torch_home(app: Path, env: dict[str, str], model: str | None = None) -> Path:
     """Choose a portable Torch cache, preferring one that already holds HTDemucs."""
     local = app / "data/runtime/.tmp/torch"
     # runtime_tmp_env replaces TORCH_HOME, so read the caller's setting directly.
@@ -137,9 +153,20 @@ def _torch_home(app: Path, env: dict[str, str]) -> Path:
                 usable.append(path)
         except OSError:
             continue
-    for path in usable:
-        if next((path / "hub/checkpoints").glob(_HTDEMUCS_CHECKPOINT), None):
-            return path
+    # The fine-tuned model is a bag of four checkpoints. Prefer the fullest cache.
+    signatures = _CHECKPOINTS[model] if model else sum(_CHECKPOINTS.values(), ())
+    best, count = None, 0
+    packed = [root for pack in _demucs_packs(app) for root in (pack / "torch", pack)]
+    for path in dict.fromkeys(usable + packed):
+        checkpoints = path / "hub/checkpoints"
+        if backends.is_c_drive_path(checkpoints) or not checkpoints.is_dir():
+            continue
+        found = sum(any(f.is_file() and not f.is_symlink() for f in checkpoints.glob(f"{sig}-*.th"))
+                    for sig in signatures)
+        if found > count:
+            best, count = path, found
+    if best:
+        return best
     if usable:
         return usable[0]
     backends._assert_no_symlinks(app, local, "torch cache")
@@ -147,17 +174,48 @@ def _torch_home(app: Path, env: dict[str, str]) -> Path:
     return local
 
 
-def _hf_home_for_demucs(app: Path, env: dict[str, str]) -> Path | None:
+def _packed_hf_home(app: Path, model: str, work: Path) -> Path | None:
+    """Expose the pack installer's flat repositories to Demucs' hf_hub_download."""
+    if model == "htdemucs":
+        return None
+    repo = "HTDemucs-" + model.removeprefix("htdemucs_")
+    for pack in _demucs_packs(app):
+        folder = pack / repo
+        files = [folder / f"{model}.yaml", *(folder / f"{sig}.safetensors" for sig in _CHECKPOINTS[model])]
+        try:
+            if not all(instrument_packs.checked_path(f).is_file() for f in files):
+                continue
+        except (OSError, instrument_packs.PackError):
+            continue
+        # A job-local snapshot keeps the managed pack immutable, even on Windows.
+        home = work / "hf"
+        cache = home / "hub" / f"models--adefossez--{repo}"
+        revision = hashlib.sha256(files[0].read_bytes()).hexdigest()[:40]
+        snapshot = cache / "snapshots" / revision
+        snapshot.mkdir(parents=True)
+        (cache / "refs").mkdir()
+        (cache / "refs/main").write_text(revision, encoding="ascii")
+        for f in files:
+            try:
+                (snapshot / f.name).hardlink_to(f)
+            except OSError:  # Pack storage and the app may be on different volumes.
+                shutil.copyfile(f, snapshot / f.name)
+        return home
+    return None
+
+
+def _hf_home_for_demucs(app: Path, env: dict[str, str], model: str = "htdemucs") -> Path | None:
     """Prefer a portable Hugging Face root that already holds cached HTDemucs weights."""
     models = os.getenv("AR_MODEL_ROOT", "").strip()
     candidates = [os.getenv("HF_HOME", "").strip(), models and Path(models),
-                  _SHARED_STATE / "models", env.get("HF_HOME")]
+                  _SHARED_STATE / "models", *_demucs_packs(app), env.get("HF_HOME")]
+    repo = "models--adefossez--" + model.replace("htdemucs", "HTDemucs").replace("_", "-")
     for raw in filter(None, candidates):
         path = Path(raw)
         try:
             if (path.is_absolute() and ".." not in path.parts and not path.is_symlink()
                     and not backends.is_c_drive_path(path) and path.is_dir()):
-                if next((path / "hub").glob("models--adefossez--*"), None):
+                if not backends.is_c_drive_path(path / "hub" / repo) and (path / "hub" / repo).is_dir():
                     return path
         except OSError:
             continue
@@ -167,17 +225,22 @@ def _hf_home_for_demucs(app: Path, env: dict[str, str]) -> Path | None:
 def _run_cli(app, mode, cli, source, work, env, deadline, *, auto):
     out = work / "output"
     out.mkdir()
-    if mode == "studio_htdemucs":
+    if _ENGINES[mode][0] == "demucs":
+        model = mode.removeprefix("studio_")
         # XDG_CACHE_HOME is already portable (backends.runtime_tmp_env).
-        env["TORCH_HOME"] = str(_torch_home(app, env))
-        hf_root = _hf_home_for_demucs(app, env)
+        env["TORCH_HOME"] = str(_torch_home(app, env, model))
+        hf_root = _packed_hf_home(app, model, work)
+        if hf_root:
+            env["HF_HUB_OFFLINE"] = "1"
+        else:
+            hf_root = _hf_home_for_demucs(app, env, model)
         if hf_root is not None:
             env["HF_HOME"] = str(hf_root)
             env["HF_HUB_CACHE"] = str(hf_root / "hub")
             env["HUGGINGFACE_HUB_CACHE"] = str(hf_root / "hub")
         # Demucs picks CUDA itself when its own Torch build supports it, else the CPU.
         # Forcing "-d cuda" would crash CPU-only installs.
-        cmd = [cli, "-n", "htdemucs", "-o", str(out), str(source)]
+        cmd = [cli, "-n", model, "-o", str(out), "--int24", str(source)]
     else:
         models = app / "data/runtime/audio-separator/models"
         backends._assert_no_symlinks(app, models, "separator models")
@@ -186,11 +249,18 @@ def _run_cli(app, mode, cli, source, work, env, deadline, *, auto):
         cmd = [cli, str(source), "--model_filename", _ROFORMER, "--model_file_dir", str(models),
                "--output_dir", str(out), "--output_format", "WAV"]
     # Reserve time for the next engine and DSP in automatic mode.
-    remaining = _remaining(deadline)
-    timeout = min(remaining, 100) if auto else remaining
+    engine_deadline = min(deadline, time.monotonic() + 100) if auto else deadline
+
+    def invoke(command):
+        return subprocess.run(command, cwd=work, env=env, timeout=_remaining(engine_deadline),
+                              capture_output=True, text=True, encoding="utf-8", errors="replace", check=False)
+
     try:
-        proc = subprocess.run(cmd, cwd=work, env=env, timeout=timeout, capture_output=True,
-                              text=True, encoding="utf-8", errors="replace", check=False)
+        proc = invoke(cmd)
+        if proc.returncode and "--int24" in cmd:
+            reason = (proc.stderr or proc.stdout or "").lower()
+            if "--int24" in reason and re.search(r"unrecognized|unknown|no such option|unsupported|unexpected", reason):
+                proc = invoke([arg for arg in cmd if arg != "--int24"])
     except subprocess.TimeoutExpired as exc:
         code = "separation.engine_failed" if auto else "separation.timeout"
         raise SeparationError(code, f"{mode} timed out") from exc

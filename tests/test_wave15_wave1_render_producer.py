@@ -606,14 +606,23 @@ class ProducerTests(unittest.TestCase):
         return producer.build_session_plan(Path("."), self.PROJECT, {"prompt": prompt, **args})
 
     def test_unsupported_genres_are_refused(self):
-        for prompt in ("smoky jazz trio", "thrash metal at 200 bpm", "dusty boom-bap", "90s boombap", "liquid DnB roller",
-                       "drum and bass", "drum & bass", "lo-fi study beats", "lofi", "funk groove", "3/4 waltz", "punk rock",
-                       "orchestral score", "R&B slow jam", "bossa nova", "acoustic folk", "dubstep drop"):
+        # Genuinely unsupported genres are still refused cleanly (never silently turned into techno).
+        for prompt in ("R&B slow jam", "bossa nova", "acoustic folk", "country bluegrass"):
             with self.subTest(prompt=prompt):
                 with self.assertRaises(producer.ProducerError) as error:
                     self.plan(prompt)
                 self.assertEqual(error.exception.code, "producer.unsupported_style")
-                self.assertIn("dark_minimal_techno", str(error.exception))
+        # Wave 3 universal genre packs now resolve these directly to their authentic genres!
+        for prompt, expected in (
+            ("smoky jazz trio", "jazz"), ("thrash metal at 200 bpm", "metal"),
+            ("dusty boom-bap", "boom_bap"), ("90s boombap", "boom_bap"),
+            ("liquid DnB roller", "dnb"), ("drum and bass", "dnb"), ("drum & bass", "dnb"),
+            ("lo-fi study beats", "lofi_hiphop"), ("lofi", "lofi_hiphop"),
+            ("funk groove", "funk_soul"), ("3/4 waltz", "orchestral"),
+            ("punk rock", "rock"), ("orchestral score", "orchestral"), ("dubstep drop", "dubstep"),
+        ):
+            with self.subTest(prompt=prompt):
+                self.assertEqual(self.plan(prompt)["style"], expected)
         # An explicit style or a named native one wins, and lookalike words are not genres.
         self.assertEqual(self.plan("jazz chords", style="house")["style"], "house")
         for prompt, style in (("jazz-tinged deep dub techno", "dub_techno"), ("synthwave with a rock edge", "synthwave"),

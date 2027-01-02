@@ -548,6 +548,11 @@ def _target_notes(con, pid, *, track_id=None, clip_id=None):
     return [json.loads(raw) for (raw,) in rows]
 
 
+_GENERATIVE_MIDI_ACTIONS = frozenset({
+    "generate_chords", "generate_bass", "generate_drums", "generate_motif", "arpeggiate", "cc_ramp",
+})
+
+
 def _transform_target(con, a):
     pid = a["project_id"]
     if ("clip_id" in a) == ("track_id" in a):
@@ -556,12 +561,68 @@ def _transform_target(con, a):
     target = a[field]
     if not isinstance(target, str) or not target.strip():
         raise DawError("daw.bad_field", f"{field} must be a nonempty string")
-    if not con.execute("SELECT 1 FROM daw_records WHERE project_id=? AND section=? AND id=?",
-                       (pid, section, target)).fetchone():
+    row = con.execute("SELECT record_json FROM daw_records WHERE project_id=? AND section=? AND id=?",
+                      (pid, section, target)).fetchone()
+    if not row:
         raise DawError("daw.not_found", f"Unknown {field}")
+    action = a.get("action")
+    params = dict(a)
+    if "params_json" in params:
+        raw_pj = params.pop("params_json")
+        if not isinstance(raw_pj, str) or len(raw_pj) > 16384:
+            raise DawError("daw.bad_field", "params_json must be a JSON string")
+        try:
+            extra = json.loads(raw_pj) if raw_pj else {}
+        except ValueError:
+            raise DawError("daw.bad_field", "params_json must be a JSON object") from None
+        if not isinstance(extra, dict):
+            raise DawError("daw.bad_field", "params_json must be a JSON object")
+        params.update(extra)
+    if action in _GENERATIVE_MIDI_ACTIONS:
+        try:
+            gen = midi_tools.generate_midi(action, params)
+        except midi_tools.MidiToolsError as exc:
+            raise DawError(exc.code, str(exc)) from None
+        gen_notes = gen.get("notes") or []
+        gen_cc = gen.get("cc_events") or []
+        if section == "clips":
+            clip = json.loads(row[0])
+            cid = clip["id"]
+        else:
+            max_end = max((n["start_tick"] + n["length_ticks"] for n in gen_notes), default=1920)
+            cid = "clip-" + uuid.uuid4().hex[:10]
+            clip = {
+                "id": cid,
+                "track_id": target,
+                "kind": "midi",
+                "name": str(params.get("name") or action.replace("_", " ").title())[:80],
+                "start_tick": int(params.get("start_tick") or 0),
+                "length_ticks": max(1920, max_end),
+            }
+        if gen_notes:
+            end_need = max(n["start_tick"] + n["length_ticks"] for n in gen_notes)
+            clip["length_ticks"] = max(int(clip.get("length_ticks") or 1920), end_need)
+        if gen_cc:
+            existing_cc = list(clip.get("cc_events") or [])
+            existing_cc.extend(gen_cc)
+            existing_cc.sort(key=lambda ev: (int(ev["tick"]), int(ev["cc"])))
+            clip["cc_events"] = existing_cc
+        try:
+            clip = auto_mod.validate_clip_record(clip)
+        except ValueError as exc:
+            raise DawError("daw.bad_field", str(exc)) from None
+        _put_record(con, pid, "clips", clip)
+        for idx, note in enumerate(gen_notes):
+            nid = f"n-{cid}-{uuid.uuid4().hex[:8]}-{idx}"
+            _put_record(con, pid, "notes", {"id": nid, "clip_id": cid, **note})
+        return {
+            "clip_id": cid,
+            "notes_modified": len(gen_notes),
+            "cc_events_added": len(gen_cc),
+        }
     notes = _target_notes(con, pid, track_id=a.get("track_id"), clip_id=a.get("clip_id"))
     bounds = {}
-    if a.get("action") in ("quantize", "humanize"):
+    if action in ("quantize", "humanize", "apply_groove"):
         rows = con.execute("SELECT id, record_json FROM daw_records WHERE project_id=? AND section='clips'", (pid,))
         for cid, raw in rows:
             clip = json.loads(raw)
@@ -570,7 +631,7 @@ def _transform_target(con, a):
             if length > 0:
                 bounds[cid] = (offset, offset + length)
     try:
-        updated = midi_tools.transform_notes(notes, a.get("action"), a, clip_bounds=bounds)
+        updated = midi_tools.transform_notes(notes, action, params, clip_bounds=bounds)
     except midi_tools.MidiToolsError as exc:
         raise DawError(exc.code, str(exc)) from None
     modified = 0
@@ -1429,12 +1490,17 @@ def arrangement_apply(con: sqlite3.Connection, a: dict) -> dict:
         now = time.time_ns()
         con.execute("UPDATE daw_projects SET revision=?, updated_at_ns=? WHERE id=?", (new_rev, now, pid))
         db.bump(con, "arrangement_apply", now)
+        import genres as genre_mod
         import producer
         old_meta = con.execute("SELECT record_json FROM daw_records WHERE project_id=? AND section='meta' AND id='producer'",(pid,)).fetchone()
         old_provenance = json.loads(old_meta[0]).get("provenance",{}) if old_meta else {}
         previous = old_provenance.get("revisions",[])
         brief = plan["musical_brief"]
-        style = plan["genre"] if plan["genre"] in producer.STYLE_TEMPLATES else "dark_minimal_techno"
+        style = (
+            plan["genre"]
+            if plan["genre"] in producer.STYLE_TEMPLATES or plan["genre"] in genre_mod.GENRE_PACKS
+            else "dark_minimal_techno"
+        )
         provenance = producer._provenance(a.get("prompt") or old_provenance.get("brief", ""),brief,previous)
         provenance["decisions"].append(f"Long-form arrangement: {plan['total_bars']} bars")
         _put_record(con,pid,"meta",{"id":"producer","style":style,"musical_brief":brief,"provenance":provenance})

@@ -9,7 +9,7 @@
 
   <p>
     <a href="https://github.com/aivrar/rocko-daw/releases/latest"><img src="https://img.shields.io/github/v/release/aivrar/rocko-daw?style=flat-square&color=3159ff" alt="Latest Release" /></a>
-    <a href="https://github.com/aivrar/AgentRocko"><img src="https://img.shields.io/badge/Agent%20Rocko-App%20v1.7-3159ff?style=flat-square" alt="Agent Rocko App" /></a>
+    <a href="https://github.com/aivrar/AgentRocko"><img src="https://img.shields.io/badge/Agent%20Rocko-App%20v1.8-3159ff?style=flat-square" alt="Agent Rocko App" /></a>
     <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-22c55e?style=flat-square" alt="MIT License" /></a>
     <a href="https://github.com/aivrar/rocko-daw/wiki"><img src="https://img.shields.io/badge/docs-Wiki-0ea5e9?style=flat-square" alt="App Wiki" /></a>
   </p>
@@ -19,12 +19,18 @@
     <a href="https://agentrocko.com/"><strong>Website</strong></a> ·
     <a href="https://agentrocko.com/manual/"><strong>User Manual</strong></a> ·
     <a href="https://github.com/aivrar/rocko-daw/wiki"><strong>App Wiki</strong></a> ·
-    <a href="https://github.com/aivrar/rocko-daw/releases"><strong>Releases (<code>v1.7.0</code>)</strong></a> ·
+    <a href="https://github.com/aivrar/rocko-daw/releases"><strong>Releases (<code>v1.8.0</code>)</strong></a> ·
     <a href="https://agentrocko.com/projects/#rocko-apps"><strong>All 12 Rocko Apps</strong></a>
   </p>
 </div>
 
 ---
+
+## What's New in `v1.8.0` (Wave 3 — Universal-Genre Composer, Voice-Led Harmony, Groove Engine & Hybrid AI Stems)
+
+- **19 Declarative Universal Genre Packs & MIDI-First Composer (`src/genres/`, `src/composer.py`, `src/producer.py`):** Composes authentic, editable multi-section MIDI tracks with distinct section progressions, idiomatic ensembles, pro FX racks, and Master Bus profiles across **19 genres** (`dark_minimal_techno`, `melodic_techno`, `dub_techno`, `house`, `dnb`, `dubstep`, `trap_808`, `boom_bap`, `lofi_hiphop`, `synthwave`, `rock`, `metal`, `jazz`, `funk_soul`, `orchestral`, `pop`, `ambient`, `cinematic`, `experimental`) in arbitrary meters (`4/4, 3/4, 6/8, 5/4, 7/8`).
+- **Voice-Led Harmony & Groove/Motif Engine (`src/harmony.py`, `src/groove.py`, `src/midi_tools.py`):** `18` scales, `12` voicing styles (`satb`, `jazz_rootless_a/b`, `drop2`, `power`, `orchestral_divisi`, `guitar_open/barre`), secondary dominants & tritone subs, `12` named genre pockets (`mpc_16th`, `dilla_drunk`, `jazz_triplet`, `funk_16th`, `bossa_clave`, odd meters), limb-constrained drummer engine + fills, `12` bass styles, antecedent-consequent motivic development, Euclidean rhythms, arpeggiator, guitar strum, and CC1/CC11/CC64 ramps exposed directly in `midi_transform`.
+- **Hybrid AI Stems & 24-Bit Studio Foley (`src/separation.py`, `src/backends.py`, `src/sfx.py`):** Added 6-stem `studio_htdemucs_6s` (`vocals, drums, bass, guitar, piano, other`) and `studio_htdemucs_ft` 24-bit separation, `ai-ace-base` auto-discovery for in-context `lego`/`extract`/`complete` stems, isolated Whisper lyric alignment, optional `ai-yue-vocals` bridge, and `12` layered stereo 24-bit cinematic/acoustic Foley & transition SFX presets.
 
 ## What's New in `v1.7.0` (Wave 2 — C99 Studio DSP Kernel, 14 Pro FX, Master Bus, Modular Instruments & Pro UI)
 
@@ -54,7 +60,7 @@
 
 ## What It Does
 
-**Rocko DAW** (`v1.7.0`) turns [**Agent Rocko**](https://github.com/aivrar/AgentRocko) into a collaborative, AI-native multi-track music workstation inside Canvas (`37` typed tools, pure-stdlib MIT core, modular optional off-`C:` engines):
+**Rocko DAW** (`v1.8.0`) turns [**Agent Rocko**](https://github.com/aivrar/AgentRocko) into a collaborative, AI-native multi-track music workstation inside Canvas (`37` typed tools, pure-stdlib MIT core, modular optional off-`C:` engines):
 
 - **Live Multi-Track Sequencer & Piano Roll:** Interactive 16th-note grid, starter grooves, real-time Web Audio synth playback, track mixer (mute/solo/volume), and project history persisted in isolated SQLite.
 - **Pure-Python MIDI & FluidSynth WAV Rendering:** Import/export standard `.mid` files and render stereo WAV mixes cleanly without external DAW bloat.

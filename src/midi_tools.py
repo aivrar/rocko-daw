@@ -1,11 +1,14 @@
 """Deterministic, copy-on-write edits of clip-local MIDI notes."""
 from __future__ import annotations
 
+from collections import defaultdict
 import random
 
 if __package__:
-    from . import music_theory
+    from . import groove, harmony, music_theory
 else:
+    import groove
+    import harmony
     import music_theory
 
 
@@ -15,12 +18,8 @@ class MidiToolsError(Exception):
         self.code = "daw.bad_field"
 
 
-SCALES = {
-    **music_theory.SCALES,
-    "pentatonic_minor": (0, 3, 5, 7, 10),
-    "pentatonic_major": (0, 2, 4, 7, 9),
-    "harmonic_minor": (0, 2, 3, 5, 7, 8, 11),
-}
+SCALES = dict(music_theory.SCALES)
+_MAX_TICK = 2**63 - 1
 
 
 def _number(values, key, default, low, high, *, integer=False):
@@ -28,6 +27,20 @@ def _number(values, key, default, low, high, *, integer=False):
     if type(value) not in ((int,) if integer else (int, float)) or not low <= value <= high:
         kind = "an integer" if integer else "a number"
         raise MidiToolsError(f"{key} must be {kind} in {low}..{high}")
+    return value
+
+
+def _seed(params):
+    seed = params.get("seed", 0)
+    if type(seed) is not int:
+        raise MidiToolsError("seed must be an integer")
+    return seed
+
+
+def _choice(params, name, default, choices):
+    value = params.get(name, default)
+    if not isinstance(value, str) or value not in choices:
+        raise MidiToolsError(f"Unknown {name}")
     return value
 
 
@@ -50,16 +63,15 @@ def transform_notes(notes: list[dict], action: str, params: dict, *,
     """Validate once per command, preserving order, IDs and unrelated note fields."""
     if not isinstance(notes, list) or not isinstance(params, dict):
         raise MidiToolsError("Expected a list of notes and a parameter object")
+    if action in ("apply_groove", "strum", "legato"):
+        return _time_transform(notes, action, params, clip_bounds)
     if action == "quantize":
         grid = _number(params, "grid_ticks", 240, 60, 1920, integer=True)
         max_start = _number(params, "max_start_tick", 2**63 - 1, 0, 2**63 - 1, integer=True)
         strength = _number(params, "strength", 1, 0, 1)
         swing = _number(params, "swing", 0, 0, 0.75)
     elif action == "humanize":
-        seed = params.get("seed", 0)
-        if type(seed) is not int:
-            raise MidiToolsError("seed must be an integer")
-        rng = random.Random(seed)
+        rng = random.Random(_seed(params))
         timing = _number(params, "timing_ticks", 8, 0, 120, integer=True)
         velocity = _number(params, "velocity_range", 5, 0, 64, integer=True)
         duration = _number(params, "duration_pct", 0, 0, 40)
@@ -111,6 +123,186 @@ def transform_notes(notes: list[dict], action: str, params: dict, *,
                     pos = max(lo, end - grid) if action == "quantize" else end - 1
                 note["start_tick"] = pos
         result.append(note)
+    return result
+
+
+def _time_transform(notes, action, params, clip_bounds):
+    groups = defaultdict(lambda: defaultdict(list))
+    result = []
+    for i, original in enumerate(notes):
+        if not isinstance(original, dict):
+            raise MidiToolsError("Each note must be an object")
+        start = _number(original, "start_tick", 0, 0, _MAX_TICK, integer=True)
+        if action != "legato":
+            _number(original, "pitch", 60, 0, 127, integer=True)
+        if original.get("clip_id") is not None and not isinstance(original["clip_id"], (str, int)):
+            raise MidiToolsError("Expected a clip ID")
+        _number(original, "channel", 0, 0, 15, integer=True)
+        if action == "apply_groove":
+            _number(original, "velocity", 90, 1, 127, integer=True)
+        else:
+            _number(original, "length_ticks", 480, 1, _MAX_TICK, integer=True)
+            groups[original.get("clip_id"), original.get("channel", 0)][start].append(i)
+            result.append(original.copy())
+
+    if action == "apply_groove":
+        pocket = _choice(params, "groove", "straight", groove.GROOVE_TEMPLATES)
+        ppq = _number(params, "ppq", 480, 1, 32767, integer=True)
+        amount = _number(params, "amount", 1, 0, 1)
+        result = groove.apply_groove(notes, pocket, ppq=ppq, amount=amount, seed=_seed(params))
+    elif action == "strum":
+        spread = _number(params, "spread_ticks", 18, 0, _MAX_TICK, integer=True)
+        pattern = _choice(params, "pattern", "down_up", ("down", "up", "down_up", "up_down", "random"))
+        rng = random.Random(_seed(params))
+        for onsets in groups.values():
+            for index, (start, indices) in enumerate(sorted(onsets.items())):
+                pitches = [result[i].get("pitch", 60) for i in indices]
+                offsets = groove.strum_offsets(pitches, spread, pattern, index, rng)
+                for i, delay in zip(indices, offsets):
+                    if "length_ticks" in result[i]:
+                        delay = min(delay, result[i]["length_ticks"] - 1)
+                    result[i]["start_tick"] = min(start + delay, _MAX_TICK)
+    else:
+        gap = _number(params, "gap_ticks", 0, 0, _MAX_TICK, integer=True)
+        limit = _number(params, "max_length_ticks", _MAX_TICK, 1, _MAX_TICK, integer=True)
+        for onsets in groups.values():
+            starts = sorted(onsets)
+            for index, start in enumerate(starts):
+                for i in onsets[start]:
+                    length = result[i].get("length_ticks", 480)
+                    if index + 1 < len(starts):
+                        length = max(1, starts[index + 1] - start - gap)
+                    result[i]["length_ticks"] = min(limit, length)
+
+    for before, after in zip(notes, result):
+        start = before.get("start_tick", 0)
+        bounds = (clip_bounds or {}).get(before.get("clip_id"))
+        if bounds and bounds[0] <= start < bounds[1]:
+            if action == "legato":
+                after["length_ticks"] = min(after["length_ticks"], bounds[1] - start)
+            else:
+                after["start_tick"] = max(bounds[0], min(bounds[1] - 1, after["start_tick"]))
+        if action == "strum" and "length_ticks" in before:
+            after["length_ticks"] = max(1, before["length_ticks"] - (after["start_tick"] - start))
+    return result
+
+
+def _input_chords(chords, action):
+    """Accept the timeline returned by either harmony or the legacy progression API."""
+    if not isinstance(chords, list) or not 1 <= len(chords) <= 1024:
+        raise MidiToolsError("Expected a list of 1..1024 chords")
+    normalized = []
+    previous = -1
+    for chord in chords:
+        if not isinstance(chord, dict):
+            raise MidiToolsError("Each chord must be an object")
+        start = _number(chord, "start_tick", None, 0, _MAX_TICK, integer=True)
+        _number(chord, "length_ticks", None, 1, _MAX_TICK - start, integer=True)
+        if start <= previous:
+            raise MidiToolsError("Chord starts must be strictly increasing")
+        previous = start
+        pitches = chord.get("pitches", chord.get("midi_notes", []))
+        if not isinstance(pitches, (list, tuple)) or len(pitches) > 128 or any(
+                type(p) is not int or not 0 <= p <= 127 for p in pitches):
+            raise MidiToolsError("Expected a list of MIDI pitches")
+        for name in ("root_pc", "root_midi", "bass_pitch"):
+            if name in chord:
+                _number(chord, name, None, 0, 11 if name == "root_pc" else 127, integer=True)
+        if not pitches and (action != "generate_bass" or not any(
+                k in chord for k in ("root_pc", "root_midi", "bass_pitch"))):
+            raise MidiToolsError("Missing chord pitches")
+        normalized.append(dict(chord, pitches=list(pitches)))
+    return normalized
+
+
+def _check_size(count):
+    # Bound expansion before allocating notes, especially for one-tick arpeggios.
+    if count > 262144:
+        raise MidiToolsError("Too many generated MIDI events")
+
+
+def generate_midi(action: str, params: dict) -> dict:
+    """Validate a generation command and return detached notes, controllers and chords."""
+    if not isinstance(params, dict) or action not in (
+            "generate_chords", "generate_bass", "generate_drums", "generate_motif", "arpeggiate", "cc_ramp"):
+        raise MidiToolsError("Expected a known generation action and parameter object")
+
+    def integer(name, default, low=0, high=_MAX_TICK):
+        return _number(params, name, default, low, high, integer=True)
+
+    ppq = integer("ppq", 480, 1, 32767)
+    seed = _seed(params)
+    start = integer("start_tick", 0)
+    velocity = integer("velocity", 86 if action == "arpeggiate" else 84, 1, 127)
+    result = dict(notes=[], cc_events=[], chords=[])
+    if action == "cc_ramp":
+        result["cc_events"] = groove.cc_expression_ramp(
+            start, integer("end_tick", start + 4 * ppq, start + 1),
+            cc=integer("cc", 11, 0, 127), start_val=integer("start_val", 64, 0, 127),
+            end_val=integer("end_val", 112, 0, 127), steps=integer("steps", 16, 2, 65536),
+            curve=_choice(params, "curve", "arch", ("linear", "exp", "arch", "swell", "fade")))
+        return result
+    if action == "generate_drums":
+        bars = integer("bars", 4, 1, 4096)
+        num = integer("numerator", 4, 1, 255)
+        den = integer("denominator", 4, 1, 256)
+        if den & (den - 1) or round(num * ppq * 4 / den) < 1:
+            raise MidiToolsError("Expected a power-of-two denominator and at least one tick per bar")
+        _check_size(bars * max(1, round(num * 16 / den)) * 4)
+        result["notes"] = groove.generate_drums(
+            bars, style=_choice(params, "style", "straight", groove.DRUM_STYLES),
+            numerator=num, denominator=den, ppq=ppq, seed=seed, start_tick=start,
+            fill_every_bars=integer("fill_every_bars", 4), intensity=_number(params, "intensity", 0.8, 0, 1))
+        return result
+
+    preset = _choice(params, "preset", "pop_I_V_vi_IV", (*music_theory.PRESETS, "custom"))
+    spec = music_theory.PRESETS.get(preset, {})
+    root = _choice(params, "root", "C", music_theory.ROOT_TO_PC)
+    default_scale = spec.get("default_scale", "major")
+    if "chords" in params and "preset" not in params and action in ("generate_bass", "generate_motif"):
+        default_scale = "minor"
+    scale = _choice(params, "scale", default_scale, SCALES)
+    octave = integer("octave", {"generate_bass": 2, "generate_motif": 5}.get(action, 4), 0, 8)
+    if "chords" in params and action != "generate_chords":
+        chords = _input_chords(params["chords"], action)
+    else:
+        numerals = params.get("numerals", spec.get("numerals"))
+        if not isinstance(numerals, (tuple, list)) or not 1 <= len(numerals) <= 1024:
+            raise MidiToolsError("Expected 1..1024 Roman numerals")
+        try:
+            progression = harmony.voice_progression(
+                root, scale, numerals, voicing=_choice(params, "voicing", "satb", harmony.VOICING_STYLES),
+                octave=octave if action in ("generate_chords", "arpeggiate") else 4,
+                beats_per_chord=_number(params, "beats_per_chord", 4, 1 / ppq, 1024),
+                ppq=ppq, velocity=velocity, start_tick=start)
+        except music_theory.MusicTheoryError as exc:
+            raise MidiToolsError(str(exc)) from None
+        chords = progression["chords"]
+        if action == "generate_chords":
+            result["notes"] = progression["notes"]
+    result["chords"] = chords
+    if action == "generate_bass":
+        _check_size(sum(1 + c["length_ticks"] * 4 // ppq for c in chords))
+        result["notes"] = groove.generate_bass(
+            chords, root=root, scale=scale, ppq=ppq, seed=seed, octave=octave,
+            style=_choice(params, "style", "pulse", groove.BASS_STYLES),
+            groove=_choice(params, "groove", "straight", groove.GROOVE_TEMPLATES))
+    elif action == "generate_motif":
+        style = _choice(params, "style", "lyrical", groove.MOTIF_STYLES)
+        result["notes"] = groove.generate_motif(
+            chords, root=root, scale=scale, bars=integer("bars", 8, 1, 4096), ppq=ppq, seed=seed,
+            octave=octave, density=_number(params, "density", 0.55, 0, 1), style=style,
+            variation=_choice(params, "variation", "antecedent_consequent",
+                              groove.MOTIF_VARIATIONS))
+    elif action == "arpeggiate":
+        rate = integer("rate_ticks", 120, 1)
+        octaves = integer("octaves", 1, 1, 11)
+        pattern = _choice(params, "pattern", "up", ("up", "down", "updown", "downup", "random", "chordal"))
+        _check_size(sum((1 + (c["length_ticks"] - 1) // rate) *
+                        (len(c["pitches"]) * octaves if pattern == "chordal" else 1) for c in chords))
+        result["notes"] = groove.arpeggiate(
+            chords, pattern=pattern, rate_ticks=rate, octaves=octaves, seed=seed,
+            velocity=velocity, gate=_number(params, "gate", 0.85, 0.000001, 1))
     return result
 
 
