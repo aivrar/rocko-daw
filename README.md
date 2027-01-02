@@ -9,7 +9,7 @@
 
   <p>
     <a href="https://github.com/aivrar/rocko-daw/releases/latest"><img src="https://img.shields.io/github/v/release/aivrar/rocko-daw?style=flat-square&color=3159ff" alt="Latest Release" /></a>
-    <a href="https://github.com/aivrar/AgentRocko"><img src="https://img.shields.io/badge/Agent%20Rocko-App%20v1.8-3159ff?style=flat-square" alt="Agent Rocko App" /></a>
+    <a href="https://github.com/aivrar/AgentRocko"><img src="https://img.shields.io/badge/Agent%20Rocko-App%20v2.0-3159ff?style=flat-square" alt="Agent Rocko App" /></a>
     <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-22c55e?style=flat-square" alt="MIT License" /></a>
     <a href="https://github.com/aivrar/rocko-daw/wiki"><img src="https://img.shields.io/badge/docs-Wiki-0ea5e9?style=flat-square" alt="App Wiki" /></a>
   </p>
@@ -19,12 +19,19 @@
     <a href="https://agentrocko.com/"><strong>Website</strong></a> ·
     <a href="https://agentrocko.com/manual/"><strong>User Manual</strong></a> ·
     <a href="https://github.com/aivrar/rocko-daw/wiki"><strong>App Wiki</strong></a> ·
-    <a href="https://github.com/aivrar/rocko-daw/releases"><strong>Releases (<code>v1.8.0</code>)</strong></a> ·
+    <a href="https://github.com/aivrar/rocko-daw/releases"><strong>Releases (<code>v2.0.0</code>)</strong></a> ·
     <a href="https://agentrocko.com/projects/#rocko-apps"><strong>All 12 Rocko Apps</strong></a>
   </p>
 </div>
 
 ---
+
+## What's New in `v2.0.0` (Wave 4 — Real Perceptual "Ears" Critic, Dual-GPU Worker, Reference Mastering & Closed-Loop Mastery)
+
+- **UUID-Pinned Dual-GPU Worker & Exclusive Lease Supervisor (`src/worker.py`):** Discovers GPUs by immutable UUID (assigning 24 GB primary GPU to ACE-Step/Omni Critic with atomic off-`C:` lease locks, and 12 GB auxiliary GPU to HTDemucs-6s/CLAP/Whisper/Basic Pitch/Audiobox Aesthetics), with graceful single-GPU & CPU fallback.
+- **Full-Song Perceptual "Real Ears" Critic & Qualification Harness (`ai_critic`, `src/critic.py`):** Analyzes the entire mix across 8 fault classes (`clipping_true_peak`, `out_of_key_clash`, `phase_inversion_mono_loss`, `muddy_lowmid_buildup`, `harsh_resonant_spike`, `dead_silence_dropout`, `monotonous_static_loop`, `boundary_click_dc_offset`), blends optional GPU neural ears (`Audiobox Aesthetics`, `Qwen3-Omni Captioner`, `CLAP`), provides loudness-matched blind A/B judging (`compare_ab`), and passes a built-in planted-fault qualification harness (`>= 85%` recall, `< 10%` false alarms).
+- **Closed-Loop Autonomous Producer & Reference-Matched Mastering (`auto_produce`, `master_action(match_reference)`, `src/revise.py`, `src/master.py`):** Composes or audits any of 19 genres, renders, listens, maps detected faults to surgical DAW repairs (`eq_pro`, `deesser`, `ms_imager`, `limiter_tp`, `scale_snap`, section automation, gap bridging, fades), matches external reference tracks with bounded `±4 dB` 5-band spectral + width curves, and atomically rolls back any iteration that fails the loudness-matched A/B gate.
+- **Resumable Multi-GB Pack Downloads (`src/instrument_packs.py`):** Added HTTP `Range:` resume and retry handling for large off-`C:` model packs while preserving strict SHA-256 and byte-budget verification.
 
 ## What's New in `v1.8.0` (Wave 3 — Universal-Genre Composer, Voice-Led Harmony, Groove Engine & Hybrid AI Stems)
 
@@ -60,7 +67,7 @@
 
 ## What It Does
 
-**Rocko DAW** (`v1.8.0`) turns [**Agent Rocko**](https://github.com/aivrar/AgentRocko) into a collaborative, AI-native multi-track music workstation inside Canvas (`37` typed tools, pure-stdlib MIT core, modular optional off-`C:` engines):
+**Rocko DAW** (`v2.0.0`) turns [**Agent Rocko**](https://github.com/aivrar/AgentRocko) into a collaborative, AI-native multi-track music workstation inside Canvas (`39` typed tools, pure-stdlib MIT core, modular optional off-`C:` engines):
 
 - **Live Multi-Track Sequencer & Piano Roll:** Interactive 16th-note grid, starter grooves, real-time Web Audio synth playback, track mixer (mute/solo/volume), and project history persisted in isolated SQLite.
 - **Pure-Python MIDI & FluidSynth WAV Rendering:** Import/export standard `.mid` files and render stereo WAV mixes cleanly without external DAW bloat.
@@ -75,7 +82,7 @@
 2. Open **Apps → Discover**, search `rocko-daw` (or `topic:agent-rocko-app`), and click **Install**.
 3. Click **Open in Canvas** → **Starter Groove** → **Play**.
 
-## Agent Tools Exposed (37 Tools)
+## Agent Tools Exposed (39 Tools)
 
 See [`docs/SKILL.md`](docs/SKILL.md) for the complete 35-tool specification (`project_*`, `track_action`, `clip_action`, `midi_*`, `fx_chain_set`, `automation_set`, `sample_prep`, `audio_elastic`, `stem_split`, `audio_import_chunk`, `audio_read`, `audio_meter`, `media_analyze`, `chord_progression_generate`, `producer_session`, `arrangement_plan`, `arrangement_apply`, `arrangement_render`, `backend_*`, `pack_*`, `sfx_generate`, `overtone_enhance`, `ace_flash_*`, `groova_render`).
 

@@ -120,8 +120,8 @@ class Wave3MainWiringTests(unittest.TestCase):
 
     def test_manifest_v180_contract(self):
         m = json.loads((ROOT / "rocko-app.json").read_text(encoding="utf-8"))
-        self.assertEqual(m["version"], "1.8.0")
-        self.assertEqual(len(m["tools"]), 37)
+        self.assertEqual(m["version"], "2.0.0")
+        self.assertEqual(len(m["tools"]), 39)
         self.assertLessEqual((ROOT / "rocko-app.json").stat().st_size, 58000)
 
 

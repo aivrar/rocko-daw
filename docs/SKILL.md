@@ -43,7 +43,7 @@ Brief settings include style, prompt, bpm, root, scale, bars and max_foreground_
 - **Rich dark harmonic + low-drone workflow**: combine native Berlin kick, sidechained sub rumble, hats/perc, and evolving 4-bar `dark_drone` / `acid_ostinato` / `phrygian_stab` with strictly scale-locked multi-bar FluidSynth GM MIDI tracks (e.g. Bowed Cello `42`, Warm Pad `89`, Sweep Pad `95`, Atmosphere `99`, Echoes `102`, Saw Lead `81`), keeping foreground melodies in call-and-response (`<= 1` foreground melody at a time in minimal mode) and `lowpass` `Q <= 1.6`.
 - **Large render analysis**: `media_analyze` accepts validated `data/renders/*.wav` files up to 4 GiB via bounded 60-second prefix decoding.
 
-## Complete tool reference (37 tools)
+## Complete tool reference (39 tools)
 
 Required fields are listed without a question mark. Optional fields have a question mark. Use actual JSON keys without question marks, strings for enum choices, and arrays for list fields. Bounds are inclusive.
 
@@ -365,11 +365,29 @@ Inspect the modular optional pack catalog (`catalog` is read-only; filter by `ca
 
 ### master_action
 
-Read (`get_chain`, read-only) or replace (`set_chain`) the dedicated Master Bus (`t-master`) insert rack, or apply a curated genre mastering chain (`auto_master` with `club_techno`, `streaming_balanced`, `jazz_acoustic`, `rock_metal`, `orchestral_wide`, `hiphop_trap` and `ceiling_dbtp`). Stems, freezes, and bounces are always taken pre-master.
+Read (`get_chain`, read-only) or replace (`set_chain`) the dedicated Master Bus (`t-master`) insert rack, apply a curated genre mastering chain (`auto_master` with `club_techno`, `streaming_balanced`, `jazz_acoustic`, `rock_metal`, `orchestral_wide`, `hiphop_trap`), or run bounded (`<= 6 dB`) 5-band spectral + stereo-width reference matching (`match_reference` via `reference_wav_path` or `reference_audio_ref_id`). Stems, freezes, and bounces are always taken pre-master.
 
 **Effect** Action-dependent (`get_chain` is read-only; writes require `expected_revision` and `request_id`).
 
-`{project_id:text<=64, action:get_chain|set_chain|auto_master, expected_revision?:integer 1..inf, request_id?:text<=128, profile?:club_techno|streaming_balanced|jazz_acoustic|rock_metal|orchestral_wide|hiphop_trap, ceiling_dbtp?:number -24..0, chain?:[{type:..., enabled?:boolean, params?:{params_json?:text<=4000}}]<=12, chain_json?:text<=16384}`
+`{project_id:text<=64, action:get_chain|set_chain|auto_master|match_reference, expected_revision?:integer 1..inf, request_id?:text<=128, profile?:club_techno|streaming_balanced|jazz_acoustic|rock_metal|orchestral_wide|hiphop_trap, ceiling_dbtp?:number -24..0, reference_wav_path?:text<=260, reference_audio_ref_id?:text<=120, mix_wav_path?:text<=260, mix_audio_ref_id?:text<=120, max_band_db?:number 0.5..6, chain?:[{type:..., enabled?:boolean, params?:{params_json?:text<=4000}}]<=12, chain_json?:text<=16384}`
+
+
+### ai_critic
+
+Full-song deterministic + optional GPU perceptual listening critic (`evaluate`), loudness-matched blind A/B comparator (`compare_ab`), UUID-pinned dual-GPU worker & neural ears inventory (`status`), and planted-fault qualification harness (`qualify`, verifying `>= 85%` recall across all 8 fault classes with `< 10%` false alarms). `status`, `evaluate`, and `compare_ab` are read-only.
+
+**Effect** Action-dependent (`status`, `evaluate`, `compare_ab` are read-only; `qualify` stages temporary off-`C:` test audio).
+
+`{action:status|evaluate|compare_ab|qualify, project_id?:text<=64, wav_path?:text<=260, relative_path?:text<=260, audio_ref_id?:text<=120, wav_path_a?:text<=260, relative_path_a?:text<=260, audio_ref_id_a?:text<=120, wav_path_b?:text<=260, relative_path_b?:text<=260, audio_ref_id_b?:text<=120, genre?:..., root?:text<=4, scale?:..., prompt?:text<=1000, mode?:auto|deterministic, target_lufs?:number -36..-4, pairs_per_fault?:integer 1..200}`
+
+
+### auto_produce
+
+Closed-loop autonomous producer & mix master: composes any of 19 genres (or audits an existing project when `skip_compose=true`), renders audio, listens across the entire song via `ai_critic`, diagnoses musical/tonal/phase/loudness/form faults, executes surgical DAW repairs (and optional `reference_wav_path` mastering), re-renders, and runs a loudness-matched A/B gate (`compare_ab`) that keeps improvements or atomically rolls back any regression.
+
+**Effect** Project or app write (`expected_revision` and `request_id` required).
+
+`{project_id:text<=64, expected_revision:integer 1..inf, request_id:text<=128, prompt?:text<=1000, style?:..., genre?:..., root?:text<=4, scale?:..., bpm?:integer 20..320, meter?:text<=16, bars?:integer 4..128, seed?:integer 0..4294967295, engine?:auto|midi_composer|synth_kit, max_iterations?:integer 0..4, target_score?:number 50..100, critic_mode?:auto|deterministic, sample_rate?:44100|48000, bit_depth?:16|24, reference_wav_path?:text<=260, reference_audio_ref_id?:text<=120, skip_compose?:boolean}`
 
 
 ### audio_read

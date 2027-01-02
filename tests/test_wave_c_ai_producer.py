@@ -382,6 +382,6 @@ def test_manifest_limit_and_host():
     assert schema["properties"]["expected_revision"] == {"type": "integer", "minimum": 1}
     assert schema["properties"]["request_id"] == {"type": "string", "maxLength": 128}
     assert not {"request_id", "expected_revision"}.intersection(schema.get("required", []))
-    assert json.loads(MANIFEST.read_text(encoding="utf-8"))["version"] == "1.8.0"
+    assert json.loads(MANIFEST.read_text(encoding="utf-8"))["version"] == "2.0.0"
     if load_manifest_file:
-        assert load_manifest_file(MANIFEST, expected_app_id="rocko-daw").version == "1.8.0"
+        assert load_manifest_file(MANIFEST, expected_app_id="rocko-daw").version == "2.0.0"

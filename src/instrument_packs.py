@@ -24,6 +24,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import urllib.error
 import urllib.parse
 import urllib.request
 import zipfile
@@ -257,23 +258,58 @@ def _open(url, timeout):
     return urllib.request.build_opener(_Redirect()).open(_https(url), timeout=timeout)
 
 
+def _open_range(url, timeout, start_byte):
+    req = urllib.request.Request(_https(url), headers={"Range": f"bytes={start_byte}-"})
+    return urllib.request.build_opener(_Redirect()).open(req, timeout=timeout)
+
+
 def _metadata(url, timeout):
     with _open(url, timeout) as stream:
         return json.loads(stream.read(4 << 20))
 
 
 def _download_file(url, dest, *, max_bytes, timeout_seconds, sha256=None):
-    digest = hashlib.sha256()
-    with _open(url, timeout_seconds) as stream, dest.open("xb") as out:
-        while chunk := stream.read(1024 * 1024):
-            if out.tell() + len(chunk) > max_bytes:
-                raise PackError("pack.too_large", "Download exceeds pack budget")
-            digest.update(chunk)
-            out.write(chunk)
+    # Support HTTP Range resume on transient remote disconnects (e.g. multi-GB HF shards)
+    # while preserving exact 2-arg _open(url, timeout), byte-budget, HTTPS-only redirect, and SHA-256 enforcement.
+    last_exc = None
+    for attempt in range(5):
+        pos = dest.stat().st_size if dest.is_file() else 0
+        if pos > max_bytes:
+            raise PackError("pack.too_large", "Download exceeds pack budget")
+        try:
+            opener = _open_range(url, timeout_seconds, pos) if pos > 0 else _open(url, timeout_seconds)
+            with opener as stream:
+                status = getattr(stream, "status", 200)
+                if pos > 0 and status != 206:
+                    pos = 0
+                mode = "ab" if (pos > 0 and status == 206) else ("wb" if dest.exists() else "xb")
+                with dest.open(mode) as out:
+                    while chunk := stream.read(1024 * 1024):
+                        if out.tell() + len(chunk) > max_bytes:
+                            raise PackError("pack.too_large", "Download exceeds pack budget")
+                        out.write(chunk)
+            last_exc = None
+            break
+        except PackError:
+            raise
+        except urllib.error.HTTPError as exc:
+            if exc.code == 416 and dest.is_file() and dest.stat().st_size > 0:
+                last_exc = None
+                break
+            last_exc = exc
+            if attempt >= 4 or (400 <= exc.code < 500 and exc.code != 429):
+                raise
+        except OSError as exc:
+            last_exc = exc
+            if attempt >= 4:
+                raise
+    if last_exc is not None:
+        raise last_exc
     # Validate the persisted bytes too, including data-only archives for
     # which upstream supplies no digest. Executables require a publisher pin.
-    expected = sha256 or digest.hexdigest()
-    if not dest.stat().st_size or digest.hexdigest() != expected or _sha(dest) != expected:
+    actual = _sha(dest) if dest.is_file() else ""
+    expected = sha256 or actual
+    if not dest.is_file() or not dest.stat().st_size or actual != expected:
         raise PackError("pack.checksum", "SHA-256 verification failed")
     return expected
 

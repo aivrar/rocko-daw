@@ -25,6 +25,7 @@ import arrangement_render as arr_render  # noqa: E402
 import audio_meter as am  # noqa: E402
 import automation as auto_mod  # noqa: E402
 import backends  # noqa: E402
+import critic  # noqa: E402
 import elastic  # noqa: E402
 import instruments  # noqa: E402
 import master  # noqa: E402
@@ -33,6 +34,7 @@ import midi_tools  # noqa: E402
 import midi_render as mr  # noqa: E402
 import music_theory as mt  # noqa: E402
 import fx  # noqa: E402
+import revise  # noqa: E402
 import sample_prep as sp  # noqa: E402
 import sfx  # noqa: E402
 
@@ -46,6 +48,7 @@ WRITES = frozenset({
     "sfx_generate", "fx_chain_set", "track_action", "midi_transform",
     "backend_install", "backend_remove", "overtone_enhance", "ace_flash_render", "groova_render",
     "sample_prep", "stem_split", "audio_import_chunk", "automation_set", "arrangement_apply", "arrangement_render",
+    "auto_produce",
 })
 
 
@@ -1772,6 +1775,20 @@ def master_action(con: sqlite3.Connection, a: dict, folder: Path) -> dict:
         raise DawError(exc.code, str(exc), **exc.extra) from None
 
 
+def ai_critic(con: sqlite3.Connection, a: dict, folder: Path, *, ro: bool = False) -> dict:
+    try:
+        return critic.critic_action(folder, con, None, {**a, "read_only": ro})
+    except backends.BackendError as exc:
+        raise DawError(exc.code, str(exc), **exc.extra) from None
+
+
+def auto_produce(con: sqlite3.Connection, a: dict, folder: Path) -> dict:
+    try:
+        return revise.auto_produce(folder, con, None, a)
+    except backends.BackendError as exc:
+        raise DawError(exc.code, str(exc), **exc.extra) from None
+
+
 def _encode_preview_ogg_opus(path: Path, folder: Path, *, deadline=None) -> bytes | None:
     """Transcode a WAV deterministically to compact 48 kbps stereo Ogg Opus in RAM (~25x smaller)."""
     ffmpeg_bin = shutil.which("ffmpeg")
@@ -2070,6 +2087,7 @@ def invoke(tool: str, arguments: dict, context: dict) -> dict:
                  or (tool == "audio_elastic" and a.get("action") != "detect_transients")
                  or (tool == "instrument_action" and a.get("action") != "catalog")
                  or (tool == "master_action" and a.get("action") != "get_chain")
+                 or (tool == "ai_critic" and a.get("action") == "qualify")
                  or (tool == "producer_session" and a.get("action") in ("commit", "generate_takes", "promote_take", "revise")))
         if write and ro:
             raise DawError("daw.read_only", "this call is read-only")
@@ -2086,12 +2104,15 @@ def invoke(tool: str, arguments: dict, context: dict) -> dict:
                          or (tool == "audio_elastic" and a.get("action") == "detect_transients")
                          or (tool == "instrument_action" and a.get("action") == "catalog")
                          or (tool == "master_action" and a.get("action") == "get_chain")
+                         or (tool == "ai_critic" and a.get("action") != "qualify")
                          or (tool == "producer_session" and a.get("action") == "audition"))
         try:
             if tool in ("pack_list", "pack_set", "pack_update_plan"):
                 res = _packs(tool, a, context, con)
             elif tool == "backend_status":
                 res = backend_status(a, folder)
+            elif tool == "ai_critic":
+                res = ai_critic(con, a, folder, ro=ro)
             elif tool in ("producer_session", "media_analyze"):
                 import producer
                 try:
@@ -2100,7 +2121,7 @@ def invoke(tool: str, arguments: dict, context: dict) -> dict:
                     raise DawError(exc.code, str(exc)) from None
             elif tool in ("track_action", "midi_render", "sfx_generate", "backend_install", "backend_remove",
                           "overtone_enhance", "ace_flash_render", "groova_render", "audio_elastic",
-                          "instrument_action", "master_action",
+                          "instrument_action", "master_action", "auto_produce",
                           "sample_prep", "stem_split", "audio_import_chunk", "arrangement_render", "audio_read"):
                 res = globals()[tool](con, a, folder)
             elif tool == "ace_flash_plan":
