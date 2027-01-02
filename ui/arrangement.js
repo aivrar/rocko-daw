@@ -1,3 +1,4 @@
+import { fadeCurveValue } from './worklet_dsp.js';
 // Pro Tools-Class Virtualized Multi-Track Edit Timeline (Canvas2D).
 // Features:
 // - 5 Stacked Rulers (Bars|Beats + Loop Brace, Min:Secs, Tempo, Chords, Markers)
@@ -166,6 +167,17 @@ export class ArrangementTimeline {
     this.onLoopChange = callbacks.onLoopChange || null;
     this.onAddMarker = callbacks.onAddMarker || null;
     this.onScrollVertical = callbacks.onScrollVertical || null;
+    this.onCompTakeRange = callbacks.onCompTakeRange;
+    this.onStretchClip = callbacks.onStretchClip;
+    this.onEditTempoMeter = callbacks.onEditTempoMeter;
+    this.onGroupEdit = callbacks.onGroupEdit;
+    this.onSpotClip = callbacks.onSpotClip;
+    this.onLaneLayout = callbacks.onLaneLayout;
+    this.expandedTakes = new Set();
+    this.expandedAutomation = new Set();
+    this.selectedClipIds = new Set();
+    this.warpView = false;
+    this.followPlayhead = false;
     this.getPeaks = callbacks.getPeaks || null;
 
     this.tracks = [];
@@ -174,6 +186,8 @@ export class ArrangementTimeline {
     this.audioRefs = new Map();
     this.automation = [];
     this.markers = [];
+    this.tempoMap = [];
+    this.meterMap = [];
     this.trackViews = new Map(); // trackId -> 'waveform' | paramName
 
     this.selectedTrackId = null;
@@ -220,6 +234,94 @@ export class ArrangementTimeline {
 
     this._bindInput();
     this._bindMinimap();
+  }
+
+  get selectedClipId() { return this._selectedClipId ?? null; }
+  set selectedClipId(id) {
+    if (id === this._selectedClipId && id != null) return;
+    this._selectedClipId = id ?? null;
+    this.selectedClipIds.clear();
+    if (id != null) this.selectedClipIds.add(id);
+  }
+
+  selectClip(clip, toggle = false) {
+    if (!toggle) this.selectedClipId = clip?.id ?? null;
+    else if (clip) {
+      if (this.selectedClipIds.has(clip.id)) this.selectedClipIds.delete(clip.id);
+      else this.selectedClipIds.add(clip.id);
+      this._selectedClipId = [...this.selectedClipIds].at(-1) ?? null;
+    }
+    this.onSelectClip?.(this.clips.find(c => c.id === this.selectedClipId) || null);
+    this.invalidateStatic();
+  }
+
+  editSelectedClips(action, value) {
+    const selected = this.clips.filter(clip => this.selectedClipIds.has(clip.id));
+    if (!selected.length) return false;
+    this.onGroupEdit?.(action, selected, value);
+    return true;
+  }
+
+  nudge(direction) {
+    return this.editSelectedClips('move', direction * (this.editMode === 'slip' ? 1 : this.gridTicks));
+  }
+
+  setFollowPlayhead(enabled) { this.followPlayhead = Boolean(enabled); }
+  setWarpView(enabled) { this.warpView = Boolean(enabled); this.invalidateStatic(); }
+  setLaneHeight(height) {
+    this.laneHeight = Math.max(64, Math.min(160, Number(height) || LANE_HEIGHT));
+    this._layoutLanes();
+  }
+  toggleTakeLanes(trackId) {
+    if (this.expandedTakes.has(trackId)) this.expandedTakes.delete(trackId);
+    else this.expandedTakes.add(trackId);
+    this._layoutLanes();
+  }
+  toggleAutomationLanes(trackId) {
+    if (this.expandedAutomation.has(trackId)) this.expandedAutomation.delete(trackId);
+    else this.expandedAutomation.add(trackId);
+    this._layoutLanes();
+  }
+  _layoutLanes() {
+    let top = this.rulerHeight;
+    this._trackRows = this.tracks.map(track => {
+      const row = { top, bottom: top + this.laneHeight, sub: [], track };
+      top = row.bottom;
+      if (this.expandedTakes.has(track.id)) {
+        for (const clip of this.clips.filter(c => c.track_id === track.id && c.take_group_id)) {
+          row.sub.push({ kind: 'take', clip, top, height: 42 });
+          top += 42;
+        }
+      }
+      if (this.expandedAutomation.has(track.id)) {
+        for (const lane of this.automation.filter(a => a.track_id === track.id && a.enabled !== false)) {
+          row.sub.push({ kind: 'automation', lane, top, height: 54 });
+          top += 54;
+        }
+      }
+      row.bottom = top;
+      return row;
+    });
+    this._rowsBottom = top;
+    this._syncSpacer();
+    this.onLaneLayout?.(this._trackRows);
+    this.invalidateStatic();
+  }
+  _laneTop(index) { return this._trackRows?.[index]?.top ?? this.rulerHeight + index * this.laneHeight; }
+  _laneAt(y) {
+    if (!this._trackRows) return Math.floor((y - this.rulerHeight) / this.laneHeight);
+    return this._trackRows.findIndex(row => y >= row.top && y < row.bottom);
+  }
+  _visibleLanes(scrollTop, height) {
+    const first = this._laneAt(scrollTop + this.rulerHeight);
+    const last = this._laneAt(scrollTop + height);
+    return [Math.max(0, first), last < 0 ? this.tracks.length - 1 : Math.min(this.tracks.length - 1, last)];
+  }
+
+  compTakeRange(clip, startTick, endTick) {
+    const start = Math.max(clip.start_tick || 0, Math.min(startTick, endTick));
+    const end = Math.min((clip.start_tick || 0) + clip.length_ticks, Math.max(startTick, endTick));
+    if (end > start) this.onCompTakeRange?.(clip, start, end, { crossfade: 'equal_power' });
   }
 
   get cursorTick() { return this.editTick; }
@@ -284,7 +386,7 @@ export class ArrangementTimeline {
   _logicalHeight() {
     return Math.max(
       this.viewportH,
-      this.rulerHeight + Math.max(1, this.tracks.length) * this.laneHeight + 40,
+      (this._rowsBottom ?? this.rulerHeight + Math.max(1, this.tracks.length) * this.laneHeight) + 40,
     );
   }
 
@@ -318,6 +420,8 @@ export class ArrangementTimeline {
     this.selection = null;
     this.loopRegion = null;
     this.selectedClipId = null;
+    this.expandedTakes.clear();
+    this.expandedAutomation.clear();
     this._drag = null;
     this._lastClick = { time: 0, clipId: null };
     if (this.scrollEl) {
@@ -326,7 +430,7 @@ export class ArrangementTimeline {
     }
   }
 
-  setState({ tracks, clips, notes, audioRefs, automation, markers, trackViews, selectedTrackId, selectedClipId, bpm, totalBars, loopRegion }) {
+  setState({ tracks, clips, notes, audioRefs, automation, markers, trackViews, selectedTrackId, selectedClipId, bpm, totalBars, loopRegion, tempoMap, meterMap }) {
     const oldBars = this.totalBars;
     const oldBpm = this.bpm;
     const oldRows = this.tracks.length;
@@ -345,9 +449,12 @@ export class ArrangementTimeline {
     if (trackViews !== undefined) this.trackViews = trackViews;
     if (selectedTrackId !== undefined) this.selectedTrackId = selectedTrackId || null;
     if (selectedClipId !== undefined) this.selectedClipId = selectedClipId || null;
+    if (clipsChanged) for (const id of this.selectedClipIds) if (!this.clips.some(c => c.id === id)) this.selectedClipIds.delete(id);
     if (bpm !== undefined) this.bpm = Math.max(20, Number(bpm) || 128);
     if (totalBars !== undefined) this.totalBars = Math.max(4, Number(totalBars) || 16);
     if (loopRegion !== undefined) this.loopRegion = loopRegion;
+    if (tempoMap !== undefined) this.tempoMap = tempoMap || [];
+    if (meterMap !== undefined) this.meterMap = meterMap || [];
     if (tracksChanged) this._laneIdxByTrack = new Map(this.tracks.map((tr, i) => [tr.id, i]));
     if (clipsChanged) {
       this._clipIndex.clear();
@@ -375,6 +482,7 @@ export class ArrangementTimeline {
       this._chords = sorted.filter(m => m.kind === 'chord');
       this._sections = sorted.filter(m => m.kind !== 'chord');
     }
+    if (tracksChanged || clipsChanged || automation !== undefined) this._layoutLanes();
     if (oldBars !== this.totalBars || oldRows !== this.tracks.length) this._syncSpacer();
     this.requestDraw({
       staticLayer: true,
@@ -404,7 +512,7 @@ export class ArrangementTimeline {
   }
 
   setEditMode(mode) {
-    this.editMode = mode === 'slip' ? 'slip' : 'grid';
+    this.editMode = ['slip', 'shuffle', 'spot'].includes(mode) ? mode : 'grid';
     this.requestDraw();
   }
 
@@ -492,6 +600,10 @@ export class ArrangementTimeline {
     if (this.isPlaying) {
       this.transportTick = step * 120;
       if (!this.isScrubbing) this.editTick = Math.round(this.transportTick);
+      if (this.followPlayhead && !this.isScrubbing) {
+        const x = this._tickToLogicalX(this.transportTick) - this._scrollLeft;
+        if (x > this.viewportW * 0.85 || x < this.gutterWidth) this.scrollToTick(this.transportTick);
+      }
     }
     if (!this.isScrubbing) this.requestDraw();
   }
@@ -518,11 +630,13 @@ export class ArrangementTimeline {
   }
 
   _hitTestClip(logicalX, logicalY) {
-    const laneIdx = Math.floor((logicalY - this.rulerHeight) / this.laneHeight);
+    const laneIdx = this._laneAt(logicalY);
     if (laneIdx < 0 || laneIdx >= this.tracks.length) return null;
     const track = this.tracks[laneIdx];
-    const laneTop = this.rulerHeight + laneIdx * this.laneHeight;
+    const laneTop = this._laneTop(laneIdx);
     const relY = logicalY - laneTop;
+    const sub = this._trackRows?.[laneIdx]?.sub.find(row => logicalY >= row.top && logicalY < row.top + row.height);
+    if (sub) return { clip: sub.clip || null, track, laneIdx, laneTop: sub.top, relY: logicalY - sub.top, sub };
     const tick = this._logicalXToTick(logicalX);
     const hits = this._clipsInRange(track.id, tick, tick);
     for (let i = hits.length - 1; i >= 0; i -= 1) {
@@ -683,6 +797,10 @@ export class ArrangementTimeline {
             return;
           }
         }
+        if (vy >= 40 && vy < 54 && !e.shiftKey && this.onEditTempoMeter) {
+          this.onEditTempoMeter(snapped);
+          return;
+        }
         // Shift+drag sets Loop Brace
         if (e.shiftKey && !grabbedPlayhead) {
           this._drag = { kind: 'loop', anchorTick: snapped, curTick: snapped, previous: this.loopRegion };
@@ -700,6 +818,47 @@ export class ArrangementTimeline {
       const hit = this._hitTestClip(logicalX, logicalY);
       if (!hit) return;
       const { clip, track, laneIdx, laneTop } = hit;
+      if (hit.sub?.kind === 'take') {
+        const tick = Math.floor(this._logicalXToTick(logicalX) / TICKS_PER_BAR) * TICKS_PER_BAR;
+        this._drag = { kind: 'comp', clip, anchorTick: tick, curTick: tick };
+        capture();
+        return;
+      }
+      if (hit.sub?.kind === 'automation') {
+        const param = hit.sub.lane.param;
+        const value = normToValue(param, 1 - Math.max(0, Math.min(1, (hit.relY - 14) / 32)));
+        this.onEditAutomation?.({ trackId: track.id, param, tick: this._snapTick(this._logicalXToTick(logicalX)), value, remove: e.shiftKey });
+        return;
+      }
+      if (clip && e.shiftKey) {
+        this.selectClip(clip, true);
+        return;
+      }
+      if (!clip && e.shiftKey) {
+        this._drag = { kind: 'marquee', anchorTick: this._logicalXToTick(logicalX), anchorLane: laneIdx, previous: new Set(this.selectedClipIds) };
+        capture();
+        return;
+      }
+      if (clip && this.warpView) {
+        const markers = clip.warp?.markers || [];
+        const markerIndex = markers.findIndex(marker => Math.abs(this._tickToLogicalX((clip.start_tick || 0) + (marker.target_tick ?? marker.tick ?? (marker.dst_s || 0) * this.bpm * 8)) - logicalX) < 6);
+        if (markerIndex >= 0) {
+          this._drag = { kind: 'warp', clip, markerIndex, markers: markers.map(m => ({ ...m })) };
+          capture();
+          return;
+        }
+      }
+      if (clip?.audio_ref_id && hit.relY >= 30) {
+        for (const field of ['fade_in', 'fade_out']) {
+          const length = clip[field + '_ticks'] || 0;
+          const mid = field === 'fade_in' ? hit.cx + length / TICKS_PER_BAR * this.barWidth / 2 : hit.cx + hit.cw - length / TICKS_PER_BAR * this.barWidth / 2;
+          if (length > 40 && Math.abs(logicalX - mid) < 6 && Math.abs(hit.relY - (18 + (this.laneHeight - 24) * (0.5 - (clip[field + '_curve'] || 0) * 0.25))) < 9) {
+            this._drag = { kind: 'fade_curve', clip, field, anchorY: logicalY, curve: clip[field + '_curve'] || 0, original: clip[field + '_curve'] || 0 };
+            capture();
+            return;
+          }
+        }
+      }
       if (this.selectedClipId !== (clip?.id ?? null)) this.invalidateStatic();
 
       if (e.altKey && !e.shiftKey) {
@@ -727,7 +886,7 @@ export class ArrangementTimeline {
       if (!clip) {
         this.selectedClipId = null;
         this.onSelectClip?.(null);
-      } else if (clip.id !== this.selectedClipId) {
+      } else if (!this.selectedClipIds.has(clip.id)) {
         this.selectedClipId = clip.id;
         this.onSelectClip?.(clip);
       }
@@ -764,6 +923,7 @@ export class ArrangementTimeline {
 
       let action = this.activeTool;
       if (action === 'smart') action = this._resolveSmartSubtool(hit);
+      if (e.altKey && clip?.audio_ref_id && Math.min(hit.relX, hit.cw - hit.relX) <= 8) action = hit.relX < hit.cw / 2 ? 'trim_left' : 'trim_right';
       if (action === 'trim' && clip) {
         action = hit.relX < hit.cw * 0.5 ? 'trim_left' : 'trim_right';
       }
@@ -780,6 +940,7 @@ export class ArrangementTimeline {
       }
 
       if (action === 'grabber' && clip) {
+        if (this.editMode === 'spot' && this.onSpotClip) { this.onSpotClip(clip); return; }
         this._drag = {
           kind: 'move',
           clip,
@@ -796,6 +957,7 @@ export class ArrangementTimeline {
       if ((action === 'trim_left' || action === 'trim_right') && clip) {
         this._drag = {
           kind: action,
+          stretch: e.altKey && Boolean(clip.audio_ref_id),
           clip,
           origStart: Number(clip.start_tick) || 0,
           origLen: Number(clip.length_ticks) || TICKS_PER_BAR,
@@ -890,6 +1052,7 @@ export class ArrangementTimeline {
     this._endCapture(d);
     if (scrub) this.onScrubTick?.(this.visualTick);
     if (d.kind === 'loop') this.loopRegion = d.previous;
+    if (d.kind === 'marquee') { this.selectedClipIds = d.previous; this.invalidateStatic(); }
     if (d.kind === 'select') {
       this.cursorTick = d.previousTick;
       this.setSelection(d.previous);
@@ -923,13 +1086,26 @@ export class ArrangementTimeline {
         this.selection = null;
         this.onSelectionChange?.(null);
       }
+    } else if (d.kind === 'comp') {
+      const end = d.curTick === d.anchorTick ? d.anchorTick + TICKS_PER_BAR : d.curTick;
+      this.compTakeRange(d.clip, d.anchorTick, end);
+    } else if (d.kind === 'marquee') {
+      this._selectedClipId = [...this.selectedClipIds].at(-1) ?? null;
+      this.onSelectClip?.(this.clips.find(c => c.id === this.selectedClipId) || null);
+      this.invalidateStatic();
+    } else if (d.kind === 'warp') {
+      this.onMutateClip?.(d.clip, { warp: { ...d.clip.warp, markers: d.markers } });
+    } else if (d.kind === 'fade_curve') {
+      this.onMutateClip?.(d.clip, { [d.field + '_curve']: d.curve });
     } else if (d.kind === 'move') {
       if (d.previewStart !== d.origStart || d.previewTrackId !== d.origTrackId) {
-        this.onMutateClip?.(d.clip, { start_tick: d.previewStart, track_id: d.previewTrackId });
+        if ((this.selectedClipIds.size > 1 || this.editMode === 'shuffle') && this.onGroupEdit) this.editSelectedClips('move', { delta: d.previewStart - d.origStart, trackId: d.previewTrackId, originTrackId: d.origTrackId, shuffle: this.editMode === 'shuffle' });
+        else this.onMutateClip?.(d.clip, { start_tick: d.previewStart, track_id: d.previewTrackId });
       }
     } else if (d.kind === 'trim_left' || d.kind === 'trim_right') {
       if (d.previewStart !== d.origStart || d.previewLen !== d.origLen || d.previewOffset !== d.origOffset) {
-        this.onMutateClip?.(d.clip, {
+        const mutate = d.stretch && this.onStretchClip ? this.onStretchClip : this.onMutateClip;
+        mutate?.(d.clip, {
           start_tick: d.previewStart,
           length_ticks: d.previewLen,
           offset_ticks: d.previewOffset,
@@ -941,7 +1117,8 @@ export class ArrangementTimeline {
       this.onMutateClip?.(d.clip, { fade_out_ticks: d.previewFo });
     } else if (d.kind === 'clip_gain') {
       if (Math.abs(d.previewGain - d.origGain) > 0.05) {
-        this.onMutateClip?.(d.clip, { gain_db: Math.round(d.previewGain * 10) / 10 });
+        if (this.selectedClipIds.size > 1 && this.onGroupEdit) this.editSelectedClips('gain', d.previewGain - d.origGain);
+        else this.onMutateClip?.(d.clip, { gain_db: Math.round(d.previewGain * 10) / 10 });
       }
     }
   }
@@ -1019,6 +1196,30 @@ export class ArrangementTimeline {
       return;
     }
     const rawTick = this._logicalXToTick(logicalX);
+    if (d.kind === 'comp') { d.curTick = Math.round(rawTick / TICKS_PER_BAR) * TICKS_PER_BAR; return; }
+    if (d.kind === 'fade_curve') { d.curve = Math.max(-1, Math.min(1, d.original + (d.anchorY - logicalY) / (this.laneHeight * 0.25))); return; }
+    if (d.kind === 'warp') {
+      const marker = d.markers[d.markerIndex];
+      const field = Object.hasOwn(marker, 'dst_s') ? 'dst_s' : Object.hasOwn(marker, 'target_tick') ? 'target_tick' : 'tick';
+      const factor = field === 'dst_s' ? this.bpm * 8 : 1;
+      const next = Math.max(0, Math.min(d.clip.length_ticks, this._snapTick(rawTick) - (d.clip.start_tick || 0))) / factor;
+      const before = d.markers[d.markerIndex - 1]?.[field] ?? -1;
+      const after = d.markers[d.markerIndex + 1]?.[field] ?? Infinity;
+      marker[field] = Math.max(before + 1 / factor, Math.min(after - 1 / factor, next));
+      return;
+    }
+    if (d.kind === 'marquee') {
+      d.curTick = rawTick;
+      d.curLane = Math.max(0, Math.min(this.tracks.length - 1, this._laneAt(logicalY)));
+      const lo = Math.min(d.anchorLane, d.curLane);
+      const hi = Math.max(d.anchorLane, d.curLane);
+      this.selectedClipIds = new Set(d.previous);
+      for (let i = lo; i <= hi; i++) {
+        for (const { clip } of this._clipsInRange(this.tracks[i].id, Math.min(rawTick, d.anchorTick), Math.max(rawTick, d.anchorTick))) this.selectedClipIds.add(clip.id);
+      }
+      this.invalidateStatic();
+      return;
+    }
     if (d.kind === 'loop') {
       d.curTick = this._snapTick(rawTick, true);
       const s = Math.min(d.anchorTick, d.curTick);
@@ -1028,7 +1229,7 @@ export class ArrangementTimeline {
     }
     if (d.kind === 'select') {
       d.curTick = this._snapTick(rawTick);
-      d.curLane = Math.max(0, Math.min(this.tracks.length - 1, Math.floor((logicalY - this.rulerHeight) / this.laneHeight)));
+      d.curLane = Math.max(0, Math.min(this.tracks.length - 1, this._laneAt(logicalY)));
       const s = Math.min(d.anchorTick, d.curTick);
       const e = Math.max(d.anchorTick, d.curTick);
       const lo = Math.min(d.anchorLane, d.curLane);
@@ -1044,8 +1245,13 @@ export class ArrangementTimeline {
     if (d.kind === 'move') {
       const delta = rawTick - d.anchorTick;
       d.previewStart = this._snapTick(Math.max(0, d.origStart + delta));
-      const li = Math.floor((logicalY - this.rulerHeight) / this.laneHeight);
+      const li = this._laneAt(logicalY);
       if (li >= 0 && li < this.tracks.length) d.previewTrackId = this.tracks[li].id;
+      if (this.editMode === 'shuffle') {
+        const ends = this.clips.filter(c => c.id !== d.clip.id && c.track_id === d.previewTrackId && !this.selectedClipIds.has(c.id))
+          .flatMap(c => [c.start_tick || 0, (c.start_tick || 0) + c.length_ticks]);
+        d.previewStart = ends.reduce((best, tick) => Math.abs(tick - d.previewStart) < Math.abs(best - d.previewStart) ? tick : best, 0);
+      }
       return;
     }
     if (d.kind === 'trim_right') {
@@ -1187,8 +1393,7 @@ export class ArrangementTimeline {
     ctx.fillRect(0, 0, cssW, cssH);
 
     // 2. Track Lanes background + subtle alternating rows + grid lines
-    const firstVisLane = Math.max(0, Math.floor(scrollTop / this.laneHeight));
-    const lastVisLane = Math.min(this.tracks.length - 1, Math.ceil((scrollTop + cssH - this.rulerHeight) / this.laneHeight) - 1);
+    const [firstVisLane, lastVisLane] = this._visibleLanes(scrollTop, cssH);
 
     ctx.save();
     ctx.beginPath();
@@ -1197,10 +1402,35 @@ export class ArrangementTimeline {
 
     for (let i = firstVisLane; i <= lastVisLane; i += 1) {
       const tr = this.tracks[i];
-      const vy = this.rulerHeight + i * this.laneHeight - scrollTop;
+      const vy = this._laneTop(i) - scrollTop;
       const isSel = tr.id === this.selectedTrackId;
       ctx.fillStyle = isSel ? '#141a28' : (i % 2 === 0 ? '#10141e' : '#0d111a');
       ctx.fillRect(gx, vy, cssW - gx, this.laneHeight);
+      for (const sub of this._trackRows?.[i]?.sub || []) {
+        const y = sub.top - scrollTop;
+        ctx.fillStyle = '#172131';
+        ctx.fillRect(gx, y, cssW - gx, sub.height - 1);
+        ctx.fillStyle = '#9ab3cc';
+        ctx.font = '10px sans-serif';
+        if (sub.kind === 'take') {
+          const x = this._tickToLogicalX(sub.clip.start_tick || 0) - scrollLeft;
+          const w = sub.clip.length_ticks / TICKS_PER_BAR * this.barWidth;
+          ctx.fillStyle = 'rgba(56,189,248,0.26)';
+          ctx.fillRect(x, y + 3, w, sub.height - 6);
+          ctx.fillStyle = '#bce9ff';
+          ctx.fillText(sub.clip.name || 'Take', Math.max(gx, x) + 5, y + 13);
+          const peaks = this._getClipWaveformPeaks(sub.clip);
+          if (peaks?.length && w > 12) {
+            ctx.fillStyle = '#6aa9c8';
+            const left = Math.max(gx, Math.floor(x));
+            const right = Math.min(cssW, Math.ceil(x + w));
+            for (let px = left; px < right; px += 2) {
+              const peak = Math.abs(peaks[Math.min(peaks.length - 1, Math.max(0, Math.floor((px - x) / w * peaks.length)))]) || 0;
+              ctx.fillRect(px, y + 27 - peak * 11, 1, Math.max(1, peak * 22));
+            }
+          }
+        } else ctx.fillText(sub.lane.param, gx + 5, y + 12);
+      }
       // Center 0-line for audio waveform clarity
       ctx.fillStyle = 'rgba(255,255,255,0.035)';
       ctx.fillRect(gx, Math.round(vy + 15 + (this.laneHeight - 17) * 0.5), cssW - gx, 1);
@@ -1244,7 +1474,7 @@ export class ArrangementTimeline {
       const cl = end - cs;
       const tr = this.tracks[laneIdx];
       const color = tr.color || '#38bdf8';
-      const vy = this.rulerHeight + laneIdx * this.laneHeight - scrollTop;
+      const vy = this._laneTop(laneIdx) - scrollTop;
       const rx = gx + (cs / TICKS_PER_BAR) * this.barWidth - scrollLeft;
       const rw = Math.max(this.barWidth < 4 ? 2 : 6, (cl / TICKS_PER_BAR) * this.barWidth);
       const cx0 = Math.max(gx, rx);
@@ -1261,7 +1491,7 @@ export class ArrangementTimeline {
         if (!audioLanes.has(laneIdx)) audioLanes.set(laneIdx, []);
         audioLanes.get(laneIdx).push({ start: rx, end: this._tickToLogicalX(cs + cl) - scrollLeft, bodyY, bodyH });
       }
-      const isSelected = clip.id === this.selectedClipId;
+      const isSelected = this.selectedClipIds.has(clip.id);
       const isMuted = Boolean(clip.muted || tr.mute);
 
       // Region body fill (richer saturation in overview zoom so staggered blocks read clearly!)
@@ -1372,8 +1602,13 @@ export class ArrangementTimeline {
           ctx.lineWidth = 1.2;
           ctx.beginPath();
           ctx.moveTo(rx, bodyY + bodyH);
-          ctx.lineTo(rx + fiW, bodyY);
+          const curve = clip.fade_in_curve || 0;
+          for (let i = 1; i <= 16; i++) {
+            const t = i / 16;
+            ctx.lineTo(rx + fiW * t, bodyY + bodyH * (1 - fadeCurveValue(t, curve)));
+          }
           ctx.stroke();
+          if (fiW >= 12) ctx.fillRect(rx + fiW / 2 - 3, bodyY + bodyH * (0.5 - curve * 0.25) - 3, 6, 6);
         }
         if (foTicks > 40) {
           const foW = Math.min(rw * 0.5, (foTicks / cl) * rw);
@@ -1389,10 +1624,23 @@ export class ArrangementTimeline {
           ctx.lineWidth = 1.2;
           ctx.beginPath();
           ctx.moveTo(rightX - foW, bodyY);
-          ctx.lineTo(rightX, bodyY + bodyH);
+          const curve = clip.fade_out_curve || 0;
+          for (let i = 1; i <= 16; i++) {
+            const t = i / 16;
+            ctx.lineTo(rightX - foW + foW * t, bodyY + bodyH * (1 - fadeCurveValue(1 - t, curve)));
+          }
           ctx.stroke();
+          if (foW >= 12) ctx.fillRect(rightX - foW / 2 - 3, bodyY + bodyH * (0.5 - curve * 0.25) - 3, 6, 6);
         }
 
+        if (this.warpView) {
+          ctx.fillStyle = '#fbbf24';
+          for (const marker of clip.warp?.markers || []) {
+            const x = rx + (marker.target_tick ?? marker.tick ?? (marker.dst_s || 0) * this.bpm * 8) / TICKS_PER_BAR * this.barWidth;
+            ctx.fillRect(x - 1, bodyY, 2, bodyH);
+            ctx.fillRect(x - 4, bodyY, 8, 7);
+          }
+        }
         // Clip Gain pill in bottom-left (just like Pro Tools' "+0 dB" region gain badge!)
         if (cwVis > 46 && rx >= gx - 8) {
           const gDb = Number(clip.gain_db) || 0;
@@ -1469,11 +1717,12 @@ export class ArrangementTimeline {
       const viewMode = this._activeLaneParam(lane.track_id);
       // Show curve when track lane is explicitly set to this param, OR when Pencil tool is active on selected track
       const showBold = viewMode === lane.param || (this.activeTool === 'pencil' && lane.param === this.activeParam && lane.track_id === this.selectedTrackId);
-      if (!showBold) continue;
+      const sub = this._trackRows?.[laneIdx]?.sub.find(row => row.lane === lane);
+      if (!showBold && !sub) continue;
 
-      const vy = this.rulerHeight + laneIdx * this.laneHeight - scrollTop;
+      const vy = (sub?.top ?? this._laneTop(laneIdx)) - scrollTop;
       const innerTop = vy + 15;
-      const innerH = this.laneHeight - 22;
+      const innerH = (sub?.height ?? this.laneHeight) - 22;
       const pts = lane.points;
 
       // Subtle darkened veil so automation curve pops cleanly over waveform
@@ -1575,6 +1824,17 @@ export class ArrangementTimeline {
     ctx.fillStyle = '#94a3b8';
     const totalDurStr = formatRulerTime(this.totalBars * barSec);
     ctx.fillText(`Manual Tempo: ♩${this.bpm} BPM  ·  Length: ${totalDurStr} (${this.totalBars} bars)`, gx + 8, 50);
+    if (this.tempoMap.length || this.meterMap.length) {
+      ctx.fillStyle = '#f7c36a';
+      for (const point of this.tempoMap) {
+        const x = this._tickToLogicalX(point.tick) - scrollLeft;
+        if (x > gx + 260 && x < cssW) ctx.fillText(point.bpm + ' BPM', x, 50);
+      }
+      for (const point of this.meterMap) {
+        const x = this._tickToLogicalX(point.tick) - scrollLeft;
+        if (x > gx + 260 && x < cssW) ctx.fillText(point.numerator + '/' + point.denominator, x, 43);
+      }
+    }
 
     // Chords & Markers flags with collision culling so labels NEVER pile up!
     this._markerHits.length = 0;
@@ -1645,7 +1905,7 @@ export class ArrangementTimeline {
       ctx.fillText('MARKERS', 8, 84);
       for (let i = firstVisLane; i <= lastVisLane; i += 1) {
         const tr = this.tracks[i];
-        const vy = this.rulerHeight + i * this.laneHeight - scrollTop;
+        const vy = this._laneTop(i) - scrollTop;
         ctx.fillStyle = tr.id === this.selectedTrackId ? '#1b2436' : '#121724';
         ctx.fillRect(0, vy, gx - 1, this.laneHeight - 1);
         ctx.fillStyle = tr.color || '#38bdf8';
@@ -1662,11 +1922,33 @@ export class ArrangementTimeline {
 
   _drawDragGhost(ctx, scrollLeft, scrollTop) {
     const d = this._drag;
-    if (!d?.clip) return;
+    if (!d) return;
+    if (d.kind === 'marquee' && d.curTick != null) {
+      const x = this._tickToLogicalX(Math.min(d.anchorTick, d.curTick)) - scrollLeft;
+      const y = this._laneTop(Math.min(d.anchorLane, d.curLane)) - scrollTop;
+      const w = Math.abs(d.curTick - d.anchorTick) / TICKS_PER_BAR * this.barWidth;
+      const h = this._laneTop(Math.max(d.anchorLane, d.curLane)) - scrollTop + this.laneHeight - y;
+      ctx.fillStyle = 'rgba(56,189,248,0.12)';
+      ctx.strokeStyle = '#7dd3fc';
+      ctx.fillRect(x, y, w, h);
+      ctx.strokeRect(x, y, w, h);
+      return;
+    }
+    if (!d.clip) return;
+    if (d.kind === 'comp') {
+      const sub = this._trackRows?.flatMap(row => row.sub).find(row => row.clip?.id === d.clip.id);
+      if (sub) {
+        const x = this._tickToLogicalX(Math.min(d.anchorTick, d.curTick)) - scrollLeft;
+        const width = Math.max(2, Math.abs(d.curTick - d.anchorTick) / TICKS_PER_BAR * this.barWidth);
+        ctx.fillStyle = 'rgba(251,191,36,0.35)';
+        ctx.fillRect(x, sub.top - scrollTop, width, sub.height);
+      }
+      return;
+    }
     const lane = this._laneIdxByTrack.get(d.previewTrackId ?? d.clip.track_id);
     if (lane == null) return;
     const x = this._tickToLogicalX(d.previewStart ?? d.clip.start_tick ?? 0) - scrollLeft;
-    const y = this.rulerHeight + lane * this.laneHeight - scrollTop + 3;
+    const y = this._laneTop(lane) - scrollTop + 3;
     const ticks = d.previewLen ?? d.clip.length_ticks ?? TICKS_PER_BAR;
     const w = Math.max(2, ticks * this.barWidth / TICKS_PER_BAR);
     const h = this.laneHeight - 6;
@@ -1675,6 +1957,20 @@ export class ArrangementTimeline {
     ctx.fillStyle = 'rgba(56,189,248,0.24)';
     ctx.fillRect(x, y, w, h);
     ctx.strokeRect(x, y, w, h);
+    if (d.kind === 'move' && this.selectedClipIds.size > 1) {
+      const delta = d.previewStart - d.origStart;
+      for (const clip of this.clips) {
+        if (clip.id === d.clip.id || !this.selectedClipIds.has(clip.id)) continue;
+        const targetId = clip.track_id === d.origTrackId ? d.previewTrackId : clip.track_id;
+        const laneIndex = this._laneIdxByTrack.get(targetId);
+        if (laneIndex == null) continue;
+        const start = this._tickToLogicalX(Math.max(0, (clip.start_tick || 0) + delta)) - scrollLeft;
+        const top = this._laneTop(laneIndex) - scrollTop + 3;
+        const width = clip.length_ticks / TICKS_PER_BAR * this.barWidth;
+        ctx.fillRect(start, top, width, h);
+        ctx.strokeRect(start, top, width, h);
+      }
+    }
     if (d.kind === 'fade_in' || d.kind === 'fade_out') {
       ctx.beginPath();
       ctx.moveTo(x, y + h);
@@ -1698,8 +1994,7 @@ export class ArrangementTimeline {
     const gx = this.gutterWidth;
     const scrollLeft = this._scrollLeft;
     const scrollTop = this._scrollTop;
-    const firstVisLane = Math.floor(scrollTop / this.laneHeight);
-    const lastVisLane = Math.min(this.tracks.length - 1, Math.ceil((scrollTop + cssH - this.rulerHeight) / this.laneHeight) - 1);
+    const [firstVisLane, lastVisLane] = this._visibleLanes(scrollTop, cssH);
     ctx.save();
     ctx.beginPath();
     ctx.rect(gx, this.rulerHeight, cssW - gx, cssH - this.rulerHeight);
@@ -1713,7 +2008,7 @@ export class ArrangementTimeline {
         for (let i = firstVisLane; i <= lastVisLane; i += 1) {
           const tr = this.tracks[i];
           if (this.selection.trackIds?.size && !this.selection.trackIds.has(tr.id)) continue;
-          const vy = this.rulerHeight + i * this.laneHeight - scrollTop;
+          const vy = this._laneTop(i) - scrollTop;
           ctx.fillStyle = 'rgba(244, 63, 94, 0.28)';
           ctx.fillRect(sx0, vy + 2, sx1 - sx0, this.laneHeight - 4);
           ctx.strokeStyle = 'rgba(244, 63, 94, 0.85)';

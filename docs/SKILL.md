@@ -42,7 +42,7 @@ Brief settings include style, prompt, bpm, root, scale, bars and max_foreground_
 - **Rich dark harmonic + low-drone workflow**: combine native Berlin kick, sidechained sub rumble, hats/perc, and evolving 4-bar `dark_drone` / `acid_ostinato` / `phrygian_stab` with strictly scale-locked multi-bar FluidSynth GM MIDI tracks (e.g. Bowed Cello `42`, Warm Pad `89`, Sweep Pad `95`, Atmosphere `99`, Echoes `102`, Saw Lead `81`), keeping foreground melodies in call-and-response (`<= 1` foreground melody at a time in minimal mode) and `lowpass` `Q <= 1.6`.
 - **Large render analysis**: `media_analyze` accepts validated `data/renders/*.wav` files up to 4 GiB via bounded 60-second prefix decoding.
 
-## Complete tool reference (35 tools)
+## Complete tool reference (37 tools)
 
 Required fields are listed without a question mark. Optional fields have a question mark. Use actual JSON keys without question marks, strings for enum choices, and arrays for list fields. Bounds are inclusive.
 
@@ -184,11 +184,11 @@ Generate a deterministic 44.1 kHz mono PCM arcade sound from a preset and seed. 
 
 ### fx_chain_set
 
-Replace a track's ordered rack at expected_revision. Up to six effects; use an empty chain to clear. Effects support enabled, typed parameters, and defaults. Track sends and sidechain source are set by track_action or project_edit.
+Replace a track's or Master Bus (`t-master`) ordered rack at expected_revision. Up to 12 effects (10 legacy + 14 pro C99 DSP inserts: `eq_pro`, `comp_pro`, `multiband_comp`, `limiter_tp`, `reverb_pro`, `delay_pro`, `saturator_os`, `transient_shaper`, `ms_imager`, `mod_fx`, `deesser`, `amp_cab`, `bitcrusher_pro`, `vst3_plugin`). Use an empty chain to clear. For pro inserts pass `params: {params_json: "..."}` or top-level `chain_json`. Track sends and sidechain source are set by track_action or project_edit.
 
 **Effect** Project or app write.
 
-`{project_id:text<=64, track_id:text<=120, expected_revision:integer 1..inf, chain:[{type:eq3|compressor|lowpass|highpass|saturator|delay|reverb|chorus|bitcrusher|limiter, enabled?:boolean, params?:{low_gain?:number -18..18, low_freq?:number 30..500, mid_gain?:number -18..18, mid_freq?:number 200..6000, mid_q?:number 0.3..8, high_gain?:number -18..18, high_freq?:number 2000..16000, drive?:number 1..16, tone?:number 800..18000, ceiling?:number -12..0, decay?:number 0.1..4, wet?:number 0..1, delay_time?:number 0.01..1, feedback?:number 0..0.85, rate?:number 0.1..8, depth?:number 0..0.01, bits?:integer 2..16, frequency?:number 20..20000, q?:number 0..24, threshold?:number -100..0, ratio?:number 1..20, attack?:number 0..1, release?:number 0..1}}]<=6}`
+`{project_id:text<=64, track_id:text<=120, expected_revision:integer 1..inf, chain?:[{type:eq3|compressor|lowpass|highpass|saturator|delay|reverb|chorus|bitcrusher|limiter|eq_pro|comp_pro|multiband_comp|limiter_tp|reverb_pro|delay_pro|saturator_os|transient_shaper|ms_imager|mod_fx|deesser|amp_cab|bitcrusher_pro|vst3_plugin, enabled?:boolean, params?:{..., params_json?:text<=4000}}]<=12, chain_json?:text<=16384}`
 
 
 ### backend_status
@@ -346,11 +346,29 @@ Render current arrangement/mix including routes, MIDI, loops, FX and automation 
 
 ### audio_elastic
 
-Rubber Band R3 elastic audio warping (`markers`), tempo-independent pitch shifting (`r3_finer`, `r3_percussive`, `r3_formant`), time stretching, transient detection (`detect_transients` is read-only), beat slicing into a sampler track (`slice_to_sampler`), and downbeat trimming (`align_downbeat`). Writes require `expected_revision` and `request_id`.
+Rubber Band R3 elastic audio warping (`markers`), tempo-independent pitch shifting (`r3_finer`, `r3_percussive`, `r3_formant`), time stretching, transient detection (`detect_transients` is read-only), beat slicing into a sampler track (`slice_to_sampler`), downbeat trimming (`align_downbeat`), and polyphonic audio-to-MIDI transcription (`audio_to_midi` via Basic Pitch ONNX with stdlib YIN fallback). Writes require `expected_revision` and `request_id`.
 
 **Effect** Action-dependent.
 
-`{project_id:text<=64, expected_revision?:integer 1..inf, request_id?:text<=128, action:warp|pitch_shift|time_stretch|detect_transients|slice_to_sampler|align_downbeat, clip_id?:text<=120, audio_ref_id?:text<=120, relative_path?:text<=260, place_on_track_id?:text<=120, track_id?:text<=120, name?:text<=80, mode?:r3_finer|r3_percussive|r3_formant|varispeed, time_ratio?:number 0.25..4, pitch_semitones?:number -24..24, fine_cents?:number -100..100, formant_preserve?:boolean, markers?:[{src_s:number, dst_s:number}]<=256, target_sr?:44100|48000, sample_rate?:44100|48000, sensitivity?:number 0..1, min_gap_s?:number 0.01..2, downbeat_s?:number 0..3600, start_tick?:integer 0..48000000, target_tick?:integer 0..48000000}`
+`{project_id:text<=64, expected_revision?:integer 1..inf, request_id?:text<=128, action:warp|pitch_shift|time_stretch|detect_transients|slice_to_sampler|align_downbeat|audio_to_midi, clip_id?:text<=120, audio_ref_id?:text<=120, relative_path?:text<=260, place_on_track_id?:text<=120, track_id?:text<=120, target_track_id?:text<=120, name?:text<=80, mode?:r3_finer|r3_percussive|r3_formant|varispeed, time_ratio?:number 0.25..4, pitch_semitones?:number -24..24, fine_cents?:number -100..100, formant_preserve?:boolean, markers?:[{src_s:number, dst_s:number}]<=256, target_sr?:44100|48000, sample_rate?:44100|48000, sensitivity?:number 0..1, min_gap_s?:number 0.01..2, downbeat_s?:number 0..3600, start_tick?:integer 0..48000000, target_tick?:integer 0..48000000, min_note_s?:number 0.02..10, include_pitch_bend?:boolean}`
+
+
+### instrument_action
+
+Inspect the modular optional pack catalog (`catalog` is read-only; filter by `category`, `commercial_only`, `installed_only`), install or remove individual off-`C:` optional packs (`install_pack` / `remove_pack`, requiring `accept_license=true` and honoring `commercial_safe` tags), assign studio instrument engines (`native_va` with 18 PolyBLEP presets, `fluidsynth`, `sfz`, `surge_xt`, `vst3`, `sampler`) to a track (`assign`), configure multi-velocity/round-robin/choke sampler pads (`set_pad`), or render a cached 24-bit instrument print (`render_track`).
+
+**Effect** Action-dependent (`catalog` is read-only; `assign` and `set_pad` require `expected_revision` and `request_id`).
+
+`{action:catalog|install_pack|remove_pack|assign|set_pad|render_track, project_id?:text<=64, expected_revision?:integer 1..inf, request_id?:text<=128, track_id?:text<=120, engine?:native_va|fluidsynth|sfz|surge_xt|vst3|sampler, patch_id?:text<=240, preset?:text<=120, params_json?:text<=16384, pad_json?:text<=16384, note?:integer 0..127, audio_ref_id?:text<=120, name?:text<=80, gain_db?:number -48..24, pan?:number -1..1, pitch_semitones?:number -24..24, choke_group?:integer 0..16, play_mode?:one_shot|gate, pack_id?:text<=64, accept_license?:boolean, allow_non_commercial?:boolean, timeout_seconds?:integer 10..86400, category?:text<=48, commercial_only?:boolean, installed_only?:boolean, offset?:integer 0..inf, sample_rate?:44100|48000}`
+
+
+### master_action
+
+Read (`get_chain`, read-only) or replace (`set_chain`) the dedicated Master Bus (`t-master`) insert rack, or apply a curated genre mastering chain (`auto_master` with `club_techno`, `streaming_balanced`, `jazz_acoustic`, `rock_metal`, `orchestral_wide`, `hiphop_trap` and `ceiling_dbtp`). Stems, freezes, and bounces are always taken pre-master.
+
+**Effect** Action-dependent (`get_chain` is read-only; writes require `expected_revision` and `request_id`).
+
+`{project_id:text<=64, action:get_chain|set_chain|auto_master, expected_revision?:integer 1..inf, request_id?:text<=128, profile?:club_techno|streaming_balanced|jazz_acoustic|rock_metal|orchestral_wide|hiphop_trap, ceiling_dbtp?:number -24..0, chain?:[{type:..., enabled?:boolean, params?:{params_json?:text<=4000}}]<=12, chain_json?:text<=16384}`
 
 
 ### audio_read

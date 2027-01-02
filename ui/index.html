@@ -25,6 +25,8 @@
 
         <div class="pt-mode-grid" role="group" aria-label="Edit mode">
           <button id="btn-mode-grid" class="pt-mode-btn active" type="button" title="Snap edits to Grid (G)">GRID</button>
+          <button id="btn-mode-shuffle" class="pt-mode-btn" type="button">SHUFFLE</button>
+          <button id="btn-mode-spot" class="pt-mode-btn" type="button">SPOT</button>
           <button id="btn-mode-slip" class="pt-mode-btn" type="button" title="Free un-snapped Slip mode (G)">SLIP</button>
         </div>
 
@@ -146,6 +148,25 @@
       </div>
     </header>
 
+    <div class="wave2-toolbar" role="group" aria-label="Control room and recording">
+      <label>Display <select id="scope-mode" aria-label="Scope mode"><option value="scope">Scope</option><option value="spectrum">Spectrum</option><option value="vectorscope">Vectorscope</option></select></label>
+      <output id="broadcast-lufs">M &mdash; / S &mdash; / I &mdash; LUFS</output>
+      <output id="broadcast-tp">&mdash; dBTP</output>
+      <label>Correlation <meter id="broadcast-correlation" min="-1" max="1" low="-0.25" high="0.25" optimum="1" value="0"></meter><output id="correlation-value">0.00</output></label>
+      <button id="control-mono" class="mini-btn" type="button" aria-pressed="false">MONO</button>
+      <button id="control-side" class="mini-btn" type="button" aria-pressed="false">SIDE</button>
+      <button id="control-dim" class="mini-btn" type="button" aria-pressed="false">DIM &minus;20 dB</button>
+      <label class="mini-btn">Reference WAV <input id="reference-file" type="file" accept=".wav,audio/wav"></label>
+      <button id="reference-ab" class="mini-btn" type="button" disabled>A / B</button>
+      <label>Audio input <select id="audio-input-device"><option value="">Default audio input</option></select></label>
+      <label>Count-in <select id="rec-count-in"><option value="0">0 bars</option><option value="1">1 bar</option><option value="2">2 bars</option></select></label>
+      <label><input id="rec-punch" type="checkbox">Punch loop</label>
+      <button id="midi-connect" class="mini-btn" type="button">MIDI input</button>
+      <select id="midi-device" aria-label="MIDI input device" disabled></select>
+      <span id="midi-status" role="status"></span>
+      <button id="shortcut-open" class="mini-btn" type="button" aria-label="Keyboard shortcuts">?</button>
+    </div>
+
     <!-- Studio Project, Edit History & Engines Sub-Toolbar -->
     <div class="sub-toolbar">
       <div class="sub-toolbar-group">
@@ -158,6 +179,7 @@
         <button id="btn-redo" class="tool-btn" type="button" title="Redo (Ctrl+Y)" disabled>Redo</button>
         <button id="btn-split-now" class="tool-btn" type="button" title="Split selected clip at playhead (S)">Split</button>
         <button id="btn-dup-clip" class="tool-btn" type="button" title="Duplicate selected clip (Ctrl+D)">Dup</button>
+        <button id="btn-clip-mute" class="tool-btn" type="button">Mute</button>
         <button id="btn-del-clip" class="tool-btn" type="button" title="Delete selected clip (Del)">Del</button>
         <span class="tool-sep" aria-hidden="true"></span>
         <button id="btn-import-audio" class="tool-btn studio-tools-btn" type="button" title="Import local WAV/MP3/OGG/FLAC audio onto selected track">Import Audio</button>
@@ -174,7 +196,7 @@
           <span>AI Engines</span>
         </button>
         <button id="btn-ai" class="tool-btn" type="button">AI Brief</button>
-        <button id="btn-packs" class="tool-btn" type="button">Packs</button>
+        <button id="btn-packs" class="tool-btn" type="button">Packs &amp; Libraries</button>
         <span class="tool-sep" aria-hidden="true"></span>
         <button id="btn-export" class="tool-btn" type="button">MIDI</button>
         <button id="btn-render" class="tool-btn" type="button">Export Mix</button>
@@ -268,6 +290,11 @@
                 <option value="delay_wet">Auto: Dub Delay</option>
                 <option value="reverb_wet">Auto: Reverb Wet</option>
               </select>
+              <button id="btn-follow-playhead" class="mini-btn" type="button" aria-pressed="false">Follow</button>
+              <button id="btn-warp-view" class="mini-btn" type="button" aria-pressed="false">Warp</button>
+              <label>Height <input id="lane-height" type="range" min="64" max="160" value="92" aria-label="Track lane height"></label>
+              <button id="btn-nudge-left" class="mini-btn" type="button" aria-label="Nudge left">&lt;</button>
+              <button id="btn-nudge-right" class="mini-btn" type="button" aria-label="Nudge right">&gt;</button>
               <button id="btn-zoom-fit" class="mini-btn" type="button" title="Fit entire song overview into view">All</button>
               <button id="btn-zoom-30m" class="mini-btn" type="button" title="Zoom to 30-minute Act view">30m</button>
               <button id="btn-zoom-5m" class="mini-btn" type="button" title="Zoom to 5-minute movement view">5m</button>
@@ -308,7 +335,15 @@
 
         <!-- Dock Panel 1: Pro Tools Mix Console -->
         <div id="dock-panel-mix" class="pt-dock-panel" hidden>
-          <div id="mix-console-strips" class="pt-mix-board"></div>
+          <div class="wave2-mixer">
+            <div id="mix-console-strips" class="pt-mix-board"></div>
+            <section class="pt-mix-strip master-channel" aria-label="Master channel">
+              <strong>Master</strong>
+              <output id="master-strip-meter">&mdash; LUFS / &mdash; dBTP</output>
+              <button id="master-rack" class="mini-btn" type="button">Master FX &middot; 12 slots</button>
+              <input id="master-strip-gain" class="hw-slider" type="range" min="0" max="115" value="88" aria-label="Master channel gain">
+            </section>
+          </div>
         </div>
 
         <!-- Dock Panel 2: Tactile MIDI Piano Roll + Velocity Lane -->
@@ -335,6 +370,13 @@
               <option value="phrygian">Phrygian</option><option value="lydian">Lydian</option><option value="mixolydian">Mixolydian</option>
               <option value="harmonic_minor">Harmonic Minor</option><option value="pentatonic_minor">Minor Pentatonic</option><option value="pentatonic_major">Major Pentatonic</option>
             </select>
+            <label><input id="roll-fold-scale" type="checkbox">Fold scale</label>
+            <label><input id="roll-lock-scale" type="checkbox">Scale lock</label>
+            <label>Expression <select id="roll-expression" class="pt-view-select">
+              <option value="velocity">Velocity</option><option value="cc1">Mod CC1</option><option value="cc11">Expr CC11</option>
+              <option value="cc64">Sustain CC64</option><option value="pitch_bend">Pitch Bend</option><option value="probability">Probability</option>
+            </select></label>
+            <select id="roll-expression-tool" aria-label="Expression tool"><option value="draw">Draw</option><option value="ramp">Ramp</option></select>
             <button class="mini-btn" id="btn-scale-snap" type="button" title="Snap the active clip to scale">Scale Snap</button>
             <button class="mini-btn" id="btn-oct-down" type="button" title="Transpose clip down an octave">Oct −1</button>
             <button class="mini-btn" id="btn-oct-up" type="button" title="Transpose clip up an octave">Oct +1</button>
@@ -387,7 +429,7 @@
             </div>
             <div class="pt-fx-slots-card">
               <div class="engine-panel-hdr">
-                <strong>Active Track Inserts (A–F)</strong>
+                <strong>Active Track Inserts (A–L)</strong>
                 <button id="btn-open-fx-inline" class="mini-btn active" type="button">Edit Parameters</button>
               </div>
               <div id="fx-strip-slots" class="fx-slots-grid"></div>
@@ -714,7 +756,7 @@
 
     <aside id="drawer-fx" class="drawer" aria-labelledby="fx-title" hidden>
       <div class="row row-between">
-        <strong id="fx-title">Track Inserts A–F · FX Rack</strong>
+        <strong id="fx-title">Track Inserts A–L · FX Rack</strong>
         <button id="close-fx" class="mini-btn" type="button">Close</button>
       </div>
       <div id="fx-track" class="pill"></div>
@@ -880,10 +922,16 @@
 
     <aside id="drawer-packs" class="drawer" hidden>
       <div class="row row-between">
-        <strong>Optional DAW Sub-Packs</strong>
+        <strong>Packs &amp; Libraries</strong>
         <button id="close-packs" class="mini-btn" type="button">Close</button>
       </div>
-      <div class="notice">Optional companion apps keep core Rocko DAW MIT-clean and lightweight. Toggle or view side-by-side update plans below.</div>
+      <div class="row pack-filters" role="group" aria-label="Library filters">
+        <button id="packs-all" class="mini-btn active" type="button">All</button>
+        <button id="packs-installed" class="mini-btn" type="button">Installed</button>
+        <button id="packs-commercial" class="mini-btn" type="button">Commercial-Safe</button>
+        <button id="packs-research" class="mini-btn" type="button">Personal / Research</button>
+      </div>
+      <p id="packs-status" role="status"></p>
       <div id="packs-list"></div>
     </aside>
 
@@ -916,6 +964,43 @@
       <pre id="ai-brief-out" class="panel mono" hidden></pre>
     </aside>
   </div>
+  <dialog id="shortcut-sheet" class="wave2-dialog">
+    <h2>Keyboard shortcuts</h2>
+    <dl><dt>Space / Home</dt><dd>Play or stop / return to start</dd><dt>1&ndash;6</dt><dd>Timeline edit tools</dd>
+      <dt>G</dt><dd>Grid / Slip</dd><dt>F</dt><dd>Follow playhead</dd><dt>&lt; / &gt;</dt><dd>Nudge clips</dd>
+      <dt>Shift + click / drag</dt><dd>Toggle clip / marquee clips</dd><dt>Alt + edge drag</dt><dd>Stretch audio</dd>
+      <dt>Delete</dt><dd>Delete selection</dd><dt>Ctrl / Cmd + Z, Y</dt><dd>Undo / redo</dd>
+      <dt>?</dt><dd>Open this sheet</dd><dt>Escape</dt><dd>Close or cancel</dd></dl>
+    <button id="shortcut-close" class="btn" type="button">Close</button>
+  </dialog>
+  <dialog id="spot-dialog" class="wave2-dialog">
+    <form id="spot-form">
+      <h2>Spot clip</h2>
+      <label>Start (ticks) <input id="spot-tick" type="number" min="0" required></label>
+      <button class="btn" type="submit">Move</button><button id="spot-cancel" class="btn" type="button">Cancel</button>
+    </form>
+  </dialog>
+  <dialog id="instrument-dialog" class="wave2-dialog">
+    <form id="instrument-form">
+      <h2>Instrument</h2>
+      <label>Engine <select id="instrument-engine">
+        <option value="native_va">Native VA</option><option value="fluidsynth">FluidSynth</option><option value="sfz">SFZ</option>
+        <option value="surge_xt">Surge XT</option><option value="vst3">VST3</option><option value="sampler">Sampler</option>
+      </select></label>
+      <label>Patch <select id="instrument-patch"></select></label>
+      <output id="instrument-status" role="status"></output>
+      <button class="btn" id="instrument-apply" type="submit">Assign</button><button id="instrument-cancel" class="btn" type="button">Cancel</button>
+    </form>
+  </dialog>
+  <dialog id="tempo-meter-dialog" class="wave2-dialog">
+    <form id="tempo-meter-form">
+      <h2>Tempo &amp; meter</h2>
+      <label>BPM <input id="tempo-edit-bpm" type="number" min="20" max="320" required></label>
+      <label>Beats <input id="meter-numerator" type="number" min="1" max="32" value="4" required></label>
+      <label>Unit <select id="meter-denominator"><option>2</option><option selected>4</option><option>8</option><option>16</option></select></label>
+      <button class="btn" type="submit">Apply</button><button id="tempo-meter-cancel" class="btn" type="button">Cancel</button>
+    </form>
+  </dialog>
   <script type="module" src="app.js"></script>
 </body>
 </html>

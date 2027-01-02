@@ -9,8 +9,8 @@ import {
   formatRulerTime,
   formatDurationCompact,
 } from './arrangement.js';
-import { FX_LABELS, defaultParamsFor } from './fx_rack.js';
-import { wireLabs } from './labs.js';
+import { FX_LABELS, EFFECTS, defaultParamsFor } from './fx_rack.js';
+import { wireLabs, createPacksManager } from './labs.js';
 import { ProPianoRoll, STEP_TICKS } from './piano_roll.js';
 import {
   canvasSize,
@@ -42,6 +42,14 @@ let notes = [];
 let audioRefs = [];
 let automation = [];
 let markers = [];
+let packsManager = null;
+let audioRecording = null;
+let meterEditTick = 0;
+let spotClip = null;
+let instrumentTarget = null;
+let midiAccess = null;
+let midiInput = null;
+let hardwareExpression = [];
 let selectedTrackId = null;
 let selectedClipId = null;
 let transportTotalSteps = 64;
@@ -93,7 +101,10 @@ const trackMeterEls = new Map(); // trackId -> { vertCanvas, mixCanvas }
 const masterMeterState = new LedMeterState();
 
 const $ = (id) => document.getElementById(id);
-const scopeViz = new MasterScopeVisualizer($('master-scope'), $('scope-mode-tag'));
+const scopeViz = new MasterScopeVisualizer($('master-scope'), $('scope-mode-tag'), {
+  lufs: $('broadcast-lufs'), truePeak: $('broadcast-tp'), correlation: $('broadcast-correlation'),
+  correlationText: $('correlation-value'), masterStrip: $('master-strip-meter'),
+});
 
 function isCurrent(pid) {
   const selection = $('project-select')?.value;
@@ -458,6 +469,7 @@ function rebuildMidiStepIndex() {
       audioRefId,
       pitch: n.pitch,
       velocity: n.velocity || 90,
+      probability: n.probability ?? 1,
       gain: tr.gain ?? 0.8,
     };
     const period = clip.loop_enabled && cLen > 0 ? Number(clip.loop_length_ticks) || implicitPeriods.get(clip.id) : 0;
@@ -537,6 +549,8 @@ function updateClipInspectorBar() {
   }
   const loopBtn = $('btn-clip-loop');
   const revBtn = $('btn-clip-rev');
+  const muteBtn = $('btn-clip-mute');
+  if (muteBtn) { muteBtn.disabled = !clip; muteBtn.classList.toggle('active', Boolean(clip?.muted)); }
   if (clip) {
     const isAudio = Boolean(clip.audio_ref_id);
     const bars = ((clip.length_ticks || 0) / TICKS_PER_BAR).toFixed(2);
@@ -602,7 +616,7 @@ function syncMarkerJumpSelect() {
 
 function syncArrangementView() {
   arrangement.setState({
-    tracks,
+    tracks: tracks.filter(track => track.id !== 't-master'),
     clips,
     notes,
     audioRefs,
@@ -612,6 +626,8 @@ function syncArrangementView() {
     selectedTrackId,
     selectedClipId,
     bpm: currentProject?.bpm || 128,
+    tempoMap: currentProject?.tempo_map,
+    meterMap: currentProject?.meter_map,
     totalBars: Math.max(4, Math.ceil(transportTotalSteps / 16)),
     loopRegion,
   });
@@ -845,6 +861,8 @@ async function readProjectSnapshot(pid, load) {
     stopTransport();
     engine.setLoopRegion(0, 0);
     engine.setTrackRacks([]);
+    engine.resetBroadcastMeter();
+    engine.releaseHardwareMidi();
     audioGeneration++;
     engine.clearAudioBuffers();
   }
@@ -857,7 +875,7 @@ async function readProjectSnapshot(pid, load) {
     ?? (namedScale === 'min' ? 'minor' : namedScale === 'maj' ? 'major' : namedScale)
     ?? (metaR.name === SHOWCASE_NAME ? 'minor' : 'major');
   const keyChanged = switchedProject || currentProject.projectRoot !== projectRoot || currentProject.projectScale !== projectScale;
-  currentProject = { id: pid, name: metaR.name, bpm: metaR.bpm, revision: metaR.revision, projectRoot, projectScale };
+  currentProject = { id: pid, name: metaR.name, bpm: metaR.bpm, revision: metaR.revision, projectRoot, projectScale, tempo_map: meta.tempo_map || [], meter_map: meta.meter_map || [] };
   for (const collection of [armedTrackIds, monitorTrackIds, trackViews, trackMeterStates, padAssignments]) {
     for (const id of collection.keys()) if (!trR.some(tr => tr.id === id)) collection.delete(id);
   }
@@ -881,7 +899,7 @@ async function readProjectSnapshot(pid, load) {
   else pianoRoll.setScale($('roll-root').value, $('roll-scale').value);
 
   if (!selectedTrackId || !tracks.some((t) => t.id === selectedTrackId)) {
-    selectedTrackId = tracks[0]?.id || null;
+    selectedTrackId = tracks.find(track => track.id !== 't-master')?.id || null;
   }
   if (selectedClipId && !clips.some((c) => c.id === selectedClipId)) {
     selectedClipId = null;
@@ -959,6 +977,14 @@ function ensureClipForTrack(trackId, clipId) {
 // ============================================================================
 // Pro Tools Track Headers (92px exact height, 1:1 locked to Timeline Canvas!)
 // ============================================================================
+const LEGACY_FX_TYPES = new Set(['eq3', 'compressor', 'lowpass', 'highpass', 'saturator', 'delay', 'reverb', 'chorus', 'bitcrusher', 'limiter']);
+function serializeFxChainForApi(chain) {
+  return (chain || []).map(fx => ({
+    ...fx,
+    params: LEGACY_FX_TYPES.has(fx.type) ? { ...fx.params } : { params_json: JSON.stringify(fx.params || {}) },
+  }));
+}
+
 function editRack(trackId, edit) {
   return enqueueEdit(async pid => {
     const track = tracks.find(t => t.id === trackId);
@@ -969,7 +995,7 @@ function editRack(trackId, edit) {
       if (chain.length > 12) throw new Error('Track already has twelve inserts.');
       const commit = captureUndo();
       await invokeTool('fx_chain_set', {
-        project_id: pid, track_id: trackId, expected_revision: currentProject.revision, chain,
+        project_id: pid, track_id: trackId, expected_revision: currentProject.revision, chain: serializeFxChainForApi(chain),
       });
       if (!isCurrent(pid)) return;
       commit();
@@ -1183,7 +1209,7 @@ function wireTrackTools() {
 function renderTracks() {
   syncTrackTools();
   if (dockOpen && dockTab === 'pads') renderPads();
-  if (selectedClipId && !clips.some(c => c.id === selectedClipId && c.track_id === selectedTrackId)) {
+  if (selectedClipId && !clips.some(c => c.id === selectedClipId)) {
     selectedClipId = null;
     updateClipInspectorBar();
   }
@@ -1195,7 +1221,7 @@ function renderTracks() {
   trackMeterEls.clear();
   metersChanged = true;
 
-  tracks.forEach((tr, index) => {
+  tracks.filter(track => track.id !== 't-master').forEach((tr, index) => {
     const color = tr.color || TRACK_PALETTE[index % TRACK_PALETTE.length];
     const row = document.createElement('div');
     row.dataset.trackId = tr.id;
@@ -1312,6 +1338,23 @@ function renderTracks() {
       arrangement.invalidateStatic();
     });
     viewRow.appendChild(viewSel);
+    const addLaneToggle = (label, expanded, handler) => {
+      const button = document.createElement('button');
+      button.type = 'button';
+      button.className = 'mini-btn';
+      button.textContent = label;
+      button.setAttribute('aria-expanded', String(Boolean(expanded)));
+      button.addEventListener('click', event => {
+        event.stopPropagation();
+        handler();
+        renderTracks();
+      });
+      viewRow.append(button);
+    };
+    if (clips.some(clip => clip.track_id === tr.id && clip.take_group_id)) {
+      addLaneToggle('Takes ▾', arrangement.expandedTakes?.has(tr.id), () => arrangement.toggleTakeLanes(tr.id));
+    }
+    addLaneToggle('Auto ▾', arrangement.expandedAutomation?.has(tr.id), () => arrangement.toggleAutomationLanes(tr.id));
     core.append(titleRow, rism, viewRow);
 
     // Col 3: Live Vertical Stereo Meter
@@ -1410,6 +1453,18 @@ function renderTracks() {
     });
     panWrap.append(panHdr, panSlider);
 
+    if (canRecordMidi(tr)) {
+      const instrument = document.createElement('button');
+      instrument.type = 'button';
+      instrument.className = 'mini-btn instrument-picker';
+      instrument.textContent = tr.instrument?.patch_id || tr.instrument?.engine || 'Instrument';
+      instrument.title = 'Choose instrument and patch';
+      instrument.addEventListener('click', event => {
+        event.stopPropagation();
+        openInstrumentPicker(tr);
+      });
+      ioCol.append(instrument);
+    }
     ioCol.append(volWrap, panWrap);
     row.append(stripe, core, meterCol, insertsCol, ioCol);
     list.appendChild(row);
@@ -1518,7 +1573,7 @@ function renderMixConsole() {
   const scrollLeft = board.scrollLeft;
   board.replaceChildren();
 
-  tracks.forEach((tr, idx) => {
+  tracks.filter(track => track.id !== 't-master').forEach((tr, idx) => {
     const strip = document.createElement('div');
     strip.dataset.trackId = tr.id;
     strip.className = 'pt-mix-strip' + (tr.id === selectedTrackId ? ' selected' : '');
@@ -2024,6 +2079,7 @@ function duplicateSelectedClip() {
 }
 
 function deleteSelectedClip() {
+  if (arrangement.selectedClipIds?.size > 1 || arrangement.editMode === 'shuffle') return arrangement.editSelectedClips('delete');
   if (!selectedClipId) return showBanner('Select a clip to delete.');
   return runClipAction('delete', { clip_id: selectedClipId });
 }
@@ -2131,39 +2187,120 @@ async function importLocalAudioFile(file) {
     const decoded = await ctx.decodeAudioData(rawBuf.slice(0));
     if (!isCurrent(targetPid)) return;
     const wavBytes = encodeStereoWavPcm24(decoded);
-    const uploadId = `up-${Date.now().toString(36)}`;
-    const CHUNK = 21000; // safe base64 chunk size (< 30 KB JSON)
-    let off = 0;
-    let rev = currentProject.revision;
-    let res = null;
-    while (off < wavBytes.length) {
-      const end = Math.min(wavBytes.length, off + CHUNK);
-      const done = end >= wavBytes.length;
-      const pct = Math.round((end / wavBytes.length) * 100);
-      showBanner(`Uploading "${file.name}" (${pct}%)…`);
-      const payload = {
-        project_id: targetPid,
-        expected_revision: rev,
-        request_id: reqId('aup'),
-        upload_id: uploadId,
-        name: file.name.replace(/\.[^.]+$/, '').slice(0, 64),
-        offset: off,
-        base64: bytesToBase64(wavBytes.subarray(off, end)),
-        done,
-        start_tick: startTick,
-      };
-      if (targetTrackId) payload.track_id = targetTrackId;
-      res = await api('audio_import_chunk', payload);
-      if (!isCurrent(targetPid)) return;
-      if (res.next_offset !== end) throw new Error('Unexpected audio upload offset.');
-      off = res.next_offset;
-      if (Number.isFinite(res.revision)) rev = res.revision;
-    }
-    if (!await reloadProject(targetPid)) return;
-    showBanner(`Imported "${file.name}" (${res?.duration_s || '?'}s) onto timeline!`);
+    await uploadCapturedWav(wavBytes, file.name, targetPid, targetTrackId, startTick);
   } catch (err) {
     showBanner(`Audio import failed: ${err.message}`, true);
   }
+}
+
+async function uploadCapturedWav(wavBytes, name, targetPid, targetTrackId, startTick) {
+  if (!isCurrent(targetPid)) return;
+  const uploadId = `up-${Date.now().toString(36)}`;
+  const CHUNK = 21000; // safe base64 chunk size (< 30 KB JSON)
+  let off = 0;
+  let rev = currentProject.revision;
+  let res = null;
+  while (off < wavBytes.length) {
+    const end = Math.min(wavBytes.length, off + CHUNK);
+    const done = end >= wavBytes.length;
+    const pct = Math.round((end / wavBytes.length) * 100);
+    showBanner(`Uploading "${name}" (${pct}%)…`);
+    const payload = {
+      project_id: targetPid,
+      expected_revision: rev,
+      request_id: reqId('aup'),
+      upload_id: uploadId,
+      name: name.replace(/\.[^.]+$/, '').slice(0, 64),
+      offset: off,
+      base64: bytesToBase64(wavBytes.subarray(off, end)),
+      done,
+      start_tick: startTick,
+    };
+    if (targetTrackId) payload.track_id = targetTrackId;
+    res = await api('audio_import_chunk', payload);
+    if (!isCurrent(targetPid)) return;
+    if (res.next_offset !== end) throw new Error('Unexpected audio upload offset.');
+    off = res.next_offset;
+    if (Number.isFinite(res.revision)) rev = res.revision;
+  }
+  if (!await reloadProject(targetPid)) return;
+  showBanner(`Imported "${name}" (${res?.duration_s || '?'}s) onto timeline!`);
+}
+
+async function beginAudioRecording(track) {
+  const pid = currentProject.id;
+  if (!navigator.mediaDevices?.getUserMedia) return showBanner('Microphone access is unavailable in this host.', true);
+  const punch = $('rec-punch').checked && loopRegion;
+  const startTick = punch ? punch.startTick : Math.round(arrangement.cursorTick || 0);
+  const capture = { pid, trackId: track.id, startTick, stream: null, timer: null, maxSeconds: punch ? (punch.endTick - punch.startTick) / (engine.bpm * 8) : Infinity };
+  audioRecording = capture;
+  recording = true;
+  $('btn-record').classList.add('recording');
+  try {
+    const deviceId = $('audio-input-device')?.value;
+    const stream = await navigator.mediaDevices.getUserMedia({ audio: { channelCount: { ideal: 2 },
+      echoCancellation: false, autoGainControl: false, noiseSuppression: false, ...(deviceId && { deviceId: { exact: deviceId } }) } });
+    if (audioRecording !== capture || !isCurrent(pid)) { stream.getTracks().forEach(t => t.stop()); return; }
+    capture.stream = stream;
+    const device = $('audio-input-device');
+    if (device && navigator.mediaDevices.enumerateDevices) {
+      const inputDevices = await navigator.mediaDevices.enumerateDevices().catch(() => []);
+      if (audioRecording !== capture) return;
+      device.replaceChildren(new Option('Default audio input', ''));
+      for (const input of inputDevices.filter(item => item.kind === 'audioinput')) device.append(new Option(input.label || 'Audio input', input.deviceId));
+      device.value = deviceId || '';
+    }
+    const ctx = engine.ensureCtx();
+    await engine._studioWorklet;
+    if (audioRecording !== capture) return;
+    await preloadProjectAudioBuffers(pid, null, { silent: true, startStep: startTick / STEP_TICKS });
+    if (audioRecording !== capture) return;
+    const count = Number($('rec-count-in').value) || 0;
+    const beat = 60 / engine.bpm;
+    if (count) {
+      showBanner('Count-in…');
+      for (let i = 0; i < count * 4; i++) engine._click(i % 4 === 0, ctx.currentTime + i * beat);
+      await new Promise(resolve => { capture.timer = setTimeout(resolve, count * 4 * beat * 1000); capture.cancelWait = resolve; });
+      if (audioRecording !== capture) return;
+    }
+    await engine.startAudioCapture(stream);
+    if (audioRecording !== capture) { await engine.stopAudioCapture(); return; }
+    capture.started = true;
+    showBanner('Recording audio…');
+    await startTransport(startTick / STEP_TICKS);
+    if (punch && audioRecording === capture) {
+      capture.timer = setTimeout(() => stopTransport(), (punch.endTick - punch.startTick) / (engine.bpm * 8) * 1000);
+    }
+  } catch (error) {
+    if (audioRecording === capture) {
+      audioRecording = null;
+      recording = false;
+      capture.stream?.getTracks().forEach(t => t.stop());
+      if (capture.started) await engine.stopAudioCapture();
+      $('btn-record').classList.remove('recording');
+      showBanner('Audio recording unavailable: ' + error.message, true);
+    }
+  }
+}
+
+async function finishAudioRecording() {
+  const capture = audioRecording;
+  if (!capture) return;
+  audioRecording = null;
+  clearTimeout(capture.timer);
+  capture.cancelWait?.();
+  recording = false;
+  $('btn-record')?.classList.remove('recording');
+  if (!capture.started) {
+    capture.stream?.getTracks().forEach(t => t.stop());
+    return;
+  }
+  try {
+    const bytes = await engine.stopAudioCapture(capture.maxSeconds);
+    if (bytes && isCurrent(capture.pid)) {
+      await enqueueEdit(() => uploadCapturedWav(bytes, 'Recorded Audio.wav', capture.pid, capture.trackId, capture.startTick), capture.pid);
+    }
+  } catch (error) { showBanner(error.message, true); }
 }
 
 // ============================================================================
@@ -2177,6 +2314,7 @@ function releaseKey(code) {
 }
 
 function finishRecording() {
+  if (audioRecording) return finishAudioRecording();
   if (!recording) return;
   recording = false;
   $('btn-record')?.classList.remove('recording');
@@ -2187,12 +2325,17 @@ function finishRecording() {
 async function flushRecordedMidiNotes() {
   const pid = currentProject?.id;
   const captured = recordedNotesBuffer.filter(ev => ev.pid === pid);
-  if (!captured.length || !pid) return;
+  const expression = hardwareExpression.filter(ev => ev.pid === pid);
+  if ((!captured.length && !expression.length) || !pid) return;
   if (recordingFlush) return recordingFlush;
   recordingFlush = enqueueEdit(async () => {
     const commit = captureUndo();
     const groups = new Map();
     for (const ev of captured) {
+      if (!groups.has(ev.clipId)) groups.set(ev.clipId, []);
+      groups.get(ev.clipId).push(ev);
+    }
+    for (const ev of expression) {
       if (!groups.has(ev.clipId)) groups.set(ev.clipId, []);
       groups.get(ev.clipId).push(ev);
     }
@@ -2203,7 +2346,16 @@ async function flushRecordedMidiNotes() {
       const clip = saved || newClip;
       if (!clip || !tracks.some(t => t.id === trackId)) throw new Error('Recording target no longer exists.');
       let length = clip.length_ticks || 0;
-      const noteEdits = list.map(ev => {
+      const ccEvents = [...(clip.cc_events || [])];
+      const bends = [...(clip.pitch_bend || [])];
+      for (const ev of list.filter(ev => ev.type === 'cc' || ev.type === 'bend')) {
+        const rel = Math.max(0, ev.tick - (clip.start_tick || 0));
+        const tick = rel + (clip.offset_ticks || 0);
+        length = Math.max(length, rel + 1);
+        if (ev.type === 'cc') ccEvents.push({ tick, cc: ev.cc, value: ev.value });
+        else bends.push({ tick, value: ev.value });
+      }
+      const noteEdits = list.filter(ev => !ev.type).map(ev => {
         const rel = Math.max(0, ev.tick - (clip.start_tick || 0));
         let start = rel + (clip.offset_ticks || 0);
         if (clip.loop_enabled && clip.loop_length_ticks) start %= clip.loop_length_ticks;
@@ -2212,8 +2364,11 @@ async function flushRecordedMidiNotes() {
           start_tick: start, length_ticks: ev.lengthTicks, velocity: ev.velocity };
         return { op: 'put', section: 'notes', id: ev.id, record: JSON.stringify(record) };
       });
-      if (!saved || length > clip.length_ticks) {
-        edits.push({ op: 'put', section: 'clips', id: clipId, record: JSON.stringify({ ...clip, length_ticks: length }) });
+      const expressionPatch = {};
+      if (ccEvents.length !== (clip.cc_events || []).length) expressionPatch.cc_events = ccEvents.sort((a, b) => a.tick - b.tick);
+      if (bends.length !== (clip.pitch_bend || []).length) expressionPatch.pitch_bend = bends.sort((a, b) => a.tick - b.tick);
+      if (!saved || length > clip.length_ticks || Object.keys(expressionPatch).length) {
+        edits.push({ op: 'put', section: 'clips', id: clipId, record: JSON.stringify({ ...clip, length_ticks: length, ...expressionPatch }) });
       }
       for (const edit of noteEdits) edits.push(edit);
     }
@@ -2225,6 +2380,8 @@ async function flushRecordedMidiNotes() {
     if (!await recordingFlush) throw new Error('The take was not fully saved.');
     const persisted = new Set(captured);
     recordedNotesBuffer = recordedNotesBuffer.filter(ev => !persisted.has(ev));
+    const expressions = new Set(expression);
+    hardwareExpression = hardwareExpression.filter(ev => !expressions.has(ev));
     if (isCurrent(pid)) showBanner(`Recorded ${captured.length} MIDI notes.`);
   } catch (err) {
     if (isCurrent(pid)) showBanner(`${err.message} MIDI kept in memory. Press Record to retry.`, true);
@@ -2397,6 +2554,7 @@ function recordMidiHit(tr, pitch, velocity, code, pad = false) {
     const tick = Math.round(rawTick);
     const clip = activePattern(tr.id);
     const newClip = !clip && (recordedNotesBuffer.find(ev => ev.pid === pid && ev.trackId === tr.id)?.newClip
+      || hardwareExpression.find(ev => ev.pid === pid && ev.trackId === tr.id)?.newClip
       || ensureClipForTrack(tr.id).clip);
     const ev = {
       id: reqId(pad ? 'n-pad' : 'n-rec'), pid, trackId: tr.id, clipId: clip?.id || newClip.id, newClip,
@@ -2427,6 +2585,9 @@ const pianoRoll = new ProPianoRoll({
   onDeleteNotes: ids => editSelectedNotes(ids.map(id => ({ id })), true),
   onResizeNote: (note, newLengthTicks) => resizeNote(note, newLengthTicks),
   onChangeVelocity: (note, newVelocity) => changeNoteVelocity(note, newVelocity),
+  onChangeExpression: (clip, patch) => mutateClip(clip, patch),
+  onChangeProbability: (note, probability) => editSelectedNotes([{ id: note.id, probability }]),
+  onChangeNoteExpressions: changes => editSelectedNotes(changes),
 });
 
 function editSelectedNotes(changes, remove = false) {
@@ -2476,6 +2637,7 @@ function renderRoll() {
     totalSteps: rollTotalSteps,
     audioRefs,
     padAssignments,
+    chords: markers.filter(marker => marker.kind === 'chord'),
   });
 }
 
@@ -2721,47 +2883,124 @@ async function seedCyberPulseShowcase(targetPid) {
 
 async function openPacksDrawer() {
   $('drawer-packs').hidden = false;
-  const res = await api('pack_list', {});
-  const box = $('packs-list');
-  box.replaceChildren();
-  for (const p of res.packs || []) {
-    const card = document.createElement('div');
-    card.className = 'pack-item';
-    const top = document.createElement('div');
-    top.className = 'row row-between';
-    const name = document.createElement('strong');
-    name.textContent = p.name;
-    const badge = document.createElement('span');
-    badge.className = 'pill';
-    badge.textContent = `${p.license} · ${p.status}`;
-    top.append(name, badge);
-    const sum = document.createElement('div');
-    sum.className = 'engine-meta';
-    sum.textContent = p.summary;
-    const actions = document.createElement('div');
-    actions.className = 'row';
-    const btnPlan = document.createElement('button');
-    btnPlan.className = 'mini-btn';
-    btnPlan.textContent = 'Update Plan';
-    btnPlan.addEventListener('click', async () => {
-      const plan = await api('pack_update_plan', { pack_id: p.pack_id });
-      showBanner(`${p.name}: ${(plan.steps || [])[0] || ''}`);
-    });
-    const btnToggle = document.createElement('button');
-    btnToggle.className = 'mini-btn';
-    btnToggle.textContent = p.enabled ? 'Disable' : 'Mark Installed & Enable';
-    btnToggle.addEventListener('click', async () => {
-      try {
-        await api('pack_set', { pack_id: p.pack_id, status: p.enabled ? 'disabled' : 'installed', enabled: !p.enabled });
-        await openPacksDrawer();
-      } catch (err) {
-        showBanner(err.message, true);
-      }
-    });
-    actions.append(btnToggle, btnPlan);
-    card.append(top, sum, actions);
-    box.appendChild(card);
+  packsManager ??= createPacksManager({
+    api, container: $('packs-list'), status: $('packs-status'),
+    filters: Object.fromEntries(['all', 'installed', 'commercial', 'research'].map(filter => [filter, $('packs-' + filter)])),
+  });
+  await packsManager.refresh();
+}
+
+async function openInstrumentPicker(track) {
+  if (!currentProject) return;
+  instrumentTarget = { pid: currentProject.id, trackId: track.id };
+  const engineSelect = $('instrument-engine');
+  const patchSelect = $('instrument-patch');
+  const status = $('instrument-status');
+  $('instrument-dialog').showModal?.();
+  $('instrument-apply').disabled = true;
+  status.textContent = 'Loading library...';
+  let catalog;
+  try {
+    catalog = await api('instrument_action', { action: 'catalog' });
+  } catch (error) {
+    status.textContent = error.message;
+    return;
   }
+  if (instrumentTarget?.trackId !== track.id || !isCurrent(instrumentTarget.pid)) return;
+  const patches = [...(catalog.patches || [])];
+  let offset = catalog.next_offset;
+  while (offset != null && isCurrent(instrumentTarget.pid)) {
+    try {
+      const page = await api('instrument_action', { action: 'catalog', offset });
+      patches.push(...(page.patches || []));
+      if (page.next_offset === offset) break;
+      offset = page.next_offset;
+    } catch { break; }
+  }
+  engineSelect.value = track.instrument?.engine || (track.kind === 'sampler' ? 'sampler' : 'native_va');
+  const renderPatches = () => {
+    patchSelect.replaceChildren();
+    const engine = engineSelect.value;
+    const list = engine === 'native_va' ? (catalog.native_va_presets || []).map(id => ({ patch_id: id, name: id.replaceAll('_', ' ') }))
+      : patches.filter(patch => patch.engine === engine);
+    if (engine !== 'native_va') patchSelect.append(new Option('Default patch', ''));
+    for (const patch of list) patchSelect.append(new Option(patch.name, patch.patch_id));
+    if (engine === track.instrument?.engine && track.instrument.patch_id) patchSelect.value = track.instrument.patch_id;
+    const ready = catalog.engines?.find(item => item.engine === engine);
+    status.textContent = ready?.available === false ? 'Install the required pack in Packs & Libraries.' : '';
+    $('instrument-apply').disabled = ready?.available === false;
+  };
+  engineSelect.onchange = renderPatches;
+  renderPatches();
+}
+
+function assignInstrument(trackId, engineName, preset) {
+  if (!currentProject) return;
+  return studioAction('instrument_action', 'assign', { track_id: trackId, engine: engineName, ...(preset && { patch_id: preset }) });
+}
+
+function editClipGroup(action, selected, value) {
+  const ids = new Set(selected.map(clip => clip.id));
+  return queueProjectEdits('clip-group', () => {
+    const group = clips.filter(clip => ids.has(clip.id));
+    const delta = action === 'move' ? Math.max(-Math.min(...group.map(c => c.start_tick || 0)), typeof value === 'number' ? value : value.delta) : 0;
+    const edits = [];
+    for (const clip of group) {
+      if (action === 'delete') {
+        for (const note of notes.filter(n => n.clip_id === clip.id)) edits.push({ op: 'delete', section: 'notes', id: note.id });
+        edits.push({ op: 'delete', section: 'clips', id: clip.id });
+        continue;
+      }
+      const patch = action === 'move' ? { start_tick: (clip.start_tick || 0) + delta,
+        ...(value?.originTrackId === clip.track_id && { track_id: value.trackId }) }
+        : action === 'gain' ? { gain_db: Math.max(-36, Math.min(12, (clip.gain_db || 0) + value)) }
+        : { muted: Boolean(value) };
+      edits.push({ op: 'put', section: 'clips', id: clip.id, record: JSON.stringify({ ...clip, ...patch }) });
+    }
+    if (action === 'delete' && arrangement.editMode === 'shuffle') {
+      for (const clip of clips.filter(c => !ids.has(c.id))) {
+        const shift = group.filter(c => c.track_id === clip.track_id && (c.start_tick || 0) + c.length_ticks <= (clip.start_tick || 0))
+          .reduce((sum, c) => sum + c.length_ticks, 0);
+        if (shift) edits.push({ op: 'put', section: 'clips', id: clip.id, record: JSON.stringify({ ...clip, start_tick: Math.max(0, (clip.start_tick || 0) - shift) }) });
+      }
+    }
+    if (action === 'move' && value?.shuffle && group.length === 1) {
+      const moved = group[0];
+      const target = (moved.start_tick || 0) + delta;
+      const from = moved.start_tick || 0;
+      for (const clip of clips.filter(c => c.id !== moved.id && c.track_id === value.trackId)) {
+        const start = clip.start_tick || 0;
+        const shift = value.trackId === moved.track_id && target > from && start >= from + moved.length_ticks && start < target ? -moved.length_ticks
+          : target < from && start >= target && start < from ? moved.length_ticks : 0;
+        if (shift) edits.push({ op: 'put', section: 'clips', id: clip.id, record: JSON.stringify({ ...clip, start_tick: Math.max(0, start + shift) }) });
+      }
+    }
+    return edits;
+  });
+}
+
+function promoteTakeRange(take, start, end) {
+  return queueProjectEdits('take-comp', () => {
+    const source = clips.find(clip => clip.id === take.id);
+    if (!source?.audio_ref_id) return [];
+    const edits = [];
+    const put = record => edits.push({ op: 'put', section: 'clips', id: record.id, record: JSON.stringify(record) });
+    const fade = Math.min(60, Math.floor((end - start) / 4));
+    for (const clip of clips.filter(c => c.track_id === source.track_id && c.take_group_id === source.take_group_id && !c.muted)) {
+      const cs = clip.start_tick || 0;
+      const ce = cs + clip.length_ticks;
+      if (cs >= end || ce <= start) continue;
+      put({ ...clip, muted: true });
+      if (cs < start) put({ ...clip, id: reqId('comp-left'), length_ticks: Math.min(ce, start + fade) - cs, fade_out_ticks: fade, take_group_id: source.take_group_id });
+      if (ce > end) {
+        const rs = Math.max(cs, end - fade);
+        put({ ...clip, id: reqId('comp-right'), start_tick: rs, length_ticks: ce - rs, offset_ticks: (clip.offset_ticks || 0) + rs - cs, fade_in_ticks: fade });
+      }
+    }
+    put({ ...source, id: reqId('comp'), name: source.name || 'Comp', muted: false, start_tick: start, length_ticks: end - start,
+      offset_ticks: (source.offset_ticks || 0) + start - (source.start_tick || 0), fade_in_ticks: fade, fade_out_ticks: fade });
+    return edits;
+  });
 }
 
 // ============================================================================
@@ -2795,6 +3034,31 @@ const arrangement = new ArrangementTimeline($('arrange-canvas'), $('arrange-scro
     setDock(true, 'roll');
   },
   onMutateClip: (clip, patch) => mutateClip(clip, patch),
+  onGroupEdit: editClipGroup,
+  onSpotClip: clip => {
+    spotClip = clip;
+    $('spot-tick').value = String(clip.start_tick || 0);
+    $('spot-dialog').showModal?.();
+  },
+  onCompTakeRange: promoteTakeRange,
+  onStretchClip: (clip, patch) => mutateClip(clip, { ...patch, offset_ticks: clip.offset_ticks || 0,
+    warp: { ...clip.warp, enabled: true, time_ratio: (clip.warp?.time_ratio || 1) * patch.length_ticks / clip.length_ticks } }),
+  onLaneLayout: rows => rows.forEach((row, index) => {
+    const rule = studioRule('#tracks-list > :nth-child(' + (index + 1) + ')');
+    if (rule) {
+      rule.height = (row.bottom - row.top) + 'px';
+      rule.gridTemplateRows = arrangement.laneHeight + 'px';
+    }
+  }),
+  onEditTempoMeter: tick => {
+    meterEditTick = tick;
+    const tempo = currentProject?.tempo_map?.filter(point => point.tick <= tick).at(-1);
+    const meter = currentProject?.meter_map?.filter(point => point.tick <= tick).at(-1);
+    $('tempo-edit-bpm').value = String(tempo?.bpm || currentProject?.bpm || 128);
+    $('meter-numerator').value = String(meter?.numerator || 4);
+    $('meter-denominator').value = String(meter?.denominator || 4);
+    $('tempo-meter-dialog').showModal?.();
+  },
   onSplitClip: (clip, splitTick) => splitClipAtTick(clip, splitTick),
   onSelectionChange: (sel) => updateSelectionOled(sel),
   onLoopChange: (region) => {
@@ -2862,10 +3126,8 @@ const arrangement = new ArrangementTimeline($('arrange-canvas'), $('arrange-scro
 });
 
 function setEditModeUI(mode) {
-  const isSlip = mode === 'slip';
-  arrangement.setEditMode(isSlip ? 'slip' : 'grid');
-  $('btn-mode-grid')?.classList.toggle('active', !isSlip);
-  $('btn-mode-slip')?.classList.toggle('active', isSlip);
+  arrangement.setEditMode(mode);
+  for (const name of ['grid', 'slip', 'shuffle', 'spot']) $('btn-mode-' + name)?.classList.toggle('active', mode === name);
 }
 
 function setToolUI(tool) {
@@ -3791,7 +4053,9 @@ function wireEvents() {
     }
     if (!currentProject) return;
     if (recordingFlush) return;
-    if (recordedNotesBuffer.some(ev => ev.pid === currentProject.id)) {
+    const armedAudio = tracks.find(track => track.id === selectedTrackId && track.kind === 'audio' && armedTrackIds.has(track.id)) || tracks.find(track => track.kind === 'audio' && armedTrackIds.has(track.id));
+    if (armedAudio) return beginAudioRecording(armedAudio);
+    if (recordedNotesBuffer.some(ev => ev.pid === currentProject.id) || hardwareExpression.some(ev => ev.pid === currentProject.id)) {
       await flushRecordedMidiNotes();
       return;
     }
@@ -3848,6 +4112,7 @@ function wireEvents() {
     createShowcase().catch((err) => showBanner(err.message, true)));
 
   $('master-gain')?.addEventListener('input', (e) => {
+    if ($('master-strip-gain')) $('master-strip-gain').value = e.target.value;
     const pct = Number(e.target.value);
     const gain = pct / 100;
     engine.setMasterGain(gain);
@@ -4010,9 +4275,11 @@ function wireEvents() {
   // Global Pro Tools Keyboard Shortcuts + Live MIDI Keyboard (A-K when armed/monitored)
   window.addEventListener('keyup', e => releaseKey(e.code));
   window.addEventListener('blur', () => {
+    engine.releaseHardwareMidi();
     for (const code of heldNotes.keys()) releaseKey(code);
   });
   window.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape' && $('shortcut-sheet')?.open) { $('shortcut-sheet').close(); return; }
     if (e.key === 'Escape' && pendingDelete) {
       $('track-delete-cancel').click();
       return;
@@ -4097,6 +4364,9 @@ function wireEvents() {
       setToolUI(toolKeys[e.code]);
       return;
     }
+    if (e.key === '?') { $('shortcut-sheet').showModal?.(); return; }
+    if (e.key === '<' || e.key === '>') { arrangement.nudge(e.key === '<' ? -1 : 1); return; }
+    if (e.code === 'KeyF' && !e.ctrlKey && !e.metaKey) { $('btn-follow-playhead').click(); return; }
     if (e.code === 'KeyG' && !e.ctrlKey && !e.metaKey) {
       setEditModeUI(arrangement.editMode === 'grid' ? 'slip' : 'grid');
       return;
@@ -4118,6 +4388,174 @@ function wireEvents() {
   });
 
   wireVisualEqCanvas();
+  wireWave2Controls();
+}
+
+function wireHardwareMidi() {
+  const status = $('midi-status');
+  const selector = $('midi-device');
+  const connect = $('midi-connect');
+  if (!connect || !selector) return;
+  if (!globalThis.navigator?.requestMIDIAccess) {
+    connect.disabled = true;
+    if (status) status.textContent = 'Web MIDI unavailable';
+    return;
+  }
+  function selectDevice() {
+    if (midiInput) midiInput.onmidimessage = null;
+    engine.releaseHardwareMidi();
+    midiInput = midiAccess?.inputs.get(selector.value);
+    if (!midiInput) return;
+    midiInput.onmidimessage = message => {
+      const tr = tracks.find(t => armedTrackIds.has(t.id) && canRecordMidi(t))
+        || tracks.find(t => t.id === selectedTrackId && canRecordMidi(t));
+      if (!tr) return;
+      try {
+        const event = engine.handleHardwareMidi(message.data, tr);
+        if (!event) return;
+        liveUntil = Date.now() + 1000;
+        const key = 'hardware:' + event.key;
+        if (event.type === 'on') recordMidiHit(tr, event.pitch, event.velocity, key);
+        else if (event.type === 'off') releaseKey(key);
+        else if (recording && engine.playing && armedTrackIds.has(tr.id) && currentProject) {
+          const clip = activePattern(tr.id);
+          const newClip = !clip && (recordedNotesBuffer.find(ev => ev.pid === currentProject.id && ev.trackId === tr.id)?.newClip
+            || hardwareExpression.find(ev => ev.pid === currentProject.id && ev.trackId === tr.id)?.newClip || ensureClipForTrack(tr.id).clip);
+          hardwareExpression.push({ ...event, pid: currentProject.id, trackId: tr.id, clipId: clip?.id || newClip.id, newClip,
+            tick: Math.max(0, Math.round(engine.getFractionalStep() * STEP_TICKS)) });
+        }
+      } catch (error) { status.textContent = error.message; }
+    };
+  }
+  function refreshInputs() {
+    const previous = selector.value;
+    selector.replaceChildren();
+    for (const input of midiAccess.inputs.values()) selector.append(new Option(input.name || input.id, input.id));
+    if (midiAccess.inputs.has(previous)) selector.value = previous;
+    selector.disabled = midiAccess.inputs.size === 0;
+    status.textContent = selector.disabled ? 'No MIDI inputs connected' : '';
+    selectDevice();
+  }
+  connect.addEventListener('click', async () => {
+    try {
+      midiAccess = await navigator.requestMIDIAccess({ sysex: false });
+      midiAccess.onstatechange = refreshInputs;
+      refreshInputs();
+    } catch (error) {
+      selector.disabled = true;
+      status.textContent = 'MIDI access unavailable: ' + error.message;
+    }
+  });
+  selector.addEventListener('change', selectDevice);
+}
+
+function wireWave2Controls() {
+  scopeViz.setMode?.('scope');
+  $('scope-mode')?.addEventListener('change', event => { scopeViz.setMode?.(event.target.value); metersChanged = true; });
+  for (const key of ['mono', 'side', 'dim']) {
+    $('control-' + key)?.addEventListener('click', () => {
+      engine.ensureCtx();
+      const state = engine.setControlRoom({ [key]: !engine.controlRoom[key] });
+      for (const name of ['mono', 'side', 'dim']) {
+        $('control-' + name).setAttribute('aria-pressed', String(state[name]));
+        $('control-' + name).classList.toggle('active', state[name]);
+      }
+    });
+  }
+  $('reference-file')?.addEventListener('change', async event => {
+    const file = event.target.files?.[0];
+    if (!file) return;
+    try {
+      await engine.loadReference(file);
+      $('reference-ab').disabled = false;
+      showBanner('Reference loaded and loudness matched.');
+    } catch (error) { showBanner(error.message, true); }
+  });
+  $('reference-ab')?.addEventListener('click', () => {
+    const source = engine.controlRoom.source === 'A' ? 'B' : 'A';
+    engine.setControlRoom({ source });
+    $('reference-ab').textContent = source === 'A' ? 'A · Session' : 'B · Reference';
+    liveUntil = source === 'B' ? Infinity : Date.now() + 500;
+  });
+  for (const mode of ['shuffle', 'spot']) $('btn-mode-' + mode)?.addEventListener('click', () => setEditModeUI(mode));
+  $('btn-follow-playhead')?.addEventListener('click', () => {
+    arrangement.setFollowPlayhead(!arrangement.followPlayhead);
+    $('btn-follow-playhead').setAttribute('aria-pressed', String(arrangement.followPlayhead));
+    $('btn-follow-playhead').classList.toggle('active', arrangement.followPlayhead);
+  });
+  $('btn-warp-view')?.addEventListener('click', () => {
+    arrangement.setWarpView(!arrangement.warpView);
+    $('btn-warp-view').setAttribute('aria-pressed', String(arrangement.warpView));
+    $('btn-warp-view').classList.toggle('active', arrangement.warpView);
+  });
+  $('lane-height')?.addEventListener('input', event => arrangement.setLaneHeight(event.target.value));
+  $('btn-nudge-left')?.addEventListener('click', () => arrangement.nudge(-1));
+  $('btn-nudge-right')?.addEventListener('click', () => arrangement.nudge(1));
+  $('roll-fold-scale')?.addEventListener('change', event => pianoRoll.setFoldToScale(event.target.checked));
+  $('roll-lock-scale')?.addEventListener('change', event => pianoRoll.setScaleLock(event.target.checked));
+  $('roll-expression')?.addEventListener('change', event => pianoRoll.setExpressionMode(event.target.value));
+  $('roll-expression-tool')?.addEventListener('change', event => pianoRoll.setExpressionTool(event.target.value));
+  $('btn-clip-mute')?.addEventListener('click', () => {
+    const clip = clips.find(c => c.id === selectedClipId);
+    if (clip) arrangement.editSelectedClips('mute', !clip.muted);
+  });
+  $('instrument-cancel')?.addEventListener('click', () => {
+    instrumentTarget = null;
+    $('instrument-dialog').close?.();
+  });
+  $('instrument-form')?.addEventListener('submit', event => {
+    event.preventDefault();
+    if (!instrumentTarget || !isCurrent(instrumentTarget.pid)) return;
+    assignInstrument(instrumentTarget.trackId, $('instrument-engine').value, $('instrument-patch').value);
+    instrumentTarget = null;
+    $('instrument-dialog').close?.();
+  });
+  $('spot-cancel')?.addEventListener('click', () => $('spot-dialog').close?.());
+  $('spot-form')?.addEventListener('submit', event => {
+    event.preventDefault();
+    if (spotClip) mutateClip(spotClip, { start_tick: Math.max(0, Math.round(Number($('spot-tick').value))) });
+    spotClip = null;
+    $('spot-dialog').close?.();
+  });
+  $('shortcut-open')?.addEventListener('click', () => $('shortcut-sheet').showModal?.());
+  $('shortcut-close')?.addEventListener('click', () => $('shortcut-sheet').close?.());
+  $('tempo-meter-cancel')?.addEventListener('click', () => $('tempo-meter-dialog').close?.());
+  $('tempo-meter-form')?.addEventListener('submit', event => {
+    event.preventDefault();
+    $('tempo-meter-dialog').close?.();
+    if (!currentProject) return;
+    const bpm = Math.round(Number($('tempo-edit-bpm').value));
+    const meter = { tick: meterEditTick, numerator: Number($('meter-numerator').value), denominator: Number($('meter-denominator').value) };
+    const merge = (map, point) => [...(map || []).filter(item => item.tick !== point.tick), point].sort((a, b) => a.tick - b.tick);
+    queueProjectEdits('tempo-meter', () => [{ op: 'put', section: 'meta', id: 'timeline',
+      record: JSON.stringify({ name: currentProject.name, bpm: meterEditTick === 0 ? bpm : currentProject.bpm,
+        tempo_map: merge(currentProject.tempo_map, { tick: meterEditTick, bpm }), meter_map: merge(currentProject.meter_map, meter) }) }]);
+  });
+  $('master-strip-gain')?.addEventListener('input', event => {
+    const gain = Number(event.target.value) / 100;
+    engine.setMasterGain(gain);
+    $('master-gain').value = event.target.value;
+    $('master-pct').textContent = event.target.value + '%';
+    $('master-db').textContent = gainToDbText(gain);
+  });
+  $('master-rack')?.addEventListener('click', async () => {
+    if (!currentProject) return;
+    if (!tracks.some(track => track.id === 't-master')) {
+      await queueProjectEdits('master-channel', () => [{ op: 'put', section: 'tracks', id: 't-master',
+        record: JSON.stringify({ id: 't-master', name: 'Master', kind: 'bus', gain: 1, pan: 0, fx_chain: [] }) }]);
+    }
+    if (tracks.some(track => track.id === 't-master')) {
+      selectedTrackId = 't-master';
+      $('btn-fx').click();
+    }
+  });
+  // Populate the quick-insert menu from the same rack definitions.
+  if ($('quick-add-fx-type') && typeof EFFECTS !== 'undefined') {
+    const select = $('quick-add-fx-type');
+    select.replaceChildren();
+    for (const type of Object.keys(EFFECTS)) select.append(new Option(FX_LABELS[type] || type, type));
+  }
+  wireHardwareMidi();
 }
 
 // ============================================================================
@@ -4152,7 +4590,7 @@ function startVisualLoop() {
       if (changed) pianoRoll._drawKeys();
     }
 
-    const active = playing || takePreview || liveUntil > Date.now();
+    const active = playing || takePreview || audioRecording || liveUntil > Date.now();
     const refresh = metersChanged || revision !== canvasSizeRevision();
     if (!refresh && ((!active && !settling) || nowMs - lastMeterFrame < 32)) return;
     lastMeterFrame = nowMs;

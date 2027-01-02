@@ -1,4 +1,4 @@
-import { EFFECTS, FX_LABELS } from './fx_rack.js';
+import { EFFECTS, FX_LABELS, EQ_BAND_PARAMS, defaultParamsFor } from './fx_rack.js';
 
 const SOUNDFONT_OPTIONS = [
   ['generaluser_gs', 'GeneralUser GS (32 MB · Permissive)'],
@@ -108,7 +108,7 @@ export function wireLabs({ getProject, getTrack, api, reload, insertChordEvents,
   function renderRack() {
     const list = $('fx-chain');
     list.replaceChildren();
-    $('add-fx').disabled = !target || chain.length >= 6;
+    $('add-fx').disabled = !target || chain.length >= 12;
     $('save-fx').disabled = !target;
     for (const [index, effect] of chain.entries()) {
       const block = document.createElement('fieldset');
@@ -129,19 +129,109 @@ export function wireLabs({ getProject, getTrack, api, reload, insertChordEvents,
       bypassRow.append(bypassCb, bypassLbl);
       const fields = document.createElement('div');
       fields.className = 'lab-fields';
-      for (const [key, [fallback, min, max, step, label]] of Object.entries(EFFECTS[effect.type])) {
+      const specs = EFFECTS[effect.type] || {};
+      const appendParameter = (owner, key, spec, parent = fields) => {
+        const value = owner[key] ?? spec?.[0];
         const field = document.createElement('label');
-        const input = document.createElement('input');
+        const label = spec?.[4] || String(key).replaceAll('_', ' ');
+        if (Array.isArray(value) || (value && typeof value === 'object')) {
+          const group = document.createElement('fieldset');
+          const heading = document.createElement('legend');
+          heading.textContent = label;
+          group.append(heading);
+          for (const subkey of Object.keys(value)) appendParameter(value, subkey, null, group);
+          parent.append(group);
+          return;
+        }
+        const input = document.createElement(spec?.[5] ? 'select' : 'input');
         input.className = 'field';
-        input.type = 'number';
-        input.min = min;
-        input.max = max;
-        input.step = key === 'bits' ? step : 'any';
-        input.required = true;
-        input.value = effect.params[key] ?? fallback;
-        input.addEventListener('input', () => { effect.params[key] = input.valueAsNumber; });
+        if (spec?.[5]) {
+          for (const choice of spec[5]) {
+            const option = document.createElement('option');
+            option.value = String(choice);
+            option.textContent = choice === '' ? 'Free / off' : String(choice);
+            input.append(option);
+          }
+          input.value = String(value);
+          input.addEventListener('change', () => {
+            owner[key] = spec[5].find(choice => String(choice) === input.value);
+            if (key === 'type' && effect.type === 'eq_pro') {
+              if (!['peak', 'lowshelf', 'highshelf'].includes(owner[key])) { delete owner.dyn_thresh; delete owner.dyn_ratio; }
+              renderRack();
+            }
+          });
+        } else if (typeof value === 'boolean') {
+          input.type = 'checkbox';
+          input.checked = value;
+          input.addEventListener('change', () => { owner[key] = input.checked; });
+        } else if (typeof value === 'number') {
+          input.type = 'number';
+          if (spec) {
+            input.min = spec[1];
+            input.max = spec[2];
+            input.step = ['bits', 'stages'].includes(key) ? 1 : 'any';
+          } else input.step = 'any';
+          input.required = true;
+          input.value = value;
+          input.addEventListener('input', () => { owner[key] = input.valueAsNumber; });
+        } else {
+          input.type = 'text';
+          input.value = value ?? '';
+          input.addEventListener('input', () => { owner[key] = input.value; });
+        }
         field.append(label, input);
-        fields.append(field);
+        parent.append(field);
+      };
+      const existing = Object.keys(effect.params);
+      const keys = new Set(existing.some(key => !Object.hasOwn(specs, key)) ? existing : [...Object.keys(specs), ...existing]);
+      if (effect.type === 'vst3_plugin' && !keys.size) keys.add('plugin_path');
+      for (const key of keys) {
+        if (effect.type !== 'eq_pro' || key !== 'bands') {
+          appendParameter(effect.params, key, specs[key]);
+          continue;
+        }
+        const bands = effect.params.bands ??= [];
+        for (const [bandIndex, band] of bands.entries()) {
+          const group = document.createElement('fieldset');
+          const header = document.createElement('legend');
+          header.textContent = 'Band ' + (bandIndex + 1);
+          group.append(header);
+          for (const field of ['type', 'freq', 'gain', 'q', 'mode']) appendParameter(band, field, EQ_BAND_PARAMS[field], group);
+          const dynamic = ['peak', 'lowshelf', 'highshelf'].includes(band.type);
+          if (dynamic) {
+            const toggle = document.createElement('button');
+            toggle.type = 'button';
+            toggle.textContent = Object.hasOwn(band, 'dyn_thresh') ? 'Disable dynamic EQ' : 'Enable dynamic EQ';
+            toggle.addEventListener('click', () => {
+              if (Object.hasOwn(band, 'dyn_thresh')) { delete band.dyn_thresh; delete band.dyn_ratio; }
+              else { band.dyn_thresh = -24; band.dyn_ratio = 2; }
+              renderRack();
+            });
+            group.append(toggle);
+            if (Object.hasOwn(band, 'dyn_thresh')) {
+              appendParameter(band, 'dyn_thresh', EQ_BAND_PARAMS.dyn_thresh, group);
+              appendParameter(band, 'dyn_ratio', EQ_BAND_PARAMS.dyn_ratio, group);
+            }
+          }
+          const remove = document.createElement('button');
+          remove.type = 'button';
+          remove.className = 'mini-btn';
+          remove.textContent = 'Remove band';
+          remove.addEventListener('click', () => { bands.splice(bandIndex, 1); renderRack(); });
+          group.append(remove);
+          fields.append(group);
+        }
+        const addBand = document.createElement('button');
+        addBand.type = 'button';
+        addBand.className = 'mini-btn';
+        addBand.textContent = 'Add EQ band';
+        addBand.disabled = bands.length >= 8;
+        addBand.addEventListener('click', () => {
+          if (bands.length >= 8) return;
+          bands.push({ type: 'peak', freq: 1000, gain: 0, q: 0.707, mode: 'stereo' });
+          renderRack();
+        });
+        fields.append(addBand);
       }
       const buttons = document.createElement('div');
       buttons.className = 'row';
@@ -174,7 +264,7 @@ export function wireLabs({ getProject, getTrack, api, reload, insertChordEvents,
     } : null;
     const saved = Array.isArray(track?.fx_chain) ? track.fx_chain : [];
     chain = saved.filter(({ type }) => Object.hasOwn(EFFECTS, type))
-      .map(({ type, params, enabled }) => ({ type, params: { ...params }, enabled: enabled !== false }));
+      .map(({ type, params, enabled }) => ({ type, params: JSON.parse(JSON.stringify(params || {})), enabled: enabled !== false }));
     $('fx-track').textContent = track?.name || 'Select a track first.';
     fxStatus.textContent = '';
     renderRack();
@@ -186,17 +276,21 @@ export function wireLabs({ getProject, getTrack, api, reload, insertChordEvents,
     fxType.focus();
   });
   $('add-fx').addEventListener('click', () => {
-    if (chain.length >= 6 || !fxForm.reportValidity()) return;
+    if (chain.length >= 12 || !fxForm.reportValidity()) return;
     const type = fxType.value;
-    const params = Object.fromEntries(Object.entries(EFFECTS[type]).map(([key, [value]]) => [key, value]));
+    const params = defaultParamsFor(type);
     chain.push({ type, params, enabled: true });
     renderRack();
   });
+  const LEGACY_FX_TYPES = new Set(['eq3', 'compressor', 'lowpass', 'highpass', 'saturator', 'delay', 'reverb', 'chorus', 'bitcrusher', 'limiter']);
   fxForm.addEventListener('submit', async (event) => {
     event.preventDefault();
     if (!target) return;
     const submitted = target;
-    const edited = chain.map(fx => ({ ...fx, params: { ...fx.params } }));
+    const edited = chain.map(fx => ({
+      ...fx,
+      params: LEGACY_FX_TYPES.has(fx.type) ? { ...fx.params } : { params_json: JSON.stringify(fx.params || {}) },
+    }));
     $('save-fx').disabled = true;
     fxStatus.textContent = 'Saving rack…';
     try {
@@ -659,4 +753,115 @@ export function wireLabs({ getProject, getTrack, api, reload, insertChordEvents,
   });
 
   return { updateRack, refreshEngines, setLastWav, clearLastWav };
+}
+
+const PACK_CATEGORIES = {
+  instruments_sfz: 'SFZ Instruments', synths_vst3: 'Synths & VST3',
+  studio_fx: 'Studio FX / IRs', elastic_midi: 'Elastic & MIDI',
+  ai_music: 'AI Music & Stems', ai_stems: 'AI Music & Stems',
+  ai_critic: 'AI Ears & Critics',
+};
+
+const installedPack = pack => pack.installed ?? ['installed', 'update_available', 'disabled'].includes(pack.status);
+export function filterPacks(packs, filter = 'all') {
+  return packs.filter(pack => {
+    if (filter === 'installed') return installedPack(pack);
+    if (filter === 'commercial') return pack.commercial_safe === true;
+    if (filter === 'research') return pack.commercial_safe === false;
+    return true;
+  });
+}
+
+export function createPacksManager({ api, container, status, filters }) {
+  let packs = [];
+  let legacy = false;
+  let filter = 'all';
+  let pending = false;
+  const make = (tag, content, className) => {
+    const element = document.createElement(tag);
+    if (content) element.textContent = content;
+    if (className) element.className = className;
+    return element;
+  };
+  async function refresh() {
+    try {
+      let catalog;
+      try {
+        catalog = await api('instrument_action', { action: 'catalog' });
+        if (!Array.isArray(catalog.packs)) throw new Error('No pack catalog');
+        legacy = false;
+      } catch {
+        catalog = await api('pack_list', {});
+        legacy = true;
+      }
+      packs = catalog.packs || [];
+      if (status) status.textContent = legacy ? 'Legacy registry. Install companion apps from the host Apps panel.' : '';
+      render();
+    } catch (error) {
+      if (status) status.textContent = error.message;
+    }
+  }
+  async function dispatch(pack, action) {
+    if (pending) return;
+    pending = true;
+    if (status) status.textContent = action === 'install' ? 'Installing pack...' : 'Removing pack...';
+    try {
+      if (legacy) await api('pack_set', { pack_id: pack.pack_id, status: action === 'install' ? 'installed' : 'disabled', enabled: action === 'install' });
+      else await api('instrument_action', { action: action + '_pack', pack_id: pack.pack_id, ...(action === 'install' && { accept_license: true }) }, { timeoutMs: 360000 });
+      await refresh();
+    } catch (error) {
+      if (status) status.textContent = error.message;
+    } finally {
+      pending = false;
+    }
+  }
+  function render() {
+    container.replaceChildren();
+    const grouped = new Map();
+    for (const pack of filterPacks(packs, filter)) {
+      const category = PACK_CATEGORIES[pack.category] || pack.category || 'Companion apps';
+      if (!grouped.has(category)) {
+        const section = make('section', '', 'pack-category');
+        section.append(make('h3', category));
+        grouped.set(category, section);
+        container.append(section);
+      }
+      const card = make('article', '', 'pack-item');
+      card.append(make('strong', pack.name));
+      const installed = installedPack(pack);
+      const size = Number.isFinite(pack.size_mb) ? (pack.size_mb >= 1000 ? (pack.size_mb / 1000) + ' GB' : pack.size_mb + ' MB') : 'Size unavailable';
+      card.append(make('div', [size, Number.isFinite(pack.vram_gb) ? pack.vram_gb + ' GB VRAM' : 'VRAM unavailable', installed ? 'Installed' : 'Not installed'].join(' \u00b7 '), 'engine-meta'));
+      card.append(make('span', pack.license, 'pill'));
+      card.append(make('p', pack.summary || ''));
+      const action = make('button', installed ? (legacy ? 'Disable' : 'Remove') : (legacy ? 'Mark installed' : 'Install'), 'mini-btn');
+      action.type = 'button';
+      const consent = make('div', '', 'pack-license notice');
+      consent.hidden = true;
+      consent.append(make('p', 'Review and accept the ' + pack.license + ' license before installing this pack.'));
+      const accept = make('button', 'Accept license & install', 'mini-btn');
+      const cancel = make('button', 'Cancel', 'mini-btn');
+      accept.type = cancel.type = 'button';
+      consent.append(accept, cancel);
+      action.addEventListener('click', () => {
+        if (installed) return dispatch(pack, 'remove');
+        consent.hidden = false;
+        action.disabled = true;
+      });
+      accept.addEventListener('click', () => dispatch(pack, 'install'));
+      cancel.addEventListener('click', () => { consent.hidden = true; action.disabled = false; });
+      card.append(action, consent);
+      grouped.get(category).append(card);
+    }
+  }
+  function setFilter(value) {
+    filter = value;
+    render();
+  }
+  for (const [value, button] of Object.entries(filters || {})) {
+    button?.addEventListener('click', () => {
+      for (const [key, item] of Object.entries(filters)) item?.classList.toggle('active', key === value);
+      setFilter(value);
+    });
+  }
+  return { refresh, setFilter, dispatch };
 }

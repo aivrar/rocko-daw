@@ -20,6 +20,7 @@ TOOLS = {"project_list", "project_create", "project_read", "project_edit", "clip
          "backend_status", "backend_install", "backend_remove", "overtone_enhance", "ace_flash_render",
          "groova_render", "chord_progression_generate", "audio_meter", "media_analyze", "producer_session",
          "sample_prep", "stem_split", "audio_import_chunk", "track_action", "midi_transform", "audio_elastic",
+         "instrument_action", "master_action",
          "automation_set", "arrangement_plan", "arrangement_apply", "arrangement_render", "audio_read"}
 
 

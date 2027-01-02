@@ -288,9 +288,9 @@ const fxMod = await import(process.argv[1]);
 const engMod = await import(process.argv[2]);
 const arrMod = await import(process.argv[3]);
 
-// 1. Verify all 10 FX inserts + bypass + gain-reduction readout
+// 1. Verify all 24 FX inserts + bypass + gain-reduction readout
 const fxKeys = Object.keys(fxMod.EFFECTS);
-if (fxKeys.length !== 10) throw new Error('Expected 10 FX inserts, got ' + fxKeys.length);
+if (fxKeys.length !== 24) throw new Error('Expected 24 FX inserts, got ' + fxKeys.length);
 const makeParam = (v = 0) => ({ value: v, setValueAtTime(x) { this.value = x; }, setTargetAtTime(x) { this.value = x; }, linearRampToValueAtTime(x) { this.value = x; } });
 const makeNode = (extra = {}) => ({ connect(dst) { return dst; }, disconnect() {}, ...extra });
 const mockCtx = {

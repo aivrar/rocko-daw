@@ -2,6 +2,8 @@
 import json
 from pathlib import Path
 
+import instrument_packs
+
 CATALOG = Path(__file__).resolve().parent.parent / "rocko-packs.json"
 STATUSES = ("unknown", "missing", "installed", "disabled", "update_available", "failed")
 ACTIVE = ("installed", "update_available")
@@ -52,11 +54,41 @@ def _plan(p):
 
 def handle(tool, arguments, context, con):
     cat = _catalog()
+    args = arguments or {}
+    ctx = context or {}
+    folder = Path(ctx.get("app_dir") or (Path(ctx["db_path"]).parent.parent if ctx.get("db_path") else CATALOG.parent))
     if tool == "pack_list":
         st = _state(con)
-        return {"ok": True, "packs": [_view(p, st.get(i)) for i, p in cat.items()]}
-    pid = (arguments or {}).get("pack_id")
+        companions = [_view(p, st.get(i)) for i, p in cat.items()]
+        if args.get("category") or args.get("commercial_only"):
+            companions = []  # Old companion manifests have no commercial-use classification.
+        if args.get("installed_only"):
+            companions = [p for p in companions if p["status"] in ACTIVE]
+        modular = instrument_packs.list_packs(folder, category=args.get("category"),
+                                             commercial_only=args.get("commercial_only", False),
+                                             installed_only=args.get("installed_only", False))
+        for pack in modular:
+            pack.update(enabled=pack["installed"], app_id="rocko-daw", license_review="pending")
+            if not pack["installed"] and not ctx:
+                pack["status"] = "unknown"
+        if ctx.get("db_path"):
+            # The host's legacy pack_list schema is closed. The instrument
+            # catalog carries the full typed metadata for the pack manager.
+            fields = ("pack_id", "app_id", "name", "license", "license_review", "enabled", "status", "summary")
+            modular = [{key: pack[key] for key in fields} for pack in modular]
+        return {"ok": True, "packs": companions + modular}
+    pid = args.get("pack_id")
     if tool in ("pack_set", "pack_update_plan"):
+        if tool == "pack_update_plan" and pid in instrument_packs.PACK_CATALOG:
+            pack = instrument_packs.PACK_CATALOG[pid]
+            use = "Commercial-safe catalog" if pack["commercial_safe"] else "Personal/research only"
+            return {"ok": True, "pack_id": pid, "steps": [
+                f"Review {pack['name']} ({pack['license']}). {use}.",
+                f"Allow {pack['size_mb']} MB plus staging space and check the {pack['vram_gb']:g} GB VRAM requirement.",
+                f"Use instrument_action install_pack with pack_id={pid} and accept_license=true.",
+                "Check installed status in the instrument catalog before rendering."],
+                "data_note": "Pack assets are staged separately from project data.",
+                "permission_note": "Only an explicit license acceptance starts installation."}
         if pid not in cat:
             return _err("pack.unknown", "Unknown pack_id: %r" % (pid,))
         if tool == "pack_update_plan":

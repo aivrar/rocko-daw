@@ -2278,3 +2278,40 @@ canvas[data-cursor="move"] { cursor: move; }
   padding: 2px 6px;
   font-size: 11px;
 }
+
+/* Wave 2 control room and studio library surfaces */
+.wave2-toolbar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px 10px;
+  padding: 5px 10px;
+  background: #121925;
+  border-bottom: 1px solid #29364a;
+  font-size: 11px;
+}
+.wave2-toolbar label { display: flex; align-items: center; gap: 4px; }
+.wave2-toolbar output, #master-strip-meter { font-family: var(--font-mono); color: #98e8da; white-space: nowrap; }
+.wave2-toolbar input[type="file"] { max-width: 130px; font-size: 10px; }
+.wave2-toolbar meter { width: 72px; height: 12px; }
+.wave2-toolbar select, #roll-expression-tool { background: #141c29; color: #d9e7f5; border: 1px solid #40516a; border-radius: 4px; }
+.wave2-mixer { display: flex; gap: 8px; height: 100%; min-width: 0; }
+.wave2-mixer .pt-mix-board { flex: 1; min-width: 0; }
+.master-channel { flex: 0 0 156px; border-top-color: #52cfb5; }
+.master-channel input { margin-block: auto; }
+.pack-category h3 { margin: 12px 0 6px; color: #a4d9ec; font-size: 13px; }
+.pack-item p { margin: 6px 0; font-size: 12px; }
+.pack-license { margin-top: 8px; }
+.pack-license button { margin-right: 5px; }
+.wave2-dialog { background: #151e2c; color: #e6edf6; border: 1px solid #48627f; border-radius: 9px; padding: 20px; max-width: min(450px, 90vw); }
+.wave2-dialog::backdrop { background: rgb(0 0 0 / 65%); }
+.wave2-dialog dl { display: grid; grid-template-columns: auto 1fr; gap: 8px 16px; font-size: 13px; }
+.wave2-dialog dd { margin: 0; }
+.wave2-dialog form { display: grid; gap: 10px; }
+.wave2-dialog label { display: flex; justify-content: space-between; gap: 12px; }
+.wave2-dialog input { max-width: 100px; }
+.pt-tr-view-row .mini-btn { font-size: 9px; padding-inline: 3px; }
+#lane-height { width: 60px; }
+
+.pt-mode-grid { grid-template-columns: repeat(2, minmax(44px, 1fr)); }
+.instrument-picker { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 100%; font-size: 9px; }

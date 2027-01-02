@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import tempfile
 import time
 import uuid
@@ -16,6 +17,7 @@ import wave
 
 import backends
 import db
+import instrument_packs
 import sample_prep as sp
 from timemap import TimeMap
 
@@ -365,6 +367,210 @@ def _slice_sampler(app_dir, work, audio, onsets, ref, args, track):
     return files, track, dict(track_id=track["id"], audio_ref_ids=ids, slice_count=len(ids))
 
 
+def _yin_pitch(frame, rate):
+    """First reliable minimum of YIN's cumulative mean normalized difference."""
+    low = max(2, int(rate / 1550))
+    high = min(len(frame) // 2 - 1, int(rate / 50))
+    if high <= low:
+        return None
+    width = len(frame) - high - 1
+    base = frame[:width]
+    energy = math.sumprod(base, base)
+    shifted = energy
+    curve, total = [1.0], 0.0
+    for lag in range(1, high + 2):
+        shifted += frame[width+lag-1]**2 - frame[lag-1]**2
+        diff = max(0.0, energy + shifted - 2*math.sumprod(base, frame[lag:lag+width]))
+        total += diff
+        curve.append(diff*lag/total if total > 1e-12 else 1.0)
+        if lag > low and curve[-2] < .16 and curve[-1] >= curve[-2]:
+            a, b, c = curve[-3:]
+            shift = .5*(a-c) / max(1e-12, a-2*b+c)
+            hz = rate / (lag-1 + max(-.5, min(.5, shift)))
+            return 69 + 12*math.log2(hz/440)
+    return None
+
+
+def _yin_notes(audio, min_length):
+    """Monophonic contour at 10 ms hops with energy gating and re-attack detection."""
+    left, right, sr = audio
+    stride = max(1, sr // 8000)
+    rate = sr / stride
+    hop = round(rate * .01)
+    half = round(rate * .024)
+    # Box-filter before decimation. Keep the stronger channel for an
+    # out-of-phase stereo recording that would cancel when summed.
+    channel = left if math.sumprod(left, left) >= math.sumprod(right, right) else right
+    data = [sum(channel[i:i+stride])/stride for i in range(0, len(channel), stride)]
+    levels = []
+    for i in range(0, len(data), hop):
+        block = data[i:i+hop]
+        levels.append(math.sqrt(math.sumprod(block, block)/len(block)))
+    floor = max(.0001, max(levels, default=0)*.025)
+    contour = []
+    for i, level in enumerate(levels):
+        center = i*hop + hop//2
+        lo = max(0, min(center-half, len(data)-2*half))
+        contour.append(_yin_pitch(data[lo:lo+2*half], rate) if level > floor else None)
+    # Bridge individual unstable windows, but preserve actual rests.
+    for i in range(1, len(contour)-1):
+        prev, cur, nxt = contour[i-1:i+2]
+        if (levels[i] > floor and prev is not None and nxt is not None and abs(prev-nxt) < .45
+                and (cur is None or abs(cur-prev) > .7)):
+            contour[i] = (prev+nxt)/2
+    notes = []
+    begin, key = 0, None
+    for i, pitch in enumerate([*contour, None]):
+        onset = (pitch is not None and i-begin >= 5 and
+                 levels[i] > max(floor, 2.1*max(levels[i-2:i])))
+        if key is not None and (pitch is None or abs(pitch-key) > .72 or onset):
+            start, stop = begin*hop/rate, min(i*hop/rate, len(left)/sr)
+            if stop - start >= min_length - 1e-6:
+                velocity = min(127, max(1, round(158*math.sqrt(max(levels[begin:i])))))
+                bends = [(k*hop/rate, round((contour[k]-key)*4096)) for k in range(begin, i)]
+                notes.append((start, stop, key, velocity, bends))
+            key = None
+        if key is None and pitch is not None:
+            begin, key = i, round(pitch)
+    return notes
+
+
+_BASIC_PITCH_RUNNER = """
+import json, sys
+from basic_pitch import FilenameSuffix, build_icassp_2022_model_path
+from basic_pitch.inference import predict
+_, midi, _ = predict(sys.argv[1], model_or_model_path=build_icassp_2022_model_path(FilenameSuffix.onnx))
+rows = []
+for part in midi.instruments:
+    for note in part.notes:
+        bends = [(float(b.time), int(b.pitch)) for b in part.pitch_bends if note.start <= b.time < note.end]
+        rows.append((float(note.start), float(note.end), int(note.pitch), int(note.velocity), bends))
+with open(sys.argv[2], "w", encoding="utf-8") as stream:
+    json.dump(rows, stream)
+"""
+
+
+def _basic_pitch(app_dir, src):
+    if not instrument_packs.list_packs(app_dir, category="elastic_midi", installed_only=True):
+        return None
+    folder = instrument_packs.pack_storage_root(app_dir) / "ai-basic-pitch"
+    python = backends._venv_python(folder / "venv")
+    script = next((folder / n for n in ("basic_pitch_worker.py", "worker.py") if (folder / n).is_file()), None)
+    if not (python or script):
+        return None
+    cache = app_dir / "data/cache/transcription"
+    _safe_path(cache)
+    cache.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=cache) as temp:
+        work = Path(temp).absolute()
+        output = work / "notes.json"
+        cmd = [str(python or sys.executable), "-B", "-s"]
+        if script:
+            cmd.extend([str(script.absolute()), "--input", str(src), "--output", str(output)])
+        else:
+            cmd.extend(["-c", _BASIC_PITCH_RUNNER, str(src), str(output)])
+        proc = subprocess.run(cmd, timeout=300, capture_output=True, cwd=work,
+                              env=instrument_packs.worker_env(work), check=False)
+        _safe_path(output)
+        if proc.returncode or not output.is_file() or output.stat().st_size > 16*1024**2:
+            return None
+        raw = json.loads(output.read_text("utf-8"))
+        if isinstance(raw, dict):
+            raw = raw["notes"]
+        notes = []
+        for row in raw:
+            if isinstance(row, dict):
+                row = [row["start_s"], row["end_s"], row["pitch"], row.get("velocity", 90), row.get("bends", [])]
+            start, stop, pitch, velocity, *extra = row
+            if not (0 <= start < stop < 86400 and 0 <= pitch <= 127 and 0 < velocity <= 127):
+                raise ValueError("Invalid Basic Pitch result")
+            points = [(float(t), int(value)) for t, value in (extra[0] if extra else []) if start <= t < stop]
+            notes.append((start, stop, round(pitch), max(1, round(velocity)), points))
+        return notes
+
+
+def _transcribe(app_dir, src, track, source_clip, project, args):
+    from automation import validate_clip_record
+    if track and track.get("kind", "midi") != "midi":
+        raise ElasticError("elastic.bad_field", "Transcription destination must be a MIDI track")
+    start = args.get("target_tick", args.get("start_tick", source_clip.get("start_tick", 0)))
+    bends = args.get("include_pitch_bend", args.get("include_pitch_bends",
+                     args.get("pitch_bend", args.get("pitch_bends", False))))
+    if type(start) is not int or start < 0 or type(bends) is not bool:
+        raise ElasticError("elastic.bad_field", "Expected a nonnegative start tick and boolean pitch bend flag")
+    minimum = _number(args.get("min_note_s", .05), "min_note_s", .02, 10)
+    engine = "basic_pitch"
+    try:
+        rows = _basic_pitch(app_dir, src)
+    except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError, OverflowError):
+        rows = None
+    audio = _read(src)
+    duration = len(audio[0])/audio[2]
+    tm = TimeMap.from_project(project)
+    origin = source_clip.get("start_tick", 0)
+    offset = tm.tick_to_seconds(origin + (source_clip.get("offset_ticks") or 0)) - tm.tick_to_seconds(origin)
+    duration -= offset
+    if source_clip.get("length_ticks"):
+        visible = tm.tick_to_seconds(origin + source_clip["length_ticks"]) - tm.tick_to_seconds(origin)
+        duration = min(duration, visible)
+    if duration <= 0:
+        raise ElasticError("elastic.no_notes", "The clip window is outside the audio source")
+    if not rows:
+        left, right, rate = audio
+        lo, hi = round(offset*rate), round((offset+duration)*rate)
+        if lo or hi < len(left):
+            audio = left[lo:hi], right[lo:hi], rate
+        rows = _yin_notes(audio, minimum)
+        engine = "yin"
+    elif offset:
+        rows = [(max(0, a-offset), b-offset, key, vel, [(t-offset, v) for t, v in bends if t >= offset])
+                for a, b, key, vel, bends in rows if b > offset]
+    t0 = tm.tick_to_seconds(start)
+
+    def tick(seconds):
+        return max(0, round(tm.seconds_to_tick(t0 + seconds)) - start)
+
+    name = str(args.get("name") or f"{src.stem} MIDI")[:80]
+    records = []
+    if not track:
+        track = dict(id="t-" + uuid.uuid4().hex, name=name, kind="midi", voice="piano", gain=1., pan=0.)
+        records.append(("tracks", track))
+    clip = dict(id="clip-" + uuid.uuid4().hex, name=name, track_id=track["id"], kind="midi",
+                start_tick=start, length_ticks=max(1, tick(duration)))
+    events, pitches = {}, []
+    for begin, end, pitch, velocity, contour in sorted(rows, key=lambda row: row[0]):
+        if begin >= duration or min(end, duration)-begin < minimum - 1e-6:
+            continue
+        if len(pitches) >= 20000:
+            raise ElasticError("elastic.too_many_notes", "Transcription exceeds the MIDI export limit")
+        lo = min(tick(begin), clip["length_ticks"]-1)
+        hi = max(lo+1, tick(min(duration, end)))
+        note = dict(id="note-" + uuid.uuid4().hex, clip_id=clip["id"], pitch=pitch,
+                    start_tick=lo, length_ticks=hi-lo, velocity=velocity)
+        records.append(("notes", note))
+        pitches.append(pitch)
+        if bends:
+            last = None
+            for seconds, value in contour:
+                if seconds >= duration:
+                    break
+                value = max(-8192, min(8191, value))
+                if last is None or abs(value-last) >= 48:
+                    events[tick(seconds)] = last = value
+            events[hi] = 0
+    if not pitches:
+        raise ElasticError("elastic.no_notes", "No stable pitched notes detected")
+    if events:
+        # Leave space in the bounded project record for clip metadata.
+        stride = max(1, math.ceil(len(events)/800))
+        clip["pitch_bend"] = [dict(tick=k, value=events[k]) for k in sorted(events)[::stride]]
+        if clip["pitch_bend"][-1]["value"]:
+            clip["pitch_bend"].append(dict(tick=max(events), value=0))
+    records.append(("clips", validate_clip_record(clip)))
+    return records, dict(track_id=track["id"], clip_id=clip["id"], note_count=len(pitches),
+                         pitches=pitches[:128], pitch_bend_count=len(clip.get("pitch_bend", [])), engine=engine)
+
+
 def _elastic_action(app_dir, con, project, args):
     # Import lazily because the app entrypoint also imports the DSP modules.
     import main
@@ -375,7 +581,8 @@ def _elastic_action(app_dir, con, project, args):
     if args.get("project_id", pid) != pid or not pid:
         raise ElasticError("daw.bad_field", "Invalid project_id")
     args = {**args, "project_id": pid}
-    if action not in ("warp", "pitch_shift", "time_stretch", "detect_transients", "slice_to_sampler", "align_downbeat"):
+    if action not in ("warp", "pitch_shift", "time_stretch", "detect_transients", "slice_to_sampler",
+                      "align_downbeat", "audio_to_midi"):
         raise ElasticError("elastic.bad_field", "Unknown audio_elastic action")
     read_only = action == "detect_transients"
     with db.read_tx(con):
@@ -395,10 +602,22 @@ def _elastic_action(app_dir, con, project, args):
         relative = ref.get("relative_path") or args.get("relative_path") or clip.get("relative_path")
         src = sp._checked_data_file(app_dir, relative)
         track_id = args.get("place_on_track_id") or args.get("track_id")
+        if action == "audio_to_midi":
+            track_id = args.get("target_track_id") or track_id
         track = _record(con, pid, "tracks", track_id) if track_id else None
         timeline = con.execute("SELECT record_json FROM daw_records WHERE project_id=? AND section='meta' "
                                "AND id='timeline'", (pid,)).fetchone()
     result = dict(project_id=pid, action=action, revision=rev)
+    if action == "audio_to_midi":
+        timing = {**project, "meta": [json.loads(timeline[0])]} if timeline else project
+        records, details = _transcribe(app_dir, src, track, clip, timing, args)
+
+        def publish(conn, command):
+            for section, record in records:
+                main._put_record(conn, pid, section, record)
+            return details
+
+        return main._project_action(con, args, "audio_elastic", publish)
     if action in ("detect_transients", "slice_to_sampler", "align_downbeat"):
         audio = _read(src)
         onsets = _onsets(*audio, args.get("sensitivity", 0.5), args.get("min_gap_s", 0.06))
@@ -477,7 +696,7 @@ def _elastic_action(app_dir, con, project, args):
 
 
 def elastic_action(app_dir: Path, con, project: dict, args: dict) -> dict:
-    """Read onsets or publish a warp, pitch shift, stretch, aligned take or sampler slices.
+    """Read onsets or publish a warp, pitch shift, stretch, aligned take, MIDI transcription or slices.
 
     A source may be an audio_ref_id, data-relative path, or clip_id. Supplying
     clip_id replaces that clip's reference. Other renders create a new take.

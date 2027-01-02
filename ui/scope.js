@@ -51,10 +51,12 @@ export function canvasSize(canvas) {
 }
 
 export class MasterScopeVisualizer {
-  constructor(canvas, modeTagEl) {
+  constructor(canvas, modeTagEl, meterElements = {}) {
     this.canvas = canvas;
     this.ctx = canvas.getContext('2d');
     this.modeTagEl = modeTagEl;
+    this.meterElements = meterElements;
+    this.mode = 'combined';
     this.timeBuf = new Float32Array(256);
     this.rightBuf = new Float32Array(256);
     this.freqBuf = new Uint8Array(512);
@@ -63,8 +65,28 @@ export class MasterScopeVisualizer {
     this.barSmooth = new Float32Array(this.barCount);
   }
 
+  setMode(mode) {
+    if (['scope', 'spectrum', 'vectorscope', 'combined'].includes(mode)) this.mode = mode;
+  }
+
+  renderBroadcastMeter(engine) {
+    const { lufs, truePeak, correlation, correlationText, masterStrip } = this.meterElements;
+    if (!lufs && !truePeak && !correlation && !masterStrip) return;
+    const frame = engine.getBroadcastMeter?.();
+    if (!frame) return;
+    const show = value => Number.isFinite(value) ? value.toFixed(1) : '—';
+    if (lufs) lufs.textContent = 'M ' + show(frame.momentary) + ' / S ' + show(frame.shortTerm) + ' / I ' + show(frame.integrated) + ' LUFS';
+    if (truePeak) truePeak.textContent = show(frame.truePeak) + ' dBTP';
+    if (correlation) correlation.value = frame.correlation;
+    if (correlationText) correlationText.textContent = frame.correlation.toFixed(2);
+    if (masterStrip) masterStrip.textContent = show(frame.integrated) + ' LUFS / ' + show(frame.truePeak) + ' dBTP';
+    return frame;
+  }
+
   render(engine, now = performance.now()) {
-    if (!this.canvas || !this.ctx || globalThis.document?.hidden) return;
+    if (globalThis.document?.hidden) return;
+    const broadcastFrame = this.renderBroadcastMeter(engine);
+    if (!this.canvas || !this.ctx) return;
     const size = canvasSize(this.canvas);
     if (!size || (this._size === size && now - this._lastFrame < 32)) return;
     this._size = size;
@@ -99,6 +121,24 @@ export class MasterScopeVisualizer {
       this.modeTagEl.classList.toggle('live', isLive);
     }
 
+    if (this.mode === 'vectorscope') {
+      const frame = broadcastFrame || engine.getBroadcastMeter?.();
+      const left = frame?.left || this.timeBuf;
+      const right = frame?.right || this.rightBuf;
+      ctx.strokeStyle = '#69e8c7';
+      ctx.beginPath();
+      const scale = Math.min(w, h) * 0.46;
+      for (let i = 0; i < Math.min(left.length, right.length); i++) {
+        const x = w / 2 + (left[i] - right[i]) * scale / 2;
+        const y = h / 2 - (left[i] + right[i]) * scale / 2;
+        if (i === 0) ctx.moveTo(x, y);
+        else ctx.lineTo(x, y);
+      }
+      ctx.stroke();
+      ctx.restore();
+      return;
+    }
+
     if (!isLive) {
       this.barSmooth.fill(0);
       this.barPeaks.fill(0);
@@ -115,7 +155,7 @@ export class MasterScopeVisualizer {
     const barW = Math.max(2, (usableW - barGap * (this.barCount - 1)) / this.barCount);
 
     // 1. FFT Frequency Spectrum Layer
-    for (let i = 0; i < this.barCount; i += 1) {
+    for (let i = 0; this.mode !== 'scope' && i < this.barCount; i += 1) {
       const startBin = Math.floor(Math.pow(i / this.barCount, 1.55) * 240);
       const endBin = Math.max(startBin + 1, Math.floor(Math.pow((i + 1) / this.barCount, 1.55) * 240));
       let sum = 0;
@@ -144,7 +184,7 @@ export class MasterScopeVisualizer {
     const midY = topPad + usableH * 0.48;
     const ampScale = usableH * 0.46;
 
-    for (const samples of [this.rightBuf, this.timeBuf]) {
+    for (const samples of this.mode === 'spectrum' ? [] : [this.rightBuf, this.timeBuf]) {
       ctx.beginPath();
       ctx.lineWidth = 1.3;
       ctx.shadowColor = ctx.strokeStyle = samples === this.timeBuf ? '#22d3ee' : '#c084fc';

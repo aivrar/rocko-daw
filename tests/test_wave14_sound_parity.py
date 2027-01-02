@@ -533,7 +533,8 @@ const nodes = [];
 globalThis.AudioWorkletNode = class {
   constructor(_, name, options) { Object.assign(this, node({ name, options, port: { sent: [], postMessage(m) { this.sent.push(m); } } })); nodes.push(this); }
 };
-ctx.audioWorklet = { addModule: url => { ctx.loaded = url; return Promise.resolve(); } };
+ctx.loaded = [];
+ctx.audioWorklet = { addModule: url => { ctx.loaded.push(String(url)); return Promise.resolve(); } };
 const comp = { type: 'compressor', params: { threshold: -30 } }, sat = { type: 'eq3' };
 const setup = (chain, key = {}) => engine.setTrackRacks([{ id: 'pad', sidechain_source_track_id: 'kick', fx_chain: chain }, { id: 'kick', ...key }]);
 engine.ensureCtx();
@@ -541,9 +542,10 @@ setup([sat, comp, sat]);
 for (const id of ['pad', 'kick']) engine.trackOutput(ctx, id);
 await new Promise(r => setTimeout(r));
 const [pad, kick] = ['pad', 'kick'].map(id => engine.trackStrips.get(id));
-const [duck] = nodes;
+const sidechainNodes = nodes.filter(n => n.name !== 'rocko-meter-processor');
+const [duck] = sidechainNodes;
 const listening = () => kick.autoGain.outputs.has(duck);
-const first = { url: ctx.loaded, threshold: duck.options.processorOptions.threshold, listening: listening(),
+const first = { urls: ctx.loaded, threshold: duck.options.processorOptions.threshold, listening: listening(),
   drivesGain: duck.outputs.has(pad.sidechainGain.gain), direct: pad.sidechainGain.outputs.has(pad.autoHp),
   slots: [...engine.racks.get('pad').eqSlots.keys()], compressors: engine.racks.get('pad').getReductionDb() };
 duck.port.onmessage({ data: 0.5 });
@@ -553,10 +555,10 @@ const muted = listening();
 setup([{ ...comp, enabled: false }]);
 const bypassed = listening();
 setup([]);
-out({ first, reduction, muted, bypassed, missing: listening(), config: duck.port.sent.at(-1), count: nodes.length });
+out({ first, reduction, muted, bypassed, missing: listening(), config: duck.port.sent.at(-1), count: sidechainNodes.length });
 """)
         first = live["first"]
-        self.assertTrue(first["url"].endswith("ui/audio_engine.js"))
+        self.assertTrue(any(u.endswith("ui/audio_engine.js") for u in first["urls"]))
         self.assertEqual((first["threshold"], first["listening"], first["drivesGain"]), (-30, True, True))
         self.assertEqual((first["direct"], first["slots"], first["compressors"]), (False, [0, 2], 0))
         self.assertAlmostEqual(live["reduction"], db20(0.5))

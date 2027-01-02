@@ -9,7 +9,7 @@
 
   <p>
     <a href="https://github.com/aivrar/rocko-daw/releases/latest"><img src="https://img.shields.io/github/v/release/aivrar/rocko-daw?style=flat-square&color=3159ff" alt="Latest Release" /></a>
-    <a href="https://github.com/aivrar/AgentRocko"><img src="https://img.shields.io/badge/Agent%20Rocko-App%20v1.6-3159ff?style=flat-square" alt="Agent Rocko App" /></a>
+    <a href="https://github.com/aivrar/AgentRocko"><img src="https://img.shields.io/badge/Agent%20Rocko-App%20v1.7-3159ff?style=flat-square" alt="Agent Rocko App" /></a>
     <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-22c55e?style=flat-square" alt="MIT License" /></a>
     <a href="https://github.com/aivrar/rocko-daw/wiki"><img src="https://img.shields.io/badge/docs-Wiki-0ea5e9?style=flat-square" alt="App Wiki" /></a>
   </p>
@@ -19,12 +19,19 @@
     <a href="https://agentrocko.com/"><strong>Website</strong></a> ·
     <a href="https://agentrocko.com/manual/"><strong>User Manual</strong></a> ·
     <a href="https://github.com/aivrar/rocko-daw/wiki"><strong>App Wiki</strong></a> ·
-    <a href="https://github.com/aivrar/rocko-daw/releases"><strong>Releases (<code>v1.6.0</code>)</strong></a> ·
+    <a href="https://github.com/aivrar/rocko-daw/releases"><strong>Releases (<code>v1.7.0</code>)</strong></a> ·
     <a href="https://agentrocko.com/projects/#rocko-apps"><strong>All 12 Rocko Apps</strong></a>
   </p>
 </div>
 
 ---
+
+## What's New in `v1.7.0` (Wave 2 — C99 Studio DSP Kernel, 14 Pro FX, Master Bus, Modular Instruments & Pro UI)
+
+- **Shared C99 Studio DSP Kernel & 14 Pro FX (`src/kernel/rocko_dsp.c`, `src/fx.py`, `src/fx_dsp.py`):** On-demand `gcc -std=c99 -O3` compiled DSP kernel (`~62 KB` off-`C:` in `data/cache/kernel/`) with bit-identical Python/NumPy/stdlib fallback across **24 FX types** (`eq_pro` 8-band M/S + dynamic EQ, `comp_pro` VCA/Opto/FET + lookahead/SC-HPF, `multiband_comp` 4-band LR4, `limiter_tp` 4× true-peak, `reverb_pro` FDN/shimmer/convolution IR, `delay_pro` stereo/ping-pong/tape/tempo-sync/duck, `saturator_os` 4× tape/tube/triode/fuzz, `transient_shaper`, `ms_imager` bass-mono, `mod_fx`, `deesser`, `amp_cab`, `bitcrusher_pro`, and `vst3_plugin`).
+- **Dedicated Master Bus & Latency Compensation (`master_action`, `src/master.py`, `src/arrangement_render.py`):** Dedicated `t-master` bus with 6 genre mastering profiles (`club_techno`, `streaming_balanced`, `jazz_acoustic`, `rock_metal`, `orchestral_wide`, `hiphop_trap`), full insert latency alignment (`_Timing`), and pre-master stem/freeze/bounce isolation.
+- **Modular Off-`C:` Pick-and-Choose Packs & Pro Instrument Host (`instrument_action`, `src/instruments.py`, `src/instrument_packs.py`):** Ultra-light base install (`requirements: []`) with 12 individually selectable packs (SFZ Essentials/Orchestral/Band Pro, Surge XT, VST3 Studio Pack, Convolution IRs, Basic Pitch ONNX, HTDemucs-6s, ACE-Step Base, YuE Vocals, Audiobox+SongEval, Omni Critic) tagged with `commercial_safe` and installable via UI **Packs & Libraries** or Agent Rocko chat; 18 built-in PolyBLEP `native_va` presets + Pro multi-velocity/round-robin/choke Sampler + `audio_to_midi`.
+- **Pro DAW UI & Hardware I/O (`ui/worklet_dsp.js`, `ui/arrangement.js`, `ui/piano_roll.js`, `ui/scope.js`, `ui/labs.js`, `ui/audio_engine.js`):** AudioWorklet BS.1770-4 LUFS/4× dBTP/Vectorscope/Correlation metering, Control Room (Mono/Side/Dim/Loudness-Matched A/B Reference), 24-bit live microphone recording, Web MIDI hardware input, Take Lanes & Swipe Comping, multi-clip edit & fade curves, Piano Roll CC1/CC11/CC64/Pitch-Bend/Probability lanes + Fold/Lock-to-Scale, and `?` shortcut sheet.
 
 ## What's New in `v1.6.0` (Wave 1 — Truth, Elastic Audio, TimeMap, Mastering & Pro Precision)
 
@@ -47,7 +54,7 @@
 
 ## What It Does
 
-**Rocko DAW** (`v1.6.0`) turns [**Agent Rocko**](https://github.com/aivrar/AgentRocko) into a collaborative, AI-native multi-track music workstation inside Canvas (`35` typed tools, pure-stdlib MIT core, modular optional off-`C:` engines):
+**Rocko DAW** (`v1.7.0`) turns [**Agent Rocko**](https://github.com/aivrar/AgentRocko) into a collaborative, AI-native multi-track music workstation inside Canvas (`37` typed tools, pure-stdlib MIT core, modular optional off-`C:` engines):
 
 - **Live Multi-Track Sequencer & Piano Roll:** Interactive 16th-note grid, starter grooves, real-time Web Audio synth playback, track mixer (mute/solo/volume), and project history persisted in isolated SQLite.
 - **Pure-Python MIDI & FluidSynth WAV Rendering:** Import/export standard `.mid` files and render stereo WAV mixes cleanly without external DAW bloat.
@@ -62,7 +69,7 @@
 2. Open **Apps → Discover**, search `rocko-daw` (or `topic:agent-rocko-app`), and click **Install**.
 3. Click **Open in Canvas** → **Starter Groove** → **Play**.
 
-## Agent Tools Exposed (35 Tools)
+## Agent Tools Exposed (37 Tools)
 
 See [`docs/SKILL.md`](docs/SKILL.md) for the complete 35-tool specification (`project_*`, `track_action`, `clip_action`, `midi_*`, `fx_chain_set`, `automation_set`, `sample_prep`, `audio_elastic`, `stem_split`, `audio_import_chunk`, `audio_read`, `audio_meter`, `media_analyze`, `chord_progression_generate`, `producer_session`, `arrangement_plan`, `arrangement_apply`, `arrangement_render`, `backend_*`, `pack_*`, `sfx_generate`, `overtone_enhance`, `ace_flash_*`, `groova_render`).
 

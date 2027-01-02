@@ -139,3 +139,86 @@ def build_default_drum_pads(audio_refs: list[dict]) -> list[dict]:
                 break
         pads.append(pad)
     return pads
+
+
+PAD_FIELDS = frozenset({
+    "note", "name", "role", "audio_ref_id", "velocity_layers", "round_robin", "choke_group",
+    "attack_s", "hold_s", "decay_s", "sustain", "release_s", "pitch_semitones", "filter_hz",
+    "filter_q", "drive", "pan", "gain", "start_s", "end_s", "chromatic",
+})
+
+
+def _sample_id(value):
+    if not isinstance(value, str) or not value.strip():
+        raise MidiToolsError("Expected a nonempty sample audio_ref_id")
+    return value
+
+
+def validate_sampler_pad(pad: dict, note: int | None = None) -> dict:
+    """Validate a detached pad. Legacy pads can get their note from a map key."""
+    if not isinstance(pad, dict):
+        raise MidiToolsError("Sampler pad must be an object")
+    result = dict(pad)
+    if note is not None:
+        if "note" in pad and pad["note"] != note:
+            raise MidiToolsError("Sampler note conflicts with pad key")
+        result.setdefault("note", note)
+    if "note" in result:
+        _number(result, "note", None, 0, 127, integer=True)
+    if pad.get("audio_ref_id") is not None:
+        _sample_id(pad["audio_ref_id"])
+    for key in ("name", "role"):
+        if key in pad and not isinstance(pad[key], str):
+            raise MidiToolsError(f"Pad {key} must be a string")
+    if "chromatic" in pad and type(pad["chromatic"]) is not bool:
+        raise MidiToolsError("chromatic must be boolean")
+    _number(pad, "choke_group", 0, 0, 16, integer=True)
+    for key, low, high in (
+        ("attack_s", 0, 60), ("hold_s", 0, 3600), ("decay_s", 0, 60),
+        ("sustain", 0, 1), ("release_s", 0, 60), ("pitch_semitones", -24, 24),
+        ("filter_hz", 0, 96000), ("filter_q", 0.05, 24), ("drive", 0, 24),
+        ("gain", 0, 2), ("pan", -1, 1), ("start_s", 0, 86400),
+    ):
+        if key in pad:
+            _number(pad, key, None, low, high)
+    if pad.get("end_s") is not None:
+        if _number(pad, "end_s", None, 0, 86400) <= pad.get("start_s", 0):
+            raise MidiToolsError("end_s must be greater than start_s")
+    if "round_robin" in pad:
+        if not isinstance(pad["round_robin"], list):
+            raise MidiToolsError("round_robin must be a list of sample IDs")
+        result["round_robin"] = [_sample_id(rid) for rid in pad["round_robin"]]
+    if "velocity_layers" in pad:
+        if not isinstance(pad["velocity_layers"], list):
+            raise MidiToolsError("velocity_layers must be a list")
+        layers = []
+        for layer in pad["velocity_layers"]:
+            if not isinstance(layer, dict):
+                raise MidiToolsError("Each velocity layer must be an object")
+            lo = _number(layer, "min_vel", None, 0, 127, integer=True)
+            hi = _number(layer, "max_vel", None, lo, 127, integer=True)
+            layers.append(dict(min_vel=lo, max_vel=hi, audio_ref_id=_sample_id(layer.get("audio_ref_id"))))
+        layers.sort(key=lambda x: x["min_vel"])
+        if any(a["max_vel"] >= b["min_vel"] for a, b in zip(layers, layers[1:])):
+            raise MidiToolsError("Velocity layers must not overlap")
+        result["velocity_layers"] = layers
+    return result
+
+
+def normalize_sampler_pads(pads: list[dict] | dict) -> list[dict]:
+    """Accept note-indexed legacy maps and the project's drum_pads list."""
+    if isinstance(pads, dict):
+        values = []
+        for key, pad in pads.items():
+            if isinstance(key, str) and key.isdecimal() and len(key) <= 3:
+                key = int(key)
+            if type(key) is not int:
+                raise MidiToolsError("Pad keys must be MIDI notes")
+            values.append(validate_sampler_pad(pad, key))
+    elif isinstance(pads, list):
+        values = [validate_sampler_pad(pad) for pad in pads]
+    else:
+        raise MidiToolsError("Expected a list or map of sampler pads")
+    if any("note" not in p for p in values) or len({p["note"] for p in values}) != len(values):
+        raise MidiToolsError("Each pad needs a unique MIDI note")
+    return sorted(values, key=lambda p: p["note"])

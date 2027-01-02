@@ -19,8 +19,11 @@ Key guarantees:
 - Zero required external packages (pure Python stdlib passes CI); accelerates
   50–100x automatically when NumPy / SciPy and FFmpeg are present.
 - MIDI tracks play through FluidSynth when it is installed and through
-  band-limited oscillators otherwise. The master ends in a lookahead true-peak
-  limiter, and 16-bit PCM is dithered.
+  band-limited oscillators otherwise, or through the instrument that they name.
+- Every other track ends in the Master Bus (t-master) and its inserts. The master
+  ends in a lookahead true-peak limiter, and 16-bit PCM is dithered.
+- Inserts that look ahead are compensated. Each track is read early enough to
+  reach the mix, its buses and its sidechain receivers on time.
 """
 from __future__ import annotations
 
@@ -53,6 +56,8 @@ import audio_meter
 import automation as auto_mod
 import backends
 import fx_dsp
+import kernel
+import master
 import midi_io
 import midi_render
 import sample_prep as sp
@@ -593,8 +598,9 @@ class _WarehouseReverb:
 
 
 class _TrackDspState:
-    def __init__(self, sr: int, bpm: int, track: dict, keyed: bool = False) -> None:
-        self.inserts = fx_dsp.TrackFxChain(track.get("fx_chain"), sr, keyed)
+    def __init__(self, sr: int, bpm: int, track: dict, keyed: bool = False, frame: int = 0,
+                 app_dir: Path | None = None) -> None:
+        self.inserts = fx_dsp.TrackFxChain(track.get("fx_chain"), sr, keyed, bpm=bpm, frame=frame, app_dir=app_dir)
         self.hp = _StereoTptSvf("highpass")
         self.lp = _StereoTptSvf("lowpass")
         self.delay = _StereoDubDelay(sr, bpm)
@@ -679,6 +685,8 @@ def _read_dsp_checkpoint(path: Path, states: dict[str, _TrackDspState], expected
             continue
         try:
             st.inserts.restore_state(item.get("inserts", []))
+        except fx_dsp.FxError as exc:
+            raise ArrangementRenderError(exc.code, f"Track {tid!r}: {exc}") from exc
         except (KeyError, ValueError, TypeError) as exc:
             raise ArrangementRenderError("render.corrupt_job", "Invalid insert checkpoint, restart render") from exc
         st.hp.restore(item["hp"])
@@ -2011,17 +2019,23 @@ class _Routing:
     A capture is heard alone, straight from its own fader. With through_buses it continues
     along its main output through each parent bus, which then carries nothing else. Sends
     leave that path, because their returns are captured as tracks of their own.
+
+    The Master Bus is not part of these routes, where None stands for the mix. add_master()
+    puts it behind them.
     """
 
     def __init__(self, tracks, capture=None, through_buses=False):
-        by_id = {str(t["id"]): t for t in tracks}
+        mains = {"master", *(str(t["id"]).lower() for t in tracks if master.is_master(t))}
+        by_id = {str(t["id"]): t for t in tracks if not master.is_master(t)}
+        if capture is not None and capture not in by_id:
+            raise ArrangementRenderError("render.bad_field", f"Track {capture!r} cannot be printed on its own")
         buses = {k for k, t in by_id.items() if t.get("kind") in ("bus", "aux")}
         self.routes = {k: [] for k in by_id}
         self.keys = {}
         inputs = {k: [] for k in by_id}
         for tid, t in by_id.items():
             dest = str(t.get("output_bus_id") or "")
-            if dest and dest not in buses and dest.lower() != "master":
+            if dest and dest not in buses and dest.lower() not in mains:
                 raise ArrangementRenderError("render.bad_field", f"Unknown output bus {dest!r}")
             self.routes[tid].append((dest if dest in buses else None, 1.0, False))
             sends = t.get("sends") or []
@@ -2096,6 +2110,14 @@ class _Routing:
         self.tracks = [by_id[k] for k in order if k in active]
         self.key_sources = {key for k, key in self.keys.items() if k in active and k not in frozen}
 
+    def add_master(self, track):
+        """Send the finished mix through the Master Bus."""
+        tid = str(track["id"])
+        for routes in self.routes.values():
+            routes[:] = [(tid if dest is None else dest, level, pre) for dest, level, pre in routes]
+        self.routes[tid] = [(None, 1.0, False)]
+        self.tracks.append(track)
+
     def _follow_main_output(self, by_id, buses, capture, active):
         """Let only the capture feed its parent buses.
 
@@ -2109,6 +2131,58 @@ class _Routing:
             bus = bus if bus in buses else None
             self.routes[tid] = [(bus, 1.0, False)]
             tid = bus
+
+
+class _EdgeDelay:
+    """Hold back one connection between two tracks, because its receiver needs the audio later than others."""
+
+    def __init__(self, frames: int) -> None:
+        self.history = _stereo_buffer(frames)
+
+    def active(self) -> bool:
+        if _np is not None:
+            return any(x.any() for x in self.history)
+        return any(map(any, self.history))
+
+    def process(self, left: Any, right: Any) -> tuple[Any, Any]:
+        joined = [_join(h, x) for h, x in zip(self.history, (left, right))]
+        self.history = [x[len(left):] for x in joined]
+        return joined[0][:len(left)], joined[1][:len(left)]
+
+    def snapshot(self) -> list:
+        return [_stored(x) for x in self.history]
+
+    def restore(self, state: list) -> None:
+        if [len(x) for x in state] != [len(x) for x in self.history]:
+            raise ValueError("Delay line length mismatch")
+        self.history = [_loaded(x) for x in state]
+
+
+class _Timing:
+    """Work out how far ahead of the mix each track has to run so that all inserts line up.
+
+    `read[t]` is the lead of a track's clips and bus input, and `play[t]` that of its output after
+    the inserts. play is a whole number of subblocks, which keeps automation on its usual grid.
+    `delays` holds what remains for receivers that need the same output later: the routes of a
+    track by position, and the sidechain input of a track under "key".
+    """
+
+    def __init__(self, routing: _Routing, chains: dict, frozen) -> None:
+        self.read, self.play, self.delays = {}, {}, {}
+        receivers: dict[str, list[str]] = {}
+        for tid, source in routing.keys.items():
+            if tid in chains and tid not in frozen:
+                receivers.setdefault(source, []).append(tid)
+        for track in reversed(routing.tracks):
+            tid = str(track["id"])
+            needs = {(tid, i): 0 if dest is None else self.read[dest]
+                     for i, (dest, _, _) in enumerate(routing.routes[tid])}
+            needs.update({("key", other): self.read[other] - chains[other].key_latency
+                          for other in receivers.get(tid, ())})
+            lead = math.ceil(max(needs.values(), default=0) / SUBBLOCK_FRAMES) * SUBBLOCK_FRAMES
+            self.play[tid], self.read[tid] = lead, lead + chains[tid].latency
+            self.delays.update({edge: lead - need for edge, need in needs.items() if need < lead})
+        self.longest = max(self.read.values(), default=0)
 
 
 def _stereo_buffer(size):
@@ -2201,14 +2275,44 @@ def render_track(app_dir: Path, project: dict, track_id: str, args: dict, *, pre
                    through_buses=through_buses)
 
 
+def _named_engine(track: dict) -> str | None:
+    """The instrument engine that a track asks for. Without one it keeps its General MIDI voice."""
+    instrument = track.get("instrument")
+    if isinstance(instrument, dict):
+        instrument = instrument.get("engine")
+    return instrument if isinstance(instrument, str) and instrument else None
+
+
+def _named_instrument_wav(app_dir: Path, project: dict, track: dict, sr: int, strict: bool) -> Path | None:
+    """Play one track through instruments.py, or return None when its engine is not available."""
+    try:
+        import instruments
+        play = instruments.render_instrument_track
+    except (ImportError, AttributeError):
+        if strict:
+            raise ArrangementRenderError("engine.required", "Instrument engines are not installed") from None
+        return None
+    try:
+        return play(app_dir, project, track, project["clips"], project["notes"], sample_rate=sr, strict=strict)
+    except (backends.BackendError, midi_render.RenderError) as exc:
+        code = "engine.required" if strict else getattr(exc, "code", "engine.failed")
+        raise ArrangementRenderError(code, f"Track {track['id']!r}: {exc}") from exc
+
+
 def _instrument_wav(app_dir: Path, project: dict, track: dict, clips: list[dict], notes: list[dict],
-                    sr: int, strict: bool) -> str | None:
-    """Play one MIDI track through FluidSynth. Return its app-relative path, or None for the oscillators."""
+                    sr: int, strict: bool, warnings: list[dict]) -> str | None:
+    """Play one track through its instrument. Return the app-relative path, or None for the oscillators."""
     # Routing already settled which tracks sound, so mute and solo no longer apply.
     isolated = dict(project, tracks=[dict(track, mute=False, muted=False, solo=False)], clips=clips, notes=notes)
     play = getattr(midi_render, "render_track_wav", None)
     path, problem = None, "FluidSynth or its SoundFont is not installed"
-    if play is not None:
+    engine, midi = _named_engine(track), track.get("kind", "midi") == "midi"
+    if engine:
+        path = _named_instrument_wav(app_dir, isolated, isolated["tracks"][0], sr, strict)
+        if path is None and notes:
+            warnings.append({"track_id": str(track["id"]), "type": engine, "code": "engine.fallback",
+                             "message": f"{engine} is not available. A built-in voice replaces it"})
+    if path is None and play is not None and midi:
         try:
             path = play(app_dir, isolated, track["id"], sample_rate=sr, bit_depth=24)
         except (midi_render.RenderError, backends.BackendError, OSError, ValueError) as exc:
@@ -2218,7 +2322,7 @@ def _instrument_wav(app_dir: Path, project: dict, track: dict, clips: list[dict]
         if not path.is_relative_to(root):
             raise ArrangementRenderError("render.unsafe_path", "Instrument audio escapes the app directory")
         return path.relative_to(root).as_posix()
-    if strict and midi_io.parse(midi_io.build(isolated)):
+    if strict and midi and midi_io.parse(midi_io.build(isolated)):
         raise ArrangementRenderError("engine.required", f"Track {track['id']!r} requires FluidSynth: {problem}")
     return None
 
@@ -2293,8 +2397,20 @@ def _render(app_dir: Path, project: dict, args: dict, jobs_dir: Path, jid: str |
     automation_records = list(project.get("automation") or [])
 
     routing = _Routing(tracks, capture, through_buses)
+    source_tracks = len(routing.tracks)
+    # Prints for freezing, bouncing and stems are taken before the Master Bus.
+    master_bus = master.find(tracks) if capture is None else None
+    master_tid = None
+    if master_bus is not None:
+        master_tid = str(master_bus["id"])
+        routing.add_master(master_bus)
+        if job_meta is None and args.get("true_peak_ceiling_dbtp") is None:
+            # The last limiter of the Master Bus also sets the final ceiling.
+            requested = master.ceiling(master_bus)
+            if requested is not None:
+                options["true_peak_ceiling_dbtp"] = requested
     active_tracks = routing.tracks
-    frozen = {str(t["id"]): t for t in active_tracks if _frozen(t)}
+    frozen = {str(t["id"]): t for t in active_tracks if _frozen(t) and str(t["id"]) != master_tid}
     active_track_ids = {str(t["id"]) for t in active_tracks}
     clock = _Clock(project, sr)
     bpm = clock.bpm
@@ -2453,6 +2569,23 @@ def _render(app_dir: Path, project: dict, args: dict, jobs_dir: Path, jid: str |
     else:
         preroll_start_abs = 0
 
+    def _dsp_state(track: dict, frame: int) -> _TrackDspState:
+        tid = str(track["id"])
+        # A frozen print already contains its inserts and ducking.
+        return _TrackDspState(sr, bpm, {} if tid in frozen else track, tid in routing.keys and tid not in frozen,
+                              frame, app_dir)
+
+    chains = {str(t["id"]): _dsp_state(t, 0).inserts for t in active_tracks}
+    timing = _Timing(routing, chains, frozen)
+    warnings = [dict(warning, track_id=tid) for tid, chain in chains.items() for warning in chain.warnings]
+    if job_meta is not None:
+        warnings = job_meta.get("warnings", warnings)
+    del chains
+    if preroll_start_abs == 0:
+        # Tracks that are read early still have to start with the first frame of the song.
+        preroll_start_abs = -math.ceil(timing.longest / SUBBLOCK_FRAMES) * SUBBLOCK_FRAMES
+    read_end_abs = end_frame_abs + timing.longest
+
     # One shared LRU for all decoded variants. Compiled clips retain no PCM.
     sources: dict[tuple, _WavSource] = {}
     pages = max(1, MAX_SAMPLE_CACHE_BYTES // (8 * _WINDOW_FRAMES))
@@ -2465,26 +2598,29 @@ def _render(app_dir: Path, project: dict, args: dict, jobs_dir: Path, jid: str |
             sources[key] = _WavSource(path, sr, reverse, hp, lp, speed)
         return sources[key], partial(read_window, sources[key])
 
-    # Pad hits share the seekable WAV cache with clips, but never crossfade
-    # with one another. Each hit is a one-shot independent of the MIDI gate.
-    for track in active_tracks:
-        if track.get("kind") == "sampler":
-            _compile_pads(track, midi_clips_by_track.get(str(track["id"]), []), audio_refs, clock, end_frame_abs,
-                          lambda rel, speed: open_source(_source_path(app_dir, rel), speed=speed))
-
     # A job keeps the instrument it started with, even if FluidSynth is installed or removed meanwhile.
     instruments = job_meta["instruments"] if job_meta is not None else {}
     if job_meta is None:
         for track in active_tracks:
             tid = str(track["id"])
-            if tid not in midi_clips_by_track or track.get("kind", "midi") != "midi":
+            kind = track.get("kind", "midi")
+            if tid not in midi_clips_by_track or kind != "midi" and not (kind == "sampler" and _named_engine(track)):
                 continue
             own_clips = [c for c in active_clips_by_id.values() if str(c["track_id"]) == tid]
             own_ids = {str(c["id"]) for c in own_clips}
             own_notes = [n for n in notes if isinstance(n, dict) and str(n.get("clip_id") or "") in own_ids]
-            rel = _instrument_wav(app_dir, project, track, own_clips, own_notes, sr, options["strict_midi_engine"])
+            rel = _instrument_wav(app_dir, project, track, own_clips, own_notes, sr, options["strict_midi_engine"],
+                                  warnings)
             if rel is not None:
                 instruments[tid] = rel
+
+    # Pad hits share the seekable WAV cache with clips, but never crossfade
+    # with one another. Each hit is a one-shot independent of the MIDI gate.
+    for track in active_tracks:
+        if track.get("kind") == "sampler" and str(track["id"]) not in instruments:
+            _compile_pads(track, midi_clips_by_track.get(str(track["id"]), []), audio_refs, clock, read_end_abs,
+                          lambda rel, speed: open_source(_source_path(app_dir, rel), speed=speed))
+
     lanes_by_track = _precompute_lanes(automation_records)
     for tid in frozen:
         # All pre-fader processing was printed. Pan remains a live fader control.
@@ -2500,7 +2636,7 @@ def _render(app_dir: Path, project: dict, args: dict, jobs_dir: Path, jid: str |
             length_ticks = int(c.get("length_ticks") or 0)
             c_start_f = clock.frame(start_tick)
             c_len_f = max(1, clock.frames(start_tick, length_ticks))
-            if c_start_f + c_len_f <= preroll_start_abs or c_start_f >= end_frame_abs:
+            if c_start_f + c_len_f <= preroll_start_abs or c_start_f >= read_end_abs:
                 continue
             aid = str(c["audio_ref_id"])
             rel = str(audio_refs[aid].get("relative_path") or "").strip()
@@ -2595,24 +2731,29 @@ def _render(app_dir: Path, project: dict, args: dict, jobs_dir: Path, jid: str |
         ordered_tids.append(tid)
         track_meta[tid] = {
             "track": t,
-            "base_gain": _safe_level(t.get("gain"), 0, 4, 1.0 if t.get("kind") in ("bus", "aux") else 0.8),
+            "base_gain": _safe_level(t.get("gain"), 0, 4,
+                                     1.0 if tid == master_tid or t.get("kind") in ("bus", "aux") else 0.8),
             "base_pan": _safe_level(t.get("pan"), -1, 1, 0.0),
         }
+
+    edge_delays: dict[tuple, _EdgeDelay] = {}
 
     def _reset_dsp() -> None:
         for t in active_tracks:
             tid = str(t["id"])
-            # A frozen print already contains its inserts and ducking.
-            dsp_states[tid] = _TrackDspState(sr, bpm, {} if tid in frozen else t,
-                                             tid in routing.keys and tid not in frozen)
+            dsp_states[tid] = _dsp_state(t, preroll_start_abs + timing.read[tid])
+        edge_delays.update({edge: _EdgeDelay(frames) for edge, frames in timing.delays.items()})
 
     chunk_frames_cap = max(SUBBLOCK_FRAMES, int(round(CHUNK_SECONDS * sr)) // SUBBLOCK_FRAMES * SUBBLOCK_FRAMES)
     beat_frames = (60.0 / float(bpm)) * sr
 
-    # Helper to process one timeline-aligned chunk [abs_f0, abs_f1)
-    def _process_chunk(abs_f0: int, cf: int) -> tuple[Any, Any]:
-        abs_f1 = abs_f0 + cf
-        master = _stereo_buffer(cf)
+    # With a Master Bus the master gain comes before its inserts, as it does in live playback.
+    input_gain = master_gain_f if master_tid is not None else 1.0
+    stage_gain = 1.0 if master_tid is not None else master_gain_f
+
+    # Helper to process one timeline-aligned chunk [mix_f0, mix_f0 + cf)
+    def _process_chunk(mix_f0: int, cf: int) -> tuple[Any, Any]:
+        mix = _stereo_buffer(cf)
         pending = {}
         detectors = {}
         for t in active_tracks:
@@ -2622,29 +2763,45 @@ def _render(app_dir: Path, project: dict, args: dict, jobs_dir: Path, jid: str |
             t_lanes = lanes_by_track.get(tid) or {}
             meta = track_meta[tid]
             state = dsp_states[tid]
+            # Clips and inputs are read at read_f0. The inserts then bring the audio to abs_f0.
+            read_f0, abs_f0 = mix_f0 + timing.read[tid], mix_f0 + timing.play[tid]
 
             has_signal = tid in pending
             tr_l, tr_r = pending.pop(tid) if has_signal else _stereo_buffer(cf)
+            if tid == master_tid and has_signal and input_gain != 1.0:
+                tr_l, tr_r = (x * input_gain if _np is not None else [v * input_gain for v in x] for x in (tr_l, tr_r))
             for c in t_clips:
-                if _mix_audio_clip_into(c, tr_l, tr_r, abs_f0, abs_f1):
+                if _mix_audio_clip_into(c, tr_l, tr_r, read_f0, read_f0 + cf):
                     has_signal = True
 
-            if t_midi and _mix_midi_chunk(t, t_midi, tr_l, tr_r, abs_f0, cf, sr, clock):
+            if t_midi and _mix_midi_chunk(t, t_midi, tr_l, tr_r, read_f0, cf, sr, clock):
                 has_signal = True
 
-            if not has_signal and not state.has_tail():
+            held = [edge_delays.get((tid, i)) for i in range(len(routing.routes[tid]))]
+            if not has_signal and not state.has_tail() and not any(line and line.active() for line in held):
                 continue
 
             # Feed silent chunks too, preserving echoes, release and LFO phase.
-            state.inserts.process_block(tr_l, tr_r, detectors.get(routing.keys.get(tid)))
+            key = detectors.get(routing.keys.get(tid))
+            if ("key", tid) in edge_delays:
+                key = edge_delays["key", tid].process(*(key or _stereo_buffer(cf)))
+            try:
+                state.inserts.process_block(tr_l, tr_r, key)
+            except fx_dsp.FxError as exc:
+                raise ArrangementRenderError(exc.code, f"Track {tid!r}: {exc}") from exc
             destinations = []
-            for dest, level, pre in routing.routes[tid]:
+            late = []
+            for (dest, level, pre), line in zip(routing.routes[tid], held):
                 if dest is not None and dest not in pending:
                     pending[dest] = _stereo_buffer(cf)
-                destinations.append((master if dest is None else pending[dest], level, pre or (tid == capture and pre_fader)))
+                target = mix if dest is None else pending[dest]
+                if line:
+                    late.append((line, target, _stereo_buffer(cf)))
+                    target = late[-1][2]
+                destinations.append((target, level, pre or (tid == capture and pre_fader)))
             detector = None
             if tid in routing.key_sources:
-                detector = detectors[tid] = _np.zeros(cf) if _np is not None else array("d", [0.0]) * cf
+                detector = detectors[tid] = _stereo_buffer(cf)
             # Timeline-aligned subblocks (coalesced up to 1536 frames when all track params are steady!)
             sb0 = 0
             while sb0 < cf:
@@ -2724,11 +2881,9 @@ def _render(app_dir: Path, project: dict, args: dict, jobs_dir: Path, jid: str |
                             tr_l[i] *= sc
                             tr_r[i] *= sc
                 if detector is not None:
-                    if _np is not None:
-                        detector[sb0:sb1] = trim * _np.maximum(abs(tr_l[sb0:sb1]), abs(tr_r[sb0:sb1]))
-                    else:
-                        for i in range(sb0, sb1):
-                            detector[i] = trim * max(abs(tr_l[i]), abs(tr_r[i]))
+                    for heard, samples in zip(detector, (tr_l, tr_r)):
+                        heard[sb0:sb1] = (trim * samples[sb0:sb1] if _np is not None
+                                          else [trim * x for x in samples[sb0:sb1]])
                 lin_gain = meta["base_gain"] * trim
                 matrix = _pan_matrix(pan)
                 for dest, level, pre in destinations:
@@ -2737,14 +2892,16 @@ def _render(app_dir: Path, project: dict, args: dict, jobs_dir: Path, jid: str |
                     else:
                         _accumulate(dest, tr_l, tr_r, sb0, sb1, lin_gain * level, matrix)
                 sb0 = sb1
+            for line, target, output in late:
+                _accumulate(target, *line.process(*output), 0, cf, 1.0)
 
-        return master
+        return mix
 
     limiter = None
     if capture is None and not options["bypass_master_limiter"]:
         limiter = _TruePeakLimiter(sr, options["true_peak_ceiling_dbtp"], start_frame_abs - preroll_start_abs,
                                    end_frame_abs - preroll_start_abs)
-    stage = _MasterStage(sr, depth, master_gain_f, start_frame_abs, limiter, options["dither"])
+    stage = _MasterStage(sr, depth, stage_gain, start_frame_abs, limiter, options["dither"])
     # A loudness target first needs a whole pass that only measures.
     two_pass = capture is None and options["target_lufs"] is not None
     loudness = _Loudness(sr) if two_pass else None
@@ -2771,8 +2928,8 @@ def _render(app_dir: Path, project: dict, args: dict, jobs_dir: Path, jid: str |
         if loudness is None:
             chunks_written += 1
             return stage.process(left, right, rendered == total_frames)
-        loudness.add(left * master_gain_f if _np is not None else [x * master_gain_f for x in left],
-                     right * master_gain_f if _np is not None else [x * master_gain_f for x in right])
+        loudness.add(left * stage_gain if _np is not None else [x * stage_gain for x in left],
+                     right * stage_gain if _np is not None else [x * stage_gain for x in right])
         if rendered == total_frames:
             measured = loudness.integrated()
             if measured is not None:
@@ -2805,15 +2962,17 @@ def _render(app_dir: Path, project: dict, args: dict, jobs_dir: Path, jid: str |
             "end_seconds": round(end_sec, 3),
             "duration_s": round(total_frames / float(sr), 4),
             "chunks_streamed": chunks_written,
-            "active_tracks": len(active_tracks),
+            "active_tracks": source_tracks,
             "peak_dbfs": round(20.0 * math.log10(max(1e-7, stage.peak)), 2),
             "rms_dbfs": round(20.0 * math.log10(max(1e-7, rms)), 2),
             "clipped_samples": stage.clipped,
             "pre_limiter_overload_samples": stage.overloads,
             **({"pre_fader_peak": stage.input_peak} if capture is not None else {}),
-            **({"lufs_gain_db": round(20.0 * math.log10(stage.gain / master_gain_f), 2) if stage.gain else 0.0}
+            **({"lufs_gain_db": round(20.0 * math.log10(stage.gain / stage_gain), 2) if stage.gain else 0.0}
                if two_pass else {}),
+            **({"warnings": warnings[:24]} if warnings else {}),
             "backend_accel": _backend_accel_label(),
+            "dsp_kernel": kernel.status()["backend"],
         }
 
     # --- Resumable multi-step job mode vs single-shot streaming mode ---
@@ -2838,6 +2997,8 @@ def _render(app_dir: Path, project: dict, args: dict, jobs_dir: Path, jid: str |
             master_state = _read_dsp_checkpoint(prev_state_path, dsp_states, rendered)
             try:
                 stage.restore(master_state["stage"])
+                for line, saved in zip(edge_delays.values(), master_state["delays"], strict=True):
+                    line.restore(saved)
                 if master_state["loudness"] is None:
                     loudness = None
                 else:
@@ -2869,6 +3030,7 @@ def _render(app_dir: Path, project: dict, args: dict, jobs_dir: Path, jid: str |
             new_state_path = jobs_dir / new_state_name
             _write_dsp_checkpoint(new_state_path, dsp_states, ordered_tids, rendered, {
                 "stage": stage.snapshot(), "loudness": loudness and loudness.snapshot(),
+                "delays": [line.snapshot() for line in edge_delays.values()],
             })
             saved_meta = {
                 "job_id": jid,
@@ -2882,6 +3044,7 @@ def _render(app_dir: Path, project: dict, args: dict, jobs_dir: Path, jid: str |
                 "master_gain": master_gain_f,
                 "options": options,
                 "instruments": instruments,
+                "warnings": warnings,
                 "target_name": target_name,
                 "total_frames": total_frames,
                 "rendered_frames": rendered,

@@ -26,6 +26,8 @@ import audio_meter as am  # noqa: E402
 import automation as auto_mod  # noqa: E402
 import backends  # noqa: E402
 import elastic  # noqa: E402
+import instruments  # noqa: E402
+import master  # noqa: E402
 import midi_io  # noqa: E402
 import midi_tools  # noqa: E402
 import midi_render as mr  # noqa: E402
@@ -232,7 +234,7 @@ def _tracks_by_id(con, pid):
 
 
 def _validate_track_record(rec):
-    if rec.get("kind", "midi") not in ("midi", "audio", "bus", "aux", "sampler"):
+    if rec.get("kind", "midi") not in ("midi", "audio", "bus", "aux", "sampler", "master"):
         raise DawError("daw.bad_field", "Unknown track kind")
     for key, low, high in (("gain", 0, 4), ("pan", -1, 1)):
         value = rec.get(key, 0)
@@ -283,14 +285,17 @@ def _validate_routing(tracks):
         source = track.get("sidechain_source_track_id")
         if source and source not in tracks:
             raise DawError("daw.dangling_reference", f"Missing sidechain source {source!r}")
-        buses = [send["bus_id"] for send in track.get("sends", [])]
-        output = track.get("output_bus_id")
-        if output and (output in tracks or output.lower() != "master"):
-            buses.append(output)
-        for target in buses:
+        for send in track.get("sends", []):
+            target = send["bus_id"]
             if target not in tracks:
                 raise DawError("daw.dangling_reference", f"Missing routing target {target!r}")
             if tracks[target].get("kind") not in ("bus", "aux"):
+                raise DawError("daw.bad_field", "Output and send targets must be buses or aux tracks")
+        output = track.get("output_bus_id")
+        if output and (output in tracks or output.lower() != "master"):
+            if output not in tracks:
+                raise DawError("daw.dangling_reference", f"Missing routing target {output!r}")
+            if tracks[output].get("kind") not in ("bus", "aux", "master"):
                 raise DawError("daw.bad_field", "Output and send targets must be buses or aux tracks")
     if _detect_routing_cycle(tracks):
         raise DawError("daw.routing_cycle", "Track routing would create a feedback loop")
@@ -307,7 +312,16 @@ def _validate_integrity(con: sqlite3.Connection, pid: str) -> None:
     }
     for tid, track in tracks.items():
         refs = [track.get("frozen_audio_ref_id")]
-        refs.extend(p.get("audio_ref_id") for p in track.get("drum_pads", []))
+        for p in track.get("drum_pads", []):
+            refs.append(p.get("audio_ref_id"))
+            for layer in p.get("velocity_layers", ()) or ():
+                if isinstance(layer, dict):
+                    refs.append(layer.get("audio_ref_id"))
+            for rr in p.get("round_robin", ()) or ():
+                if isinstance(rr, str):
+                    refs.append(rr)
+                elif isinstance(rr, dict):
+                    refs.append(rr.get("audio_ref_id"))
         for aid in refs:
             if aid and aid not in audio_ref_ids:
                 raise DawError("daw.dangling_reference", f"Track {tid!r} references missing audio_ref {aid!r}")
@@ -858,9 +872,46 @@ def clip_action(con: sqlite3.Connection, a: dict) -> dict:
         return _remember(con, pid, req_id, "clip_action", digest, res)
 
 
-def _fx_chain(chain):
+def _unpack_fx_chain(raw_chain, raw_chain_json=None):
+    if raw_chain is None and raw_chain_json is not None:
+        if not isinstance(raw_chain_json, str):
+            raise DawError("daw.bad_field", "chain_json must be a JSON string")
+        try:
+            raw_chain = json.loads(raw_chain_json)
+        except ValueError:
+            raise DawError("daw.bad_field", "chain_json must be valid JSON") from None
+    if not isinstance(raw_chain, list):
+        return raw_chain
+    unpacked = []
+    for effect in raw_chain:
+        if not isinstance(effect, dict):
+            unpacked.append(effect)
+            continue
+        item = dict(effect)
+        kind = item.get("type")
+        params = item.get("params")
+        if (
+            isinstance(params, dict)
+            and "params_json" in params
+            and kind not in ("eq_pro", "vst3_plugin")
+        ):
+            raw_pj = params.get("params_json")
+            if len(params) > 1 or not isinstance(raw_pj, str) or len(raw_pj) > fx.MAX_TEXT:
+                raise DawError("daw.bad_field", f"{kind} takes either params or a params_json string")
+            try:
+                parsed = json.loads(raw_pj) if raw_pj else {}
+            except ValueError:
+                raise DawError("daw.bad_field", f"{kind}.params_json must be a JSON object") from None
+            if not isinstance(parsed, dict):
+                raise DawError("daw.bad_field", f"{kind}.params_json must be a JSON object")
+            item["params"] = parsed
+        unpacked.append(item)
+    return unpacked
+
+
+def _fx_chain(chain, chain_json=None):
     try:
-        return fx.normalize(chain)
+        return fx.normalize(_unpack_fx_chain(chain, chain_json))
     except ValueError as exc:
         raise DawError("daw.bad_field", str(exc)) from None
 
@@ -872,7 +923,7 @@ def fx_chain_set(con: sqlite3.Connection, a: dict) -> dict:
         raise DawError("daw.bad_field", "track_id must be 1..120 characters")
     if type(expected) is not int or expected < 1:
         raise DawError("daw.bad_field", "expected_revision must be >= 1")
-    chain = _fx_chain(a.get("chain"))
+    chain = _fx_chain(a.get("chain"), a.get("chain_json"))
     with db.tx(con):
         _, rev = _proj(con, pid)
         if expected != rev:
@@ -882,13 +933,21 @@ def fx_chain_set(con: sqlite3.Connection, a: dict) -> dict:
             "SELECT record_json FROM daw_records WHERE project_id=? AND section='tracks' AND id=?", (pid, tid)
         ).fetchone()
         if row is None:
-            raise DawError("daw.dangling_reference", "Track not found")
-        track = json.loads(row[0])
-        track["fx_chain"] = chain
-        con.execute(
-            "UPDATE daw_records SET record_json=? WHERE project_id=? AND section='tracks' AND id=?",
-            (_record_json(track), pid, tid),
-        )
+            if tid == master.MASTER_ID:
+                track = {"id": master.MASTER_ID, "name": "Master", "kind": "master", "gain": 1.0, "pan": 0.0, "fx_chain": chain}
+                con.execute(
+                    "INSERT INTO daw_records (project_id, section, id, record_json) VALUES (?,?,?,?)",
+                    (pid, "tracks", tid, _record_json(track)),
+                )
+            else:
+                raise DawError("daw.dangling_reference", "Track not found")
+        else:
+            track = json.loads(row[0])
+            track["fx_chain"] = chain
+            con.execute(
+                "UPDATE daw_records SET record_json=? WHERE project_id=? AND section='tracks' AND id=?",
+                (_record_json(track), pid, tid),
+            )
         now = time.time_ns()
         con.execute("UPDATE daw_projects SET revision=?, updated_at_ns=? WHERE id=?", (rev + 1, now, pid))
         db.bump(con, "fx_chain_set", now)
@@ -1603,6 +1662,50 @@ def audio_elastic(con: sqlite3.Connection, a: dict, folder: Path) -> dict:
         raise DawError(exc.code, str(exc), **exc.extra) from None
 
 
+def instrument_action(con: sqlite3.Connection, a: dict, folder: Path) -> dict:
+    payload = dict(a)
+    if "params_json" in payload:
+        raw = payload.pop("params_json")
+        if not isinstance(raw, str) or len(raw) > 16384:
+            raise DawError("daw.bad_field", "params_json must be a JSON string")
+        try:
+            parsed = json.loads(raw) if raw else {}
+        except ValueError:
+            raise DawError("daw.bad_field", "params_json must be a JSON object") from None
+        if not isinstance(parsed, dict):
+            raise DawError("daw.bad_field", "params_json must be a JSON object")
+        payload["params"] = parsed
+    if "pad_json" in payload:
+        raw = payload.pop("pad_json")
+        if not isinstance(raw, str) or len(raw) > 16384:
+            raise DawError("daw.bad_field", "pad_json must be a JSON string")
+        try:
+            parsed = json.loads(raw) if raw else {}
+        except ValueError:
+            raise DawError("daw.bad_field", "pad_json must be a JSON object") from None
+        if not isinstance(parsed, dict):
+            raise DawError("daw.bad_field", "pad_json must be a JSON object")
+        payload["pad"] = parsed
+    try:
+        res = instruments.instrument_action(folder, con, None, payload)
+    except backends.BackendError as exc:
+        raise DawError(exc.code, str(exc), **exc.extra) from None
+    if payload.get("action") in ("install_pack", "remove_pack"):
+        with db.tx(con):
+            db.bump(con, f"instrument_action:{payload['action']}", time.time_ns())
+    return {k: v for k, v in res.items() if k != "ok"} if isinstance(res, dict) else res
+
+
+def master_action(con: sqlite3.Connection, a: dict, folder: Path) -> dict:
+    payload = dict(a)
+    if payload.get("action") == "set_chain" and ("chain" in payload or "chain_json" in payload):
+        payload["chain"] = _unpack_fx_chain(payload.get("chain"), payload.pop("chain_json", None))
+    try:
+        return master.master_action(folder, con, None, payload)
+    except master.MasterError as exc:
+        raise DawError(exc.code, str(exc), **exc.extra) from None
+
+
 def _encode_preview_ogg_opus(path: Path, folder: Path, *, deadline=None) -> bytes | None:
     """Transcode a WAV deterministically to compact 48 kbps stereo Ogg Opus in RAM (~25x smaller)."""
     ffmpeg_bin = shutil.which("ffmpeg")
@@ -1899,6 +2002,8 @@ def invoke(tool: str, arguments: dict, context: dict) -> dict:
         ro = bool(context.get("read_only"))
         write = (tool in WRITES or (tool == "media_analyze" and a.get("save_to_ref") is True)
                  or (tool == "audio_elastic" and a.get("action") != "detect_transients")
+                 or (tool == "instrument_action" and a.get("action") != "catalog")
+                 or (tool == "master_action" and a.get("action") != "get_chain")
                  or (tool == "producer_session" and a.get("action") in ("commit", "generate_takes", "promote_take", "revise")))
         if write and ro:
             raise DawError("daw.read_only", "this call is read-only")
@@ -1913,6 +2018,8 @@ def invoke(tool: str, arguments: dict, context: dict) -> dict:
         folder = db_path.parent.parent
         con = db.connect(context["db_path"], not write, no_sidecars=tool in ("audio_read", "media_analyze")
                          or (tool == "audio_elastic" and a.get("action") == "detect_transients")
+                         or (tool == "instrument_action" and a.get("action") == "catalog")
+                         or (tool == "master_action" and a.get("action") == "get_chain")
                          or (tool == "producer_session" and a.get("action") == "audition"))
         try:
             if tool in ("pack_list", "pack_set", "pack_update_plan"):
@@ -1927,6 +2034,7 @@ def invoke(tool: str, arguments: dict, context: dict) -> dict:
                     raise DawError(exc.code, str(exc)) from None
             elif tool in ("track_action", "midi_render", "sfx_generate", "backend_install", "backend_remove",
                           "overtone_enhance", "ace_flash_render", "groova_render", "audio_elastic",
+                          "instrument_action", "master_action",
                           "sample_prep", "stem_split", "audio_import_chunk", "arrangement_render", "audio_read"):
                 res = globals()[tool](con, a, folder)
             elif tool == "ace_flash_plan":
